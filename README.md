@@ -1,17 +1,9 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tela-banner-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/tela-banner-light.png">
-    <img alt="sfumato tela: bare-metal C++20 and CUDA inference engine for MiniMax-H3" src="docs/assets/tela-banner-dark.png" width="100%">
-  </picture>
-</p>
+# tela-amd
 
-<h3 align="center">
-Bare-metal C++20 and CUDA inference for MiniMax-H3 video, audio, and 16 MP stills
-</h3>
+ROCm/HIP port of [sfumato-ai/tela](https://github.com/sfumato-ai/tela) for AMD RDNA4 GPUs on Windows.
 
 > [!NOTE]
-> **This is `tela-amd`, an unofficial community fork of [sfumato-ai/tela](https://github.com/sfumato-ai/tela)** that adds a ROCm/HIP backend for **AMD RDNA4 GPUs (gfx1201, Radeon RX 9070 series) on Windows**. It is not affiliated with or endorsed by Sfumato AI. Report problems with the AMD build here, not upstream. Everything below this note is the upstream README; its NVIDIA benchmarks, releases and install commands describe the original CUDA engine.
+> **This is `tela-amd`, an unofficial community fork of [sfumato-ai/tela](https://github.com/sfumato-ai/tela)** that adds a ROCm/HIP backend for **AMD RDNA4 GPUs (gfx1201, Radeon RX 9070 series) on Windows**. It is not affiliated with or endorsed by Sfumato AI. Report problems with the AMD build here, not upstream. The [original tela README](#original-tela-readme) follows the fork sections; its NVIDIA benchmarks, releases and install commands describe the original CUDA engine.
 
 ## About this fork
 
@@ -25,7 +17,7 @@ Bare-metal C++20 and CUDA inference for MiniMax-H3 video, audio, and 16 MP still
 - **License:** the same [Business Source License 1.1](LICENSE) (`BUSL-1.1`) as upstream, unchanged, with Sfumato AI's Additional Use Grant and commercial-use terms (free production use for individuals, non-commercial research, and organizations under USD 1M in Total Finances; each version becomes Apache-2.0 four years after its release). BUSL-1.1 covers modified copies and derivative works too. Every changed upstream file is marked `tela-amd` in the code and listed in [`native/hip/README.md`](native/hip/README.md#modified-upstream-files).
 - **Upstream changes:** this fork tracks `sfumato-ai/tela` and may lag behind it.
 
-### tela studio
+## tela studio
 
 `tela studio` is this fork's browser page for hand-driven renders. Drop in reference pictures, videos and audio, write a prompt from a template, pick weights and attention, press Render, and watch the sampler step by step. It runs on the same engine as `tela serve`, so agents keep the CLI and the HTTP API.
 
@@ -42,7 +34,7 @@ tela studio --checkpoint minimax-h3-ref2va-int4.safetensors
 
 Details are in [`docs/studio.md`](docs/studio.md).
 
-### Benchmarks on AMD (RX 9070, 16 GB)
+## Benchmarks on AMD (RX 9070, 16 GB)
 
 The upstream benchmark workloads rerun on an **AMD Radeon RX 9070 (gfx1201, 16 GB, ROCm/HIP 7.2, Windows 11)**. Inputs, prompts and seeds come from [`sfumato-ai/tela-showcase`](https://huggingface.co/datasets/sfumato-ai/tela-showcase). The renders use the INT4 checkpoints with `--quant dit=w4a8 --quant vae-video-dec=int8`, the Pika LoRA as `:branch`, and the default 6-step schedule. Each is a single CLI `tela render` after a warm-up run of the same job, so wall time includes the model load. The RTX 4090 column holds upstream's own `dit=w4a8` numbers from [`metrics_4090.json`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/metrics/metrics_4090.json), measured with the same configuration.
 
@@ -67,6 +59,24 @@ How to read these:
 - **Video doesn't fit in 16 GB.** The two Ref2VA workloads stream 7 of the 50 DiT blocks from host RAM. Upstream peaked at `15.7` to `17.6 GiB` on the 4090. The 32B text encoder is also evicted after every prompt and reloaded on the next run, which is most of the `~20 s` encode time; upstream's warm `tela serve` encode is about `1.9 s`.
 - **Stills fit.** `16.82 MP` stills run fully resident (`0/50` streamed blocks).
 - **Not compared:** upstream publishes `16.82 MP` H3-Image numbers only for INT8 and NVFP4 on an RTX PRO 6000. Neither precision runs on this card, so the stills table has no upstream column.
+
+---
+
+## Original tela README
+
+Everything below is the upstream README of [sfumato-ai/tela](https://github.com/sfumato-ai/tela), kept as it is. It describes the original CUDA engine on NVIDIA GPUs.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/tela-banner-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/tela-banner-light.png">
+    <img alt="sfumato tela: bare-metal C++20 and CUDA inference engine for MiniMax-H3" src="docs/assets/tela-banner-dark.png" width="100%">
+  </picture>
+</p>
+
+<h3 align="center">
+Bare-metal C++20 and CUDA inference for MiniMax-H3 video, audio, and 16 MP stills
+</h3>
 
 <p align="center">
 | <a href="#about"><b>Why tela</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#visual-showcase"><b>Showcase</b></a> | <a href="#getting-started"><b>Quickstart</b></a> | <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><b>INT4 Weights</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4"><b>NVFP4 Weights</b></a> | <a href="skills/tela/SKILL.md"><b>Agent Skill</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
