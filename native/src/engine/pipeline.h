@@ -94,6 +94,7 @@ struct Pipeline {
     } catch (...) {}
   }
   virtual void set_cancel_flag(const std::atomic<bool>* flag) noexcept { (void)flag; }
+  virtual std::size_t held_bytes() const noexcept { return 0; }  // tela-amd: device bytes held between renders
 };
 
 struct Family {

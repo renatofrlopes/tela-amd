@@ -1571,6 +1571,8 @@ void release_scratch(Encoder& encoder) {
   encoder.d2h_stage.reset();
 }
 
+std::size_t device_bytes(const Encoder& encoder) { return encoder.arena.capacity(); }  // tela-amd: for h3_vram_held
+
 std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_rows, int cached_rows,
                                 std::size_t vram_budget, bool save_prefix, const Config& cfg) {
   const std::size_t slot_bytes = layer_slot_bytes(precision, cfg);

@@ -1,4 +1,5 @@
 #include "serve/internal.h"
+#include "studio_serve.h"  // tela-amd
 
 #include "engine/pipeline.h"
 
@@ -644,9 +645,27 @@ void send_not_found_or_405(const serve_detail::ServerCore& s, httplib::Response&
   send_json(res, 404, openai_error(404, "no route for " + std::string(method) + " " + std::string(p)));
 }
 
+bool is_studio_path(std::string_view p) noexcept { return p == "/studio" || p.starts_with("/studio/"); }  // tela-amd
+
 }
 
 void serve_detail::ServerCore::register_routes() {
+  if (backend.hub) {  // tela-amd: the payload cap admits a studio upload, so the other bodies keep --max-body-mb here
+    http.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
+      std::uint64_t n = 0;
+      if (req.path == "/studio/upload" || !read_integer(std::string_view(req.get_header_value("Content-Length")), n) ||
+          n <= (std::uint64_t(std::max<std::size_t>(1, backend.max_body_mb)) << 20))
+        return httplib::Server::HandlerResponse::Unhandled;
+      apply_cors(*this, res);
+      send_json(res, 413, openai_error(413, "request payload too large"));
+      return httplib::Server::HandlerResponse::Handled;
+    });
+    http.Post("/studio/upload", [this](const httplib::Request& req, httplib::Response& res, const httplib::ContentReader& read) {
+      dispatch_guarded(*this, req, res, [&] {  // streamed into the store, never buffered
+        handle_studio_upload(req, res, [&](const httplib::ContentReceiver& sink) { return read(sink); });
+      });
+    });
+  }
   http.set_error_handler([this](const httplib::Request&, httplib::Response& res) {
     apply_cors(*this, res);
     if (res.body.empty()) send_json(res, res.status, openai_error(res.status, res.status == 413 ? "request payload too large" : "http error"));
@@ -659,6 +678,7 @@ void serve_detail::ServerCore::register_routes() {
   http.Get(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) {
     dispatch_guarded(*this, req, res, [&] {
       const std::string& p = req.path;
+      if (is_studio_path(p)) { handle_studio(req, res); return; }  // tela-amd
       if (p == "/livez") { send_json(res, 200, {{"status", "ok"}, {"alive", true}}); return; }
       if (p == "/readyz") { handle_readyz(*this, res); return; }
       if (p == "/health") { handle_health(*this, res); return; }
@@ -705,6 +725,7 @@ void serve_detail::ServerCore::register_routes() {
   http.Post(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) {
     dispatch_guarded(*this, req, res, [&] {
       const std::string& p = req.path;
+      if (is_studio_path(p)) { handle_studio(req, res); return; }  // tela-amd
       if (p == "/free") {
         if (!backend.free_vram) { send_json(res, 500, openai_error(500, "free_vram unavailable")); return; }
         const auto [free_mb, total_mb] = backend.free_vram();
@@ -721,6 +742,7 @@ void serve_detail::ServerCore::register_routes() {
   http.Delete(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) {
     dispatch_guarded(*this, req, res, [&] {
       const std::string& p = req.path;
+      if (is_studio_path(p)) { handle_studio(req, res); return; }  // tela-amd
       if (p.starts_with("/v1/videos/") && !p.ends_with("/content") && !p.ends_with("/events")) {
         const std::string id(std::string_view(p).substr(11));
         bool not_found = false, conflict = false;

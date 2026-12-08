@@ -245,8 +245,19 @@ int main(int argc, char** argv) {
       const bf16 dummy{};
       require(!check::error_of([&] { norm::modulate(&dummy, &dummy, eps, nullptr, nullptr, 0, nullptr, 0, 5375, nullptr, nullptr); }).empty(),
               "a width that is not a multiple of 8 must throw");
+#if defined(TELA_HIP)
+      // tela-amd: tela's bit locks are NVIDIA's; HIP differs in the last bits (hardware exp2/rsqrt, FMA contraction).
+      // This is the gfx1201 (RX 9070) lock, written down after every oracle check passed; other AMD GPUs are unlocked.
+      constexpr std::uint64_t locked_hash_gfx1201 = 0x92cbccf72f37c873ull;
+      const bool hip_locked = tela_hip_is_arch("gfx1201");
+      std::printf("output hash %016llx (locked %016llx)\n", static_cast<unsigned long long>(hash),
+                  static_cast<unsigned long long>(hip_locked ? locked_hash_gfx1201 : hash));
+      require(!hip_locked || hash == locked_hash_gfx1201,
+              "outputs changed from the locked gfx1201 build: if on purpose, write the new hash into locked_hash_gfx1201");
+#else
       std::printf("output hash %016llx (locked %016llx)\n", static_cast<unsigned long long>(hash), static_cast<unsigned long long>(locked_hash));
       require(hash == locked_hash, "outputs changed from the locked build: if on purpose, write the new hash into locked_hash");
+#endif
     }
 
     {

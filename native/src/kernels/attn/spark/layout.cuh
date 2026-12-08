@@ -99,6 +99,15 @@ __device__ __forceinline__ void tile_qk(const std::int8_t* k_tile, const uint32_
   }
 }
 
+#if defined(TELA_HIP)
+// tela-amd: cp.async made synchronous.
+__device__ __forceinline__ void copy_async16_cached(void* dst, const void* src) {
+  *static_cast<uint4*>(dst) = *static_cast<const uint4*>(src);
+}
+__device__ __forceinline__ void commit_copies() {}
+template <int N>
+__device__ __forceinline__ void wait_copies() {}
+#else
 __device__ __forceinline__ void copy_async16_cached(void* dst, const void* src) {
   asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(uint32_t(__cvta_generic_to_shared(dst))), "l"(src));
 }
@@ -107,6 +116,7 @@ template <int N>
 __device__ __forceinline__ void wait_copies() {
   asm volatile("cp.async.wait_group %0;" ::"n"(N));
 }
+#endif
 
 struct SummaryScratch {
   float scores[tile];

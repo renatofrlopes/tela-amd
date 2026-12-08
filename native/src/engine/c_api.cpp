@@ -76,6 +76,16 @@ int h3_free_vram(h3_engine* engine) {
   return guarded(engine->error, [&] { h3::engine::detail::free_vram(*engine); });
 }
 
+// tela-amd
+int h3_caps(const h3_engine* engine, h3_cap* out, int capacity) {
+  return engine ? h3::engine::detail::caps(*engine, out, capacity) : 0;
+}
+
+// tela-amd
+size_t h3_vram_held(const h3_engine* engine) {
+  return engine ? h3::engine::detail::vram_held(*engine) : 0;
+}
+
 int h3_quantize_checkpoint(const char* const* options, int count, const char* out_path,
                            h3_progress_fn fn, void* ctx) {
   return guarded(open_error, [&] { h3::engine::detail::quantize_checkpoint(options, count, out_path, fn, ctx); });

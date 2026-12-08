@@ -372,7 +372,21 @@ void test_builtin_oracles() {
     std::printf("  %-26s med=%.5e max=%.5e bar=%.2e hash=%016llx\n", sp.name, err.median, err.max, sp.bar,
                 (unsigned long long)hash);
     check_or_die(std::isfinite(err.max) && err.max <= sp.bar, std::string(sp.name) + " exceeded FP64 oracle bar");
+#if defined(TELA_HIP)
+    // tela-amd: tela's bit locks are NVIDIA's; HIP differs in the last bits (hardware exp2/rsqrt, FMA contraction).
+    // This is the gfx1201 (RX 9070) lock, written down after every oracle check passed; other AMD GPUs are unlocked.
+    if (tela_hip_is_arch("gfx1201")) {
+      if (std::strcmp(sp.name, "builtin_lm_causal_195") == 0)
+        check_or_die(hash == 0xfad19feb03fa6623ull, "regression bit-lock mismatch on builtin_lm_causal_195 (gfx1201)");
+      if (std::strcmp(sp.name, "builtin_vision_72_1row") == 0)
+        check_or_die(hash == 0x582581c5612b5a65ull, "regression bit-lock mismatch on builtin_vision_72_1row (gfx1201)");
+      if (std::strcmp(sp.name, "builtin_vae_64_rms_rope24") == 0)
+        check_or_die(hash == 0x359916f03fba9b8aull, "regression bit-lock mismatch on builtin_vae_64_rms_rope24 (gfx1201)");
+    }
+    const int cc = 0;  // the fake 8.6 must not select the NVIDIA locks below
+#else
     const int cc = gpu::read(0).cc;
+#endif
     if (cc == 86 || cc == 89) {
       if (std::strcmp(sp.name, "builtin_lm_causal_195") == 0)
         check_or_die(hash == 0xc7d62ec80adfb4d8ull, "regression bit-lock mismatch on builtin_lm_causal_195 (sm_86/sm_89)");

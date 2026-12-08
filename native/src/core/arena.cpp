@@ -72,6 +72,70 @@ void Arena::resize(std::size_t bytes) {
   if (!try_resize(bytes)) CUDA_CHECK(cudaErrorMemoryAllocation);
 }
 
+#if defined(TELA_HIP)
+// tela-amd: under WDDM, one hipMalloc of a few GB lands in system memory once VRAM fragments, and kernels then
+// read it at PCIe speed. The arena reserves one virtual range and backs it with 64 MiB pieces that fit VRAM holes.
+namespace {
+constexpr std::size_t k_piece_bytes = std::size_t(64) << 20;
+}
+
+bool Arena::try_resize(std::size_t bytes) {
+  if (bytes == capacity_) return true;
+  release();
+  if (bytes == 0) return true;
+  int device = 0;
+  CUDA_CHECK(hipGetDevice(&device));
+  hipMemAllocationProp prop{};
+  prop.type = hipMemAllocationTypePinned;
+  prop.location.type = hipMemLocationTypeDevice;
+  prop.location.id = device;
+  const std::size_t reserved = round_up(bytes, k_piece_bytes);
+  void* va = nullptr;
+  CUDA_CHECK(hipMemAddressReserve(&va, reserved, k_piece_bytes, nullptr, 0));
+  base_ = static_cast<std::byte*>(va);
+  pieces_.reserve(reserved / k_piece_bytes);
+  for (std::size_t off = 0; off < reserved; off += k_piece_bytes) {
+    hipMemGenericAllocationHandle_t piece = nullptr;
+    hipError_t err = hipMemCreate(&piece, k_piece_bytes, &prop, 0);
+    if (err == hipErrorOutOfMemory) {
+      (void)hipGetLastError();
+      capacity_ = reserved;
+      release();
+      return false;
+    }
+    if (err == hipSuccess) {
+      err = hipMemMap(base_ + off, k_piece_bytes, 0, piece, 0);
+      if (err != hipSuccess) (void)hipMemRelease(piece);
+    }
+    if (err != hipSuccess) {
+      capacity_ = reserved;
+      release();
+      CUDA_CHECK(err);
+    }
+    pieces_.push_back(piece);
+  }
+  hipMemAccessDesc access{};
+  access.location = prop.location;
+  access.flags = hipMemAccessFlagsProtReadWrite;
+  CUDA_CHECK(hipMemSetAccess(base_, reserved, &access, 1));
+  capacity_ = bytes;
+  return true;
+}
+
+void Arena::release() noexcept {
+  if (base_ != nullptr) {
+    (void)hipDeviceSynchronize();  // teardown only: unmapping does not wait for in-flight kernels
+    for (std::size_t i = 0; i < pieces_.size(); ++i) {
+      (void)hipMemUnmap(base_ + i * k_piece_bytes, k_piece_bytes);
+      (void)hipMemRelease(static_cast<hipMemGenericAllocationHandle_t>(pieces_[i]));
+    }
+    (void)hipMemAddressFree(base_, round_up(capacity_, k_piece_bytes));
+  }
+  pieces_.clear();
+  base_ = nullptr;
+  capacity_ = 0;
+}
+#else
 bool Arena::try_resize(std::size_t bytes) {
   if (bytes == capacity_) return true;
   release();
@@ -95,5 +159,6 @@ void Arena::release() noexcept {
   base_ = nullptr;
   capacity_ = 0;
 }
+#endif
 
 }

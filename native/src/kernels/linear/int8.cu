@@ -8,12 +8,16 @@
 #include "kernels/linear/linear.h"
 #include "kernels/norm/find_mod.cuh"
 
+#if !defined(TELA_HIP)
 #include <cutlass/cutlass.h>
 #include <cutlass/gemm/device/gemm_universal_adapter.h>
 #include <cutlass/gemm/kernel/default_gemm_universal_with_visitor.h>
 #include <cutlass/gemm/threadblock/default_mma.h>
 #include <cutlass/gemm/threadblock/threadblock_swizzle.h>
 #include <cutlass/epilogue/threadblock/fusion/visitors.hpp>
+#else
+#include "tela_hip/wmma.h"  // tela-amd: RDNA4 INT8 WMMA GEMM below
+#endif
 
 #include <stdexcept>
 #include <string>
@@ -133,7 +137,7 @@ __global__ void __launch_bounds__(Warps * 32, Passes <= 2 ? 4 : (Passes <= 6 ? 2
 #pragma unroll
     for (int j = 0; j < 16; ++j) peak = fmaxf(peak, fabsf(v[p][j]));
     // Prevents ptxas hoisting pass p+1 loads across rotate_group16 (0 spills on sm_120).
-    if constexpr (Passes > 1) asm volatile("" : "+f"(peak));
+    if constexpr (Passes > 1) TELA_SCHED_BARRIER1(peak);  // tela-amd: "+v" under HIP
   }
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) peak = fmaxf(peak, __shfl_xor_sync(all_lanes, peak, offset));
@@ -844,7 +848,7 @@ __global__ void __launch_bounds__(norm_warps * 32, (Passes <= 2 && !HasResidual)
       for (int j = 0; j < 16; ++j) peak = fmaxf(peak, fabsf(v[p][j]));
     }
     // Stops ptxas hoisting pass p+1 parameter loads ahead of pass p rotate_group16 (0 spills).
-    asm volatile("" : "+f"(peak));
+    TELA_SCHED_BARRIER1(peak);
   }
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) peak = fmaxf(peak, __shfl_xor_sync(all_lanes, peak, offset));
@@ -903,6 +907,277 @@ void launch_quantize_norm(int n_groups, const NormArgs& a, bool has_residual, __
   }
 }
 
+#if defined(TELA_HIP)
+// tela-amd: CUTLASS (NVIDIA-only) is replaced on HIP by an RDNA4 INT8 WMMA GEMM with the same three epilogues,
+// rounded per element exactly as below; int32 sums are exact, so the layout of the tiles never changes a bit.
+//   plain : y[r,c]  = bf16(acc * xs[r] * ws[c] + bias[c])
+//   gate  : h[r,c]  = bf16(bf16(acc * xs[r] * ws[c] + bias[c]) * gate(r,c) + h[r,c])
+//   swiglu: y[r,j]  = bf16(silu(g) * u), g/u from weight rows j and j + h (no intermediate rounding)
+enum class Int8Epi : std::uint8_t { plain, gate, swiglu };
+
+struct Int8GemmArgs {
+  int m, n, k;  // n = output columns (h for swiglu)
+  const std::int8_t* a;
+  const float* x_scale;
+  const std::int8_t* w;
+  const float* w_scale;
+  const __nv_bfloat16* bias;
+  __nv_bfloat16* y;  // output (gate: the h rows at begin)
+  const float* table;
+  int stride;
+  const norm::Range* ranges;
+  int count, begin;
+  const std::int32_t* row_mod;
+};
+
+// 128 x 256 tiles of B rows (plain/gate: 256 output columns; swiglu: 128, with the gate and up weight rows as two
+// 128-row B tiles), K step 64, 8 waves as 2 (m) x 4 (n). Each wave owns 64 rows x 64 B rows: 16 accumulators of
+// v_wmma_i32_16x16x16_iu8. LDS is double-buffered: the global loads of step k+1 are in flight during the WMMAs of
+// step k and land in the other buffer, so each K step needs one barrier. The epilogue stages each wave's bf16
+// results in the freed LDS and writes them as 16-byte row chunks.
+constexpr int i8_threads = 256, i8_wrows = 64;  // 64 rows per wave
+constexpr int i8_bm = 2 * i8_wrows, i8_brows = 256, i8_bk = 64;
+constexpr int i8_ld = i8_bk + 8;  // 72-byte LDS rows: 8-byte aligned, spread banks
+
+// Workgroup barrier ordering LDS only. __syncthreads also orders global memory, which on gfx12 invalidates the
+// vector L0 cache at every K step.
+__device__ __forceinline__ void lds_barrier() {
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+  __builtin_amdgcn_s_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+// Full: k % 64 == 0, so every chunk is in bounds along K and loads are plain 16-byte vector loads. The general
+// kernel's bytewise tail path costs enough registers to spill the accumulators, so it is a separate instantiation.
+template <Int8Epi E, bool Full>
+__global__ void __launch_bounds__(i8_threads) int8_gemm_kernel(Int8GemmArgs p) {
+  using tela_hip::wmma::v2i;
+  using tela_hip::wmma::v8i;
+  constexpr int nb = E == Int8Epi::swiglu ? 2 : 1;
+  constexpr int bn = i8_brows / nb;  // output columns per tile
+  constexpr int wcols = bn / 4;  // output columns per wave
+  constexpr int ns = wcols / 16;  // 16-column WMMA tiles per wave and B tile
+  constexpr int mi_n = i8_wrows / 16;  // 16-row WMMA tiles per wave
+  constexpr int a_chunks = i8_bm * 4 / i8_threads, b_chunks = i8_brows * 4 / i8_threads;  // 16-byte chunks per thread
+  // smem layout per stage: the A tile, then B tile b at rows [b * bn, (b + 1) * bn).
+  __shared__ __align__(16) std::int8_t tiles[2][(i8_bm + i8_brows) * i8_ld];
+  auto as = [&](int buf) { return &tiles[buf][0]; };
+  auto bs = [&](int buf) { return &tiles[buf][i8_bm * i8_ld]; };
+  __shared__ int row_mod[E == Int8Epi::gate ? i8_bm : 1];
+
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int wm = warp >> 2, wn = warp & 3;
+  const int lrow = lane & 15, lk = (lane >> 4) * 8;
+  const int row0 = blockIdx.y * i8_bm, col0 = blockIdx.x * bn;
+  const bool vec = (p.k % 16) == 0;
+
+  // Thread t moves 16-byte chunks t + 256 h of the A and B tiles (4 chunks per 64-byte row). The general path
+  // recomputes addresses per load: keeping six 64-bit row pointers live across the K loop spills the accumulators.
+  auto load_chunk = [&](const std::int8_t* src, bool row_ok, int k) -> uint4 {
+    if constexpr (Full) return row_ok ? __ldg(reinterpret_cast<const uint4*>(src + k)) : make_uint4(0, 0, 0, 0);
+    if (row_ok && vec && k < p.k) return __ldg(reinterpret_cast<const uint4*>(src + k));
+    std::uint32_t w[4] = {0, 0, 0, 0};  // unrolled, so the words stay in registers
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+      if (row_ok && k + i < p.k) w[i >> 2] |= std::uint32_t(static_cast<std::uint8_t>(src[k + i])) << (8 * (i & 3));
+    return make_uint4(w[0], w[1], w[2], w[3]);
+  };
+  uint4 ra[a_chunks], rb[b_chunks];
+  // Full: rows past m or n are clamped to the last row instead of zeroed (their sums are never stored), so each
+  // chunk is an unconditional load from a uniform tile base plus a 32-bit register offset fixed for the K loop.
+  const std::int8_t* const a_base = p.a + std::size_t(row0) * p.k;
+  const std::int8_t* const b_base = p.w + std::size_t(col0) * p.k;
+  std::uint32_t a_off[a_chunks], b_off[b_chunks];
+  if constexpr (Full) {
+#pragma unroll
+    for (int h = 0; h < a_chunks; ++h) {
+      const int r = min(row0 + ((tid + h * i8_threads) >> 2), p.m - 1) - row0;
+      a_off[h] = std::uint32_t(r) * p.k + (tid & 3) * 16;
+    }
+#pragma unroll
+    for (int h = 0; h < b_chunks; ++h) {
+      const int r = (tid + h * i8_threads) >> 2, wc = min(col0 + r % bn, p.n - 1);
+      b_off[h] = std::uint32_t(wc + (r / bn) * p.n - col0) * p.k + (tid & 3) * 16;
+    }
+  }
+  auto load_tile = [&](int k0) {
+    if constexpr (Full) {
+#pragma unroll
+      for (int h = 0; h < a_chunks; ++h) ra[h] = __ldg(reinterpret_cast<const uint4*>(a_base + k0 + a_off[h]));
+#pragma unroll
+      for (int h = 0; h < b_chunks; ++h) rb[h] = __ldg(reinterpret_cast<const uint4*>(b_base + k0 + b_off[h]));
+      return;
+    }
+    const int k = k0 + (tid & 3) * 16;  // c & 3 == tid & 3 for every chunk
+#pragma unroll
+    for (int h = 0; h < a_chunks; ++h) {
+      const int r = row0 + ((tid + h * i8_threads) >> 2);
+      ra[h] = load_chunk(p.a + std::size_t(r < p.m ? r : 0) * p.k, r < p.m, k);
+    }
+#pragma unroll
+    for (int h = 0; h < b_chunks; ++h) {
+      const int r = (tid + h * i8_threads) >> 2, wc = col0 + r % bn;
+      rb[h] = load_chunk(p.w + std::size_t(wc < p.n ? wc + (r / bn) * p.n : 0) * p.k, wc < p.n, k);
+    }
+  };
+  auto store_chunk = [](std::int8_t* tile, int c, uint4 v) {
+    std::int8_t* d = tile + (c >> 2) * i8_ld + (c & 3) * 16;
+    *reinterpret_cast<uint2*>(d) = make_uint2(v.x, v.y);
+    *reinterpret_cast<uint2*>(d + 8) = make_uint2(v.z, v.w);
+  };
+  auto store_tile = [&](int buf) {
+#pragma unroll
+    for (int h = 0; h < a_chunks; ++h) store_chunk(as(buf), tid + h * i8_threads, ra[h]);
+#pragma unroll
+    for (int h = 0; h < b_chunks; ++h) store_chunk(bs(buf), tid + h * i8_threads, rb[h]);
+  };
+
+  if constexpr (E == Int8Epi::gate) {
+    if (tid < i8_bm) {
+      const int r = row0 + tid;
+      row_mod[tid] = r < p.m ? norm::find_mod(p.ranges, p.count, p.row_mod, p.begin + r) : 0;
+    }
+  }
+
+  v8i acc[nb][mi_n][ns];
+#pragma unroll
+  for (int b = 0; b < nb; ++b)
+#pragma unroll
+    for (int mi = 0; mi < mi_n; ++mi)
+#pragma unroll
+      for (int ni = 0; ni < ns; ++ni) acc[b][mi][ni] = v8i{0, 0, 0, 0, 0, 0, 0, 0};
+
+  load_tile(0);
+  store_tile(0);
+  __syncthreads();
+  for (int k0 = 0, buf = 0; k0 < p.k; k0 += i8_bk, buf ^= 1) {
+    const bool more = k0 + i8_bk < p.k;
+    if (more) load_tile(k0 + i8_bk);
+    const std::int8_t* at = as(buf) + (wm * i8_wrows + lrow) * i8_ld + lk;
+    const std::int8_t* bt = bs(buf) + (wn * wcols + lrow) * i8_ld + lk;
+#pragma unroll
+    for (int s = 0; s < i8_bk / 16; ++s) {
+      v2i fa[mi_n], fb[nb][ns];
+#pragma unroll
+      for (int mi = 0; mi < mi_n; ++mi) fa[mi] = tela_hip::wmma::lds_v2i(at + mi * 16 * i8_ld + s * 16);
+#pragma unroll
+      for (int b = 0; b < nb; ++b)
+#pragma unroll
+        for (int ni = 0; ni < ns; ++ni) fb[b][ni] = tela_hip::wmma::lds_v2i(bt + (b * bn + ni * 16) * i8_ld + s * 16);
+#pragma unroll
+      for (int b = 0; b < nb; ++b)
+#pragma unroll
+        for (int ni = 0; ni < ns; ++ni)
+#pragma unroll
+          for (int mi = 0; mi < mi_n; ++mi) acc[b][mi][ni] = tela_hip::wmma::mma_s8(fa[mi], fb[b][ni], acc[b][mi][ni]);
+    }
+    // Keeps the smem stores after the WMMAs: hoisted above them, their wait on the loads stalls the K step.
+    __builtin_amdgcn_sched_barrier(0);
+    if (more) store_tile(buf ^ 1);  // the other buffer: its last readers finished before the previous barrier
+    lds_barrier();
+  }
+
+  // Epilogue, per wave in passes of 32 columns: the lane's values (column lane%16, rows 8*(lane/16) + v of each
+  // 16 x 16 tile) are rounded to bf16 into the wave's 64 x 32 smem tile, which is then written out as 16-byte row
+  // chunks; the gate reads h and its table row in the same chunks. The last K step ended with a barrier, so the
+  // tiles are free: each wave owns a 64-row slice of them with 72-byte rows.
+  constexpr int pass_cols = 32, passes = wcols / pass_cols, pass_ns = pass_cols / 16;
+  constexpr int st_ld = pass_cols * 2 + 8;
+  static_assert(i8_threads / 32 * i8_wrows * st_ld <= int(sizeof(tiles)));
+  std::int8_t* const stage = &tiles[0][0] + warp * i8_wrows * st_ld;
+  const bool vec_out = p.n % 8 == 0 && (reinterpret_cast<std::uintptr_t>(p.y) & 15) == 0;
+  float xs[mi_n][8];
+#pragma unroll
+  for (int mi = 0; mi < mi_n; ++mi)
+#pragma unroll
+    for (int v = 0; v < 8; ++v) xs[mi][v] = p.x_scale[min(row0 + wm * i8_wrows + mi * 16 + lk + v, p.m - 1)];
+#pragma unroll
+  for (int ps = 0; ps < passes; ++ps) {
+#pragma unroll
+    for (int j = 0; j < pass_ns; ++j) {
+      const int ni = ps * pass_ns + j;
+      const int c = min(col0 + wn * wcols + ni * 16 + lrow, p.n - 1);  // columns past n are never written
+      const float ws0 = p.w_scale[c];
+      const float bias0 = p.bias ? __bfloat162float(p.bias[c]) : 0.f;
+      float ws1 = 0.f, bias1 = 0.f;
+      if constexpr (E == Int8Epi::swiglu) {
+        ws1 = p.w_scale[c + p.n];
+        bias1 = p.bias ? __bfloat162float(p.bias[c + p.n]) : 0.f;
+      }
+#pragma unroll
+      for (int mi = 0; mi < mi_n; ++mi)
+#pragma unroll
+        for (int v = 0; v < 8; ++v) {
+          float out;
+          if constexpr (E == Int8Epi::swiglu) {
+            const float g = float(acc[0][mi][ni][v]) * xs[mi][v] * ws0 + bias0;
+            const float u = float(acc[1][mi][ni][v]) * xs[mi][v] * ws1 + bias1;
+            out = __fdividef(g, 1.f + __expf(-g)) * u;
+          } else {
+            out = float(acc[0][mi][ni][v]) * xs[mi][v] * ws0 + bias0;
+          }
+          *reinterpret_cast<__nv_bfloat16*>(stage + (mi * 16 + lk + v) * st_ld + (j * 16 + lrow) * 2) =
+              __float2bfloat16_rn(out);
+        }
+    }
+    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront", "local");  // lanes read what other lanes wrote
+#pragma unroll
+    for (int i = 0; i < i8_wrows * pass_cols / 8 / 32; ++i) {
+      const int q = lane + 32 * i, lr = q / (pass_cols / 8), c8 = q % (pass_cols / 8) * 8;
+      const int r = row0 + wm * i8_wrows + lr, c = col0 + wn * wcols + ps * pass_cols + c8;
+      if (r >= p.m || c >= p.n) continue;
+      const std::int8_t* src = stage + lr * st_ld + c8 * 2;
+      const uint2 lo = *reinterpret_cast<const uint2*>(src), hi = *reinterpret_cast<const uint2*>(src + 8);
+      uint4 pk = make_uint4(lo.x, lo.y, hi.x, hi.y);
+      __nv_bfloat16* dst = p.y + std::size_t(r) * p.n + c;
+      const bool vec = vec_out && c + 8 <= p.n;
+      if constexpr (E == Int8Epi::gate) {
+        const float* gate = p.table + std::size_t(row_mod[r - row0]) * p.stride + c;
+        __nv_bfloat16 vb[8], h[8];
+        float g[8];
+        *reinterpret_cast<uint4*>(vb) = pk;
+        if (vec) {
+          *reinterpret_cast<uint4*>(h) = *reinterpret_cast<const uint4*>(dst);
+          *reinterpret_cast<float4*>(g) = __ldg(reinterpret_cast<const float4*>(gate));
+          *reinterpret_cast<float4*>(g + 4) = __ldg(reinterpret_cast<const float4*>(gate + 4));
+        } else {
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            h[e] = c + e < p.n ? dst[e] : __float2bfloat16_rn(0.f);
+            g[e] = c + e < p.n ? gate[e] : 0.f;
+          }
+        }
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+          vb[e] = __float2bfloat16_rn(fmaf(__bfloat162float(vb[e]), g[e], __bfloat162float(h[e])));
+        pk = *reinterpret_cast<const uint4*>(vb);
+      }
+      if (vec) {
+        *reinterpret_cast<uint4*>(dst) = pk;
+      } else {
+        const __nv_bfloat16* e8 = reinterpret_cast<const __nv_bfloat16*>(&pk);
+        for (int e = 0; e < 8 && c + e < p.n; ++e) dst[e] = e8[e];
+      }
+    }
+    __builtin_amdgcn_fence(__ATOMIC_ACQ_REL, "wavefront", "local");  // the next pass overwrites the tile
+  }
+}
+
+template <Int8Epi E>
+void launch_int8_gemm(const Int8GemmArgs& args, cudaStream_t stream) {
+  constexpr int bn = E == Int8Epi::swiglu ? i8_brows / 2 : i8_brows;
+  if (std::size_t(args.n) * (E == Int8Epi::swiglu ? 2 : 1) * args.k > 0xffffffffu)
+    throw std::invalid_argument("int8 GEMM: the weight exceeds the kernel's 32-bit load offsets");
+  const dim3 grid(unsigned((args.n + bn - 1) / bn), unsigned((args.m + i8_bm - 1) / i8_bm));
+  if (args.k % i8_bk == 0) {
+    int8_gemm_kernel<E, true><<<grid, i8_threads, 0, stream>>>(args);
+  } else {
+    int8_gemm_kernel<E, false><<<grid, i8_threads, 0, stream>>>(args);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+#else
 template <class ThreadMap>
 struct VisitorGateGather {
   struct Arguments {
@@ -1546,6 +1821,8 @@ void run_gemm(const typename Adapter::Arguments& args, cudaStream_t stream, cons
   CUDA_CHECK(cudaGetLastError());
 }
 
+#endif  // TELA_HIP
+
 }
 
 namespace int8 {
@@ -1587,6 +1864,44 @@ Coded quantize_norm(const Norm& norm, __nv_bfloat16* x, int begin, int rows, int
   return out.view();
 }
 
+#if defined(TELA_HIP)
+void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
+  if (x.cols != w.cols) throw std::runtime_error("int8 multiply: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
+  if (x.rows == 0) return;
+  launch_int8_gemm<Int8Epi::plain>({.m = x.rows, .n = w.rows, .k = w.cols, .a = static_cast<const std::int8_t*>(x.codes),
+                                    .x_scale = x.scale, .w = static_cast<const std::int8_t*>(w.codes),
+                                    .w_scale = w.scale, .bias = w.bias, .y = y},
+                                   stream);
+}
+
+void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream) {
+  if (x.cols != w.cols) throw std::runtime_error("int8 multiply_gate: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
+  if (w.rows % 8 != 0 || gate.stride % 8 != 0) throw std::invalid_argument("int8 multiply_gate: width and table stride must be multiples of 8");
+  for (const void* p : {static_cast<const void*>(gate.h), static_cast<const void*>(gate.table)})
+    if (reinterpret_cast<std::uintptr_t>(p) % 16 != 0) throw std::invalid_argument("int8 multiply_gate: h and table must be 16-byte aligned");
+  if (x.rows == 0) return;
+  launch_int8_gemm<Int8Epi::gate>({.m = x.rows, .n = w.rows, .k = w.cols, .a = static_cast<const std::int8_t*>(x.codes),
+                                   .x_scale = x.scale, .w = static_cast<const std::int8_t*>(w.codes),
+                                   .w_scale = w.scale, .bias = w.bias, .y = gate.h + std::size_t(gate.begin) * w.rows,
+                                   .table = gate.table, .stride = gate.stride, .ranges = gate.ranges,
+                                   .count = gate.count, .begin = gate.begin, .row_mod = gate.row_mod},
+                                  stream);
+}
+
+void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
+  if (x.cols != w.cols) throw std::runtime_error("int8 multiply_swiglu: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
+  if (w.rows % 256 != 0) throw std::invalid_argument("int8 multiply_swiglu: weight rows must be a multiple of 256");
+  if (w.cols % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu: weight cols must be a multiple of 16");
+  if (reinterpret_cast<std::uintptr_t>(y) % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu: output must be 16-byte aligned");
+  if (x.rows == 0) return;
+  launch_int8_gemm<Int8Epi::swiglu>({.m = x.rows, .n = w.rows / 2, .k = w.cols,
+                                     .a = static_cast<const std::int8_t*>(x.codes), .x_scale = x.scale,
+                                     .w = static_cast<const std::int8_t*>(w.codes), .w_scale = w.scale,
+                                     .bias = w.bias, .y = y},
+                                    stream);
+}
+
+#else
 template <int SwizzleN>
 void launch_multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   using G = Gemm<SwizzleN>;
@@ -1679,6 +1994,25 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
   CUDA_CHECK(cudaGetLastError());
 }
 
+#endif  // TELA_HIP
+
+#if defined(TELA_HIP)
+// tela-amd: the fused CUDA kernel is CUTLASS-only. HIP runs the WMMA SwiGLU GEMM into bf16 (act_out when the caller
+// wants it, otherwise the scratch) and quantizes that: bit-exact with the unfused path.
+std::size_t swiglu_quant_scratch_bytes(int rows, int h) {
+  if (rows <= 0 || h <= 0) return 0;
+  return round_up(std::size_t(rows) * std::size_t(h) * sizeof(__nv_bfloat16), std::size_t(256));
+}
+
+Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_mem, void* scratch_f32,
+                               cudaStream_t stream, __nv_bfloat16* act_out) {
+  const int m = x.rows, h = w.rows / 2;
+  if (m == 0) return coded_at(fc2_codes_mem, m, h).view();
+  __nv_bfloat16* act = act_out ? act_out : static_cast<__nv_bfloat16*>(scratch_f32);
+  multiply_swiglu(x, w, act, stream);
+  return quantize(Input::plain, act, m, h, fc2_codes_mem, stream);
+}
+#else
 std::size_t swiglu_quant_scratch_bytes(int rows, int h) {
   if (rows <= 0 || h <= 0) return 0;
   return round_up(std::size_t(rows) * sizeof(unsigned), std::size_t(256)) +
@@ -1724,6 +2058,7 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_
   CUDA_CHECK(cudaGetLastError());
   return out.view();
 }
+#endif  // TELA_HIP
 
 void quantize_weight(const float* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream) {
   quantize_to(Weights{w}, static_cast<std::int8_t*>(out.codes), out.scale, out.rows, out.cols, seed.has_value(), seed.value_or(0), stream);

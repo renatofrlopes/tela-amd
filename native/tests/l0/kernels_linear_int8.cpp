@@ -260,7 +260,14 @@ int main(int argc, char** argv) {
     test_bias(rng);
     const std::uint64_t hash = lock_case();
     std::printf("  bit-lock %016llx\n", static_cast<unsigned long long>(hash));
+#if defined(TELA_HIP)
+    // tela-amd: tela's bit locks are NVIDIA's; HIP differs in the last bits (hardware exp2/rsqrt, FMA contraction).
+    // This is the gfx1201 (RX 9070) lock, written down after every oracle check passed; other AMD GPUs are unlocked.
+    constexpr std::uint64_t k_locked_hash_gfx1201 = 0xdaf1ffa30346ee87ull;
+    if (tela_hip_is_arch("gfx1201")) require(hash == k_locked_hash_gfx1201, "bit-lock: this build's outputs differ from the locked gfx1201 ones");
+#else
     require(hash == k_locked_hash, "bit-lock: this build's outputs differ from the locked ones");
+#endif
     test_linear(rng);
   });
 }

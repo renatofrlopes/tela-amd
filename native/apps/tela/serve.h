@@ -22,6 +22,11 @@ inline constexpr std::size_t k_max_video_jobs = 64;
 inline constexpr std::size_t k_max_image_artifacts = 32;
 inline constexpr int k_default_video_fps = 24;
 
+namespace studio {  // tela-amd: studio_hub.h and studio_store.h
+class Hub;
+class Store;
+}
+
 struct ServeConfig {
   std::string host = "127.0.0.1";
   int port = 8765;
@@ -39,6 +44,8 @@ struct ServeConfig {
   bool allow_legacy_render = false;
   std::vector<std::string> engine_options;
   engine::VideoEncodeOptions video_encode{};
+  bool studio = false;        // tela-amd: serve the studio page and its /studio/* routes
+  bool open_browser = false;  // tela-amd: tela studio opens the page once the engine is loaded
 };
 
 struct RenderResult {
@@ -87,6 +94,10 @@ struct RenderBackend {
   bool allow_legacy_render = false;
   bool preload_codecs = true;
   bool initially_ready = true;
+  std::shared_ptr<studio::Hub> hub;  // tela-amd: tela studio; null makes every /studio/* route 404
+  std::shared_ptr<studio::Store> store;
+  std::function<nlohmann::json()> caps;    // gpu_caps() once the engine is loaded, else {}
+  std::function<std::size_t()> vram_held;  // device bytes the engine holds, from HeldSnapshot
 };
 
 bool has_header_crlf(std::string_view value) noexcept;

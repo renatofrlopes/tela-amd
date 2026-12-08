@@ -3,11 +3,15 @@
 #include "kernels/common/launch.cuh"
 #include "kernels/conv/conv.h"
 
+#if defined(TELA_HIP)
+#include "tela_hip/wmma.h"  // tela-amd: RDNA4 WMMA implicit-GEMM convolution below
+#else
 #include <cutlass/conv/conv3d_problem_size.h>
 #include <cutlass/conv/kernel/default_conv3d_fprop.h>
 #include <cutlass/cutlass.h>
 #include <cutlass/epilogue/thread/linear_combination.h>
 #include <cutlass/gemm/threadblock/threadblock_swizzle.h>
+#endif
 
 #include <cmath>
 #include <cstdint>
@@ -19,6 +23,206 @@ namespace h3::conv {
 
 namespace {
 
+struct Epilogue {
+  const float* x_scale;
+  const float* w_scale;
+  const float* bias;
+  const __half* residual;
+  __half* y;
+  float* out_moments;
+  int rows_per_item, rows_per_frame, rows, k, out_groups;
+};
+
+#if defined(TELA_HIP)
+// tela-amd: CUTLASS (NVIDIA-only) is replaced on HIP by an RDNA4 WMMA implicit GEMM with the same epilogue,
+// y[row, col] = fp16(acc * x_scale[item] * w_scale[col] + bias[col] (+ residual)); INT8 sums are exact int32.
+// Layout: rows are output positions (n, z, p, q), columns output channels, K runs over (t, r, s, c) as the prepared
+// weight stores it. Inputs arrive padded, so gathers check only the matrix edges. 8 waves (2 x 4) compute a
+// 128 x 128 tile, 64 x 32 each, over 64-byte K steps double-buffered in smem.
+namespace igemm {
+constexpr int bm = 128, bn = 128, step_bytes = 64, ld = step_bytes + 16, threads = 256;
+using v8f = float __attribute__((ext_vector_type(8)));
+using v8h = _Float16 __attribute__((ext_vector_type(8)));
+using v8i = tela_hip::wmma::v8i;
+using v2i = tela_hip::wmma::v2i;
+}  // namespace igemm
+
+template <Format format>
+__global__ void __launch_bounds__(igemm::threads) implicit_gemm_kernel(const void* __restrict__ x_codes,
+                                                                       const void* __restrict__ w_codes, Shape in, int kt,
+                                                                       int kr, int ks, int stride_t, int stride_hw, int z,
+                                                                       int p, int q, Epilogue e) {
+  using namespace igemm;
+  constexpr bool is_int8 = format == Format::int8;
+  constexpr int elem = is_int8 ? 1 : 2, chunk = 16 / elem, step_k = step_bytes / elem, sub_k = 16;
+  using Acc = std::conditional_t<is_int8, v8i, v8f>;
+  __shared__ __align__(16) unsigned char smem[2][2][bm * ld];
+
+  const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, wm = wave & 1, wn = wave >> 1;
+  const int m0 = blockIdx.x * bm, n0 = blockIdx.y * bn, kk = kt * kr * ks * in.c, steps = (kk + step_k - 1) / step_k;
+  const int j = tid & 3, slot = tid >> 2;
+  const auto* xb = static_cast<const unsigned char*>(x_codes);
+  const auto* wb = static_cast<const unsigned char*>(w_codes);
+  const int row_c = in.w * in.c, plane_c = in.h * row_c;
+
+  std::size_t a_base[2];
+  bool a_ok[2];
+  const unsigned char* b_row[2];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int row = m0 + slot + 64 * i, col = n0 + slot + 64 * i;
+    a_ok[i] = row < e.rows;
+    const int qq = row % q, pp = (row / q) % p, zz = (row / (q * p)) % z, nn = row / (q * p * z);
+    a_base[i] = ((std::size_t(nn) * in.d + zz * stride_t) * in.h + pp * stride_hw) * std::size_t(row_c) +
+                std::size_t(qq * stride_hw) * in.c;
+    b_row[i] = col < e.k ? wb + std::size_t(col) * kk * elem : nullptr;
+  }
+
+  uint4 ra[2], rb[2];
+  const auto load = [&](int step) {
+    const int k = step * step_k + j * chunk;
+    const bool k_ok = k < kk;
+    int off = 0;
+    if (k_ok) {
+      const int tap = k / in.c, ch = k - tap * in.c, s = tap % ks, rt = tap / ks;
+      off = (rt / kr) * plane_c + (rt % kr) * row_c + s * in.c + ch;
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      ra[i] = k_ok && a_ok[i] ? *reinterpret_cast<const uint4*>(xb + (a_base[i] + off) * elem) : uint4{0, 0, 0, 0};
+      rb[i] = k_ok && b_row[i] ? *reinterpret_cast<const uint4*>(b_row[i] + std::size_t(k) * elem) : uint4{0, 0, 0, 0};
+    }
+  };
+  const auto store = [&](int buf) {
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      *reinterpret_cast<uint4*>(&smem[buf][0][(slot + 64 * i) * ld + j * 16]) = ra[i];
+      *reinterpret_cast<uint4*>(&smem[buf][1][(slot + 64 * i) * ld + j * 16]) = rb[i];
+    }
+  };
+
+  Acc acc[4][2];
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+    for (int ni = 0; ni < 2; ++ni) acc[mi][ni] = Acc{};
+
+  load(0);
+  store(0);
+  __syncthreads();
+  const int frag = (lane >> 4) * 8 * elem;
+  for (int st = 0; st < steps; ++st) {
+    const int cur = st & 1;
+    if (st + 1 < steps) load(st + 1);
+    const unsigned char* at = &smem[cur][0][(wm * 64 + (lane & 15)) * ld + frag];
+    const unsigned char* bt = &smem[cur][1][(wn * 32 + (lane & 15)) * ld + frag];
+#pragma unroll
+    for (int u = 0; u < step_k / sub_k; ++u) {
+      const int ub = u * sub_k * elem;
+      if constexpr (is_int8) {
+        v2i fa[4], fb[2];
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) fa[mi] = tela_hip::wmma::lds_v2i(at + mi * 16 * ld + ub);
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) fb[ni] = tela_hip::wmma::lds_v2i(bt + ni * 16 * ld + ub);
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+          for (int ni = 0; ni < 2; ++ni) acc[mi][ni] = tela_hip::wmma::mma_s8(fa[mi], fb[ni], acc[mi][ni]);
+      } else {
+        v8h fa[4], fb[2];
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi) fa[mi] = *reinterpret_cast<const v8h*>(at + mi * 16 * ld + ub);
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) fb[ni] = *reinterpret_cast<const v8h*>(bt + ni * 16 * ld + ub);
+#pragma unroll
+        for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+          for (int ni = 0; ni < 2; ++ni)
+            acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(fa[mi], fb[ni], acc[mi][ni]);
+      }
+    }
+    if (st + 1 < steps) store(cur ^ 1);
+    __syncthreads();
+  }
+
+  // D layout: lane l, element v holds row 8 * (l / 16) + v, column l % 16 of its 16 x 16 tile.
+#pragma unroll
+  for (int ni = 0; ni < 2; ++ni) {
+    const int col = n0 + wn * 32 + ni * 16 + (lane & 15);
+    if (col >= e.k) continue;
+    const float w_scale = is_int8 ? e.w_scale[col] : 1.f, bias = e.bias ? e.bias[col] : 0.f;
+#pragma unroll
+    for (int mi = 0; mi < 4; ++mi) {
+      const int row0 = m0 + wm * 64 + mi * 16 + (lane >> 4) * 8;
+#pragma unroll
+      for (int v = 0; v < 8; ++v) {
+        const int row = row0 + v;
+        if (row >= e.rows) break;
+        const float item_scale = is_int8 ? e.x_scale[row / e.rows_per_item] : 1.f;
+        float out = fmaf(float(acc[mi][ni][v]), item_scale * w_scale, bias);
+        const std::size_t at = std::size_t(row) * e.k + col;
+        if (e.residual) out += __half2float(e.residual[at]);
+        e.y[at] = __float2half_rn(out);
+      }
+    }
+  }
+}
+
+// Moments of fp16 outputs.
+__global__ void __launch_bounds__(256) conv_moments_kernel(Epilogue e) {
+  const int frame = blockIdx.x, g = blockIdx.y, per_group = e.k / e.out_groups;
+  const std::size_t count = std::size_t(e.rows_per_frame) * per_group;
+  float sum = 0.f, sq = 0.f;
+  for (std::size_t i = threadIdx.x; i < count; i += blockDim.x) {
+    const int r = int(i / per_group), c = g * per_group + int(i % per_group);
+    const float v = __half2float(e.y[(std::size_t(frame) * e.rows_per_frame + r) * e.k + c]);
+    sum += v;
+    sq = fmaf(v, v, sq);
+  }
+  __shared__ float s_sum[256], s_sq[256];
+  s_sum[threadIdx.x] = sum, s_sq[threadIdx.x] = sq;
+  __syncthreads();
+  for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+    if (int(threadIdx.x) < off) s_sum[threadIdx.x] += s_sum[threadIdx.x + off], s_sq[threadIdx.x] += s_sq[threadIdx.x + off];
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    const std::size_t base = std::size_t(frame) * e.out_groups + g;
+    e.out_moments[base * 2] = s_sum[0];
+    e.out_moments[base * 2 + 1] = s_sq[0];
+  }
+}
+
+template <Format format, bool Fp16Acc = false>
+void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, const __half* residual, __half* y,
+              float* out_moments, int out_groups, cudaStream_t stream) {
+  const Shape in = x.shape;
+  H3_CHECK(in.c == w.c, "convolve: channels must match");
+  H3_CHECK(stride_t > 0 && stride_hw > 0 && in.d >= w.t && in.h >= w.r && in.w >= w.s,
+           "convolve: invalid stride or spatial extent smaller than filter");
+  if constexpr (format == Format::int8) {
+    H3_CHECK(x.scale && w.scale, "convolve: int8 requires x.scale and w.scale");
+  }
+  const int z = (in.d - w.t) / stride_t + 1, p = (in.h - w.r) / stride_hw + 1, q = (in.w - w.s) / stride_hw + 1;
+  if (in.n <= 0 || z <= 0 || p <= 0 || q <= 0 || w.k <= 0) return;
+  constexpr int chunk = format == Format::int8 ? 16 : 8;
+  H3_CHECK(in.c % chunk == 0, "convolve: input channels must be a multiple of " + std::to_string(chunk));
+  H3_CHECK(reinterpret_cast<std::uintptr_t>(x.codes) % 16 == 0 && reinterpret_cast<std::uintptr_t>(w.codes) % 16 == 0,
+           "convolve: x and w codes must be 16-byte aligned");
+  const Epilogue e{x.scale, w.scale, w.bias, residual, y, out_moments, z * p * q, p * q, in.n * z * p * q, w.k, out_groups};
+  const dim3 grid(unsigned((e.rows + igemm::bm - 1) / igemm::bm), unsigned((w.k + igemm::bn - 1) / igemm::bn));
+  implicit_gemm_kernel<format><<<grid, igemm::threads, 0, stream>>>(x.codes, w.codes, in, w.t, w.r, w.s, stride_t,
+                                                                     stride_hw, z, p, q, e);
+  CUDA_CHECK(cudaGetLastError());
+  if (out_moments != nullptr && out_groups > 0) {
+    H3_CHECK(w.k % out_groups == 0, "convolve: out_moments requires k divisible by out_groups");
+    conv_moments_kernel<<<dim3(unsigned(in.n * z), unsigned(out_groups)), 256, 0, stream>>>(e);
+    CUDA_CHECK(cudaGetLastError());
+  }
+}
+
+#else
 template <Format format, bool Fp16Acc = false>
 struct Operands;
 
@@ -46,15 +250,6 @@ struct Operands<Format::int8, false> {
   using Math = cutlass::arch::OpMultiplyAddSaturate;
 };
 
-struct Epilogue {
-  const float* x_scale;
-  const float* w_scale;
-  const float* bias;
-  const __half* residual;
-  __half* y;
-  float* out_moments;
-  int rows_per_item, rows_per_frame, rows, k, out_groups;
-};
 
 template <Format format, bool Fp16Acc, int block_m, int block_n, int block_k, int warp_m, int warp_n, int stages>
 struct Tile {
@@ -373,6 +568,8 @@ void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, cons
   if (wide && format == Format::fp16 && c >= 256) return run.template operator()<64, 256, 32, 64, 3>();
   run.template operator()<128, 256, 64, 64, 3>();
 }
+
+#endif  // TELA_HIP
 
 template <Format format>
 __global__ void prepare_weight_kernel(const __half* w, const __half* bias, int c, int t_all, int t_begin, Weight out) {

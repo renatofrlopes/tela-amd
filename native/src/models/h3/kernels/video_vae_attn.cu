@@ -8,6 +8,10 @@
 
 #include <cstddef>
 
+#if defined(TELA_HIP)
+#include "tela_hip/wmma.h"
+#endif
+
 namespace h3::vae {
 namespace {
 
@@ -203,6 +207,29 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
     l2::st16<l2::Evict::first>(vt_tile + tid, reinterpret_cast<const uint4*>(sm_out)[tid], pol);
   }
   h3::kernels::pdl_launch_dependents();
+}
+
+// Hadamard-rotates and int4-quantizes 8 attention-output rows a warp staged at epi_w[r * 68 + d] (rows from seg0 on).
+__device__ __forceinline__ void store_quant_rows(const float* epi_w, int lane, int seg0, int S, int b, int h,
+                                                 std::uint8_t* __restrict__ q_out, __half* __restrict__ s_out,
+                                                 int s_out_stride) {
+  const int qw = lane >> 3, l8 = lane & 7;
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    const int r_loc = p * 4 + qw;
+    const int r_seg = seg0 + r_loc;
+    if (r_seg < S) {
+      const float4 a4 = *reinterpret_cast<const float4*>(&epi_w[r_loc * 68 + l8 * 8]);
+      const float4 b4 = *reinterpret_cast<const float4*>(&epi_w[r_loc * 68 + l8 * 8 + 4]);
+      float v[8] = {a4.x, a4.y, a4.z, a4.w, b4.x, b4.y, b4.z, b4.w};
+      h3::linear::int4::detail::walsh_hadamard<64>(v, l8);
+      __half sh;
+      const std::uint32_t packed = h3::linear::int4::detail::quantize_group_pack<64>(v, 1.0f, sh);
+      const int g_row = b * S + r_seg;
+      l2::store_u32_cs(q_out + std::size_t(g_row) * (k_dec_dim / 2) + h * 32 + l8 * 4, packed);
+      if (l8 == 0) s_out[std::size_t(h) * s_out_stride + g_row] = sh;
+    }
+  }
 }
 
 template <bool IsFp8, bool OutputBf16>
@@ -482,7 +509,6 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
     __syncthreads();
     float* epi_w = reinterpret_cast<float*>(kv_smem) + warp * (8 * 68);
     const int gid = lane >> 2;
-    const int qw = lane >> 3, l8 = lane & 7;
 #pragma unroll
     for (int half = 0; half < 2; ++half) {
       const float sc = (half == 0) ? inv_l0 : inv_l1;
@@ -495,26 +521,177 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
         epi_w[gid * 68 + nt * 8 + col_pair + 1] = fv.y * sc;
       }
       __syncwarp();
-#pragma unroll
-      for (int p = 0; p < 2; ++p) {
-        const int r_loc = p * 4 + qw;
-        const int r_seg = q_row0 + half * 8 + r_loc;
-        if (r_seg < S) {
-          const float4 a4 = *reinterpret_cast<const float4*>(&epi_w[r_loc * 68 + l8 * 8]);
-          const float4 b4 = *reinterpret_cast<const float4*>(&epi_w[r_loc * 68 + l8 * 8 + 4]);
-          float v[8] = {a4.x, a4.y, a4.z, a4.w, b4.x, b4.y, b4.z, b4.w};
-          h3::linear::int4::detail::walsh_hadamard<64>(v, l8);
-          __half sh;
-          const std::uint32_t packed = h3::linear::int4::detail::quantize_group_pack<64>(v, 1.0f, sh);
-          const int g_row = b * S + r_seg;
-          l2::store_u32_cs(q_out + std::size_t(g_row) * (k_dec_dim / 2) + h * 32 + l8 * 4, packed);
-          if (l8 == 0) s_out[std::size_t(h) * s_out_stride + g_row] = sh;
-        }
-      }
+      store_quant_rows(epi_w, lane, q_row0 + half * 8, S, b, h, q_out, s_out, s_out_stride);
       __syncwarp();
     }
   }
 }
+
+
+#if defined(TELA_HIP)
+// tela-amd: RDNA4 WMMA form of attend_dec_quant_kernel<false, *>. Each wave computes S^T = K Q^T and O^T = V^T P^T, so
+// a lane owns query lane%16 and its u8 P bytes are the B operand of the PV product. V slot 4 t4 + j of each 16-key chunk
+// holds key attn_orig_k, so wave row r of the score tile loads key chunk_key(r). Integer sums are exact and every float op
+// matches the mma.sync kernel element for element (l stays as the four per-quad partials), so outputs are bit-identical.
+namespace wm = tela_hip::wmma;
+
+__device__ __forceinline__ int chunk_key(int r) { return 8 * ((r >> 1) & 1) + 2 * (r >> 2) + (r & 1); }
+
+template <bool OutputBf16>
+__global__ void __launch_bounds__(256, 2)
+attend_dec_wmma(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_out, __half* __restrict__ s_out, int s_out_stride,
+                __nv_bfloat16* __restrict__ bf16_out) {
+  constexpr int kStages = 3, kTileBytes = k_attn_tile * k_dec_head_dim, kSteps = k_dec_head_dim / 16;
+  constexpr float kU8Shift = 7.99435344f;
+  __shared__ __align__(128) std::uint8_t kv_smem[kStages * 2 * kTileBytes];
+  __shared__ __align__(16) float vs_smem[kStages][k_dec_head_dim];
+
+  const int q_block = blockIdx.x, bh = blockIdx.y;
+  const int b = bh / k_dec_heads, h = bh % k_dec_heads;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, half = 8 * (lane >> 4), row = lane & 15;
+  const int q_row0 = q_block * 128 + warp * 16;
+  if (q_block * 128 >= S) return;
+
+  const std::int8_t* q_head = bufs.q_i8 + std::size_t(bh) * bufs.s_pad * k_dec_head_dim;
+  for (int it = 0; it < 2; ++it) {
+    const int idx = tid + it * 256, r = idx >> 2, c = idx & 3, g_r = q_block * 128 + r;
+    *reinterpret_cast<uint4*>(kv_smem + ptx::swizzle64(r, c)) =
+        g_r < bufs.s_pad ? *reinterpret_cast<const uint4*>(q_head + std::size_t(g_r) * k_dec_head_dim + c * 16)
+                         : make_uint4(0, 0, 0, 0);
+  }
+  __syncthreads();
+  const std::uint32_t smem_base = ptx::to_smem(kv_smem);
+  wm::v2i q[kSteps];
+#pragma unroll
+  for (int ds = 0; ds < kSteps; ++ds) q[ds] = wm::lds_v2i(smem_base + ptx::swizzle64(warp * 16 + row, ds) + half);
+  __syncthreads();
+
+  const int r_seg = q_row0 + row;
+  const float q_sc = (r_seg < S ? bufs.q_scale[std::size_t(bh) * bufs.s_pad + r_seg] : 0.f) * k_dec_attn_scale_log2;
+  const std::int8_t* k_head = bufs.k_i8 + std::size_t(bh) * bufs.s_pad * k_dec_head_dim;
+  const std::uint8_t* vt_head = bufs.vt_q + std::size_t(bh) * bufs.s_pad * k_dec_head_dim;
+  const float* ksc_head = bufs.k_scale + std::size_t(bh) * bufs.num_tiles;
+  const float* vsc_head = bufs.v_scale + std::size_t(bh) * bufs.num_tiles * k_dec_head_dim;
+  const int cp_r = tid >> 2, cp_c = tid & 3;
+  const std::uint32_t cp_off = ptx::swizzle64(cp_r, cp_c);
+  auto load_stage = [&](int tile_idx, int stage) {
+    const std::uint32_t k_dst = smem_base + stage * 2 * kTileBytes + cp_off;
+    ptx::cp_async16(k_dst, k_head + (std::size_t(tile_idx) * k_attn_tile + cp_r) * k_dec_head_dim + cp_c * 16);
+    ptx::cp_async16(k_dst + kTileBytes, vt_head + (std::size_t(tile_idx) * k_dec_head_dim + cp_r) * k_attn_tile + cp_c * 16);
+    if (tid < k_dec_head_dim) vs_smem[stage][tid] = vsc_head[std::size_t(tile_idx) * k_dec_head_dim + tid];
+  };
+
+  const int n_tiles = bufs.num_tiles, tail_valid = S - (n_tiles - 1) * k_attn_tile;
+  if (n_tiles > 0) load_stage(0, 0);
+  if (n_tiles > 1) load_stage(1, 1);
+  __syncthreads();
+
+  float m = -3e38f, l[4] = {0.f, 0.f, 0.f, 0.f}, o[kSteps][8] = {};
+  for (int t = 0; t < n_tiles; ++t) {
+    const int stage = t % kStages;
+    const std::uint32_t k_smem = smem_base + stage * 2 * kTileBytes, v_smem = k_smem + kTileBytes;
+    const float sc = q_sc * ksc_head[t];
+    const bool is_last = (t == n_tiles - 1) && (tail_valid < k_attn_tile);
+    float s[k_attn_tile / 16][8];
+#pragma unroll
+    for (int kb = 0; kb < k_attn_tile / 16; ++kb) {
+      wm::v8i is = {};
+#pragma unroll
+      for (int ds = 0; ds < kSteps; ++ds)
+        is = wm::mma_s8(wm::lds_v2i(k_smem + ptx::swizzle64(16 * kb + chunk_key(row), ds) + half), q[ds], is);
+#pragma unroll
+      for (int v = 0; v < 8; ++v) {
+        s[kb][v] = float(is[v]) * sc;
+        if (is_last && 16 * kb + chunk_key(half + v) >= tail_valid) s[kb][v] = -3e38f;
+      }
+    }
+    float top = -3e38f;
+#pragma unroll
+    for (int kb = 0; kb < k_attn_tile / 16; ++kb)
+#pragma unroll
+      for (int v = 0; v < 8; ++v) top = fmaxf(top, s[kb][v]);
+    top = fmaxf(top, __shfl_xor_sync(k_all_lanes, top, 16));
+
+    const bool up = top > m;
+    if (__any_sync(k_all_lanes, up)) {
+      const float nm = up ? top : m;
+      const float alpha = up ? ptx::ex2(m - nm) : 1.f;
+      m = nm;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) l[j] *= alpha;
+#pragma unroll
+      for (int dt = 0; dt < kSteps; ++dt)
+#pragma unroll
+        for (int v = 0; v < 8; ++v) o[dt][v] *= alpha;
+    }
+    const float ref = kU8Shift - m;
+    wm::v2i p[k_attn_tile / 16];
+    unsigned own[2] = {0u, 0u};  // key classes half / 4 and half / 4 + 1
+#pragma unroll
+    for (int kb = 0; kb < k_attn_tile / 16; ++kb) {
+      float e[8];
+#pragma unroll
+      for (int v = 0; v < 8; ++v) e[v] = ptx::ex2(s[kb][v] + ref);
+      p[kb][0] = int(ptx::pack_u8(e[0], e[1], e[2], e[3]));
+      p[kb][1] = int(ptx::pack_u8(e[4], e[5], e[6], e[7]));
+      own[0] = __dp4a(unsigned(p[kb][0]), 0x01010101u, own[0]);
+      own[1] = __dp4a(unsigned(p[kb][1]), 0x01010101u, own[1]);
+    }
+    const unsigned other[2] = {unsigned(__shfl_xor_sync(k_all_lanes, int(own[0]), 16)),
+                               unsigned(__shfl_xor_sync(k_all_lanes, int(own[1]), 16))};
+    const unsigned sum[4] = {half ? other[0] : own[0], half ? other[1] : own[1], half ? own[0] : other[0],
+                             half ? own[1] : other[1]};
+#pragma unroll
+    for (int j = 0; j < 4; ++j) l[j] += float(sum[j]);
+#pragma unroll
+    for (int dt = 0; dt < kSteps; ++dt) {
+      wm::v8i io = {};
+#pragma unroll
+      for (int kb = 0; kb < k_attn_tile / 16; ++kb)
+        io = wm::mma_s8u8(wm::lds_v2i(v_smem + ptx::swizzle64(16 * dt + row, kb) + half), p[kb], io);
+      const float4 u0 = *reinterpret_cast<const float4*>(&vs_smem[stage][16 * dt + half]);
+      const float4 u1 = *reinterpret_cast<const float4*>(&vs_smem[stage][16 * dt + half + 4]);
+      const float vs[8] = {u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, u1.z, u1.w};
+#pragma unroll
+      for (int v = 0; v < 8; ++v) o[dt][v] = fmaf(float(io[v]), vs[v], o[dt][v]);
+    }
+    if (t + 2 < n_tiles) load_stage(t + 2, (t + 2) % kStages);
+    if (t + 1 < n_tiles) __syncthreads();
+  }
+
+  const float total = (l[0] + l[1]) + (l[2] + l[3]);
+  const float inv_l = total > 0.f ? (1.f / total) : 0.f;
+  if constexpr (OutputBf16) {
+    if (r_seg >= S) return;
+    __nv_bfloat16* dst = bf16_out + std::size_t(b * S + r_seg) * k_dec_dim + h * k_dec_head_dim + half;
+#pragma unroll
+    for (int dt = 0; dt < kSteps; ++dt) {
+      uint4 packed;
+      std::uint32_t* words = &packed.x;
+#pragma unroll
+      for (int v = 0; v < 8; v += 2) {
+        const __nv_bfloat162 y = __floats2bfloat162_rn(o[dt][v] * inv_l, o[dt][v + 1] * inv_l);
+        words[v / 2] = *reinterpret_cast<const std::uint32_t*>(&y);
+      }
+      *reinterpret_cast<uint4*>(dst + 16 * dt) = packed;
+    }
+  } else {
+    __syncthreads();
+    float* epi_w = reinterpret_cast<float*>(kv_smem) + warp * (8 * 68);
+#pragma unroll
+    for (int hf = 0; hf < 2; ++hf) {
+      if ((row >> 3) == hf)
+#pragma unroll
+        for (int dt = 0; dt < kSteps; ++dt)
+#pragma unroll
+          for (int v = 0; v < 8; ++v) epi_w[(row & 7) * 68 + 16 * dt + half + v] = o[dt][v] * inv_l;
+      __syncwarp();
+      store_quant_rows(epi_w, lane, q_row0 + hf * 8, S, b, h, q_out, s_out, s_out_stride);
+      __syncwarp();
+    }
+  }
+}
+#endif  // TELA_HIP
 
 template <bool IsFp8, bool OutputBf16>
 void launch_dec_attend(const __nv_bfloat16* qkv, const float2* rope, int B, int S, void* workspace,
@@ -528,6 +705,13 @@ void launch_dec_attend(const __nv_bfloat16* qkv, const float2* rope, int B, int 
   const dim3 agrid(unsigned(div_up(S, kAttendBr)), unsigned(B * k_dec_heads));
   prepare_qkv_dec_quant_kernel<IsFp8><<<pgrid, 256, 0, stream>>>(qkv, rope, S, bufs);
   CUDA_CHECK(cudaGetLastError());
+#if defined(TELA_HIP)
+  if constexpr (!IsFp8) {  // tela-amd
+    attend_dec_wmma<OutputBf16><<<agrid, 256, 0, stream>>>(bufs, S, q_out, s_out, s_out_stride, bf16_out);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
+#endif
   attend_dec_quant_kernel<IsFp8, OutputBf16><<<agrid, kAttendThreads, 0, stream>>>(
       bufs, S, q_out, s_out, s_out_stride, bf16_out);
   CUDA_CHECK(cudaGetLastError());

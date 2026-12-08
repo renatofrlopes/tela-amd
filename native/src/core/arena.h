@@ -30,12 +30,19 @@ class Arena {
   Arena(const Arena&) = delete;
   Arena& operator=(const Arena&) = delete;
   Arena(Arena&& other) noexcept
-      : base_(std::exchange(other.base_, nullptr)), capacity_(std::exchange(other.capacity_, 0)) {}
+      : base_(std::exchange(other.base_, nullptr)), capacity_(std::exchange(other.capacity_, 0)) {
+#if defined(TELA_HIP)
+    pieces_ = std::exchange(other.pieces_, {});
+#endif
+  }
   Arena& operator=(Arena&& other) noexcept {
     if (this != &other) {
       release();
       base_ = std::exchange(other.base_, nullptr);
       capacity_ = std::exchange(other.capacity_, 0);
+#if defined(TELA_HIP)
+      pieces_ = std::exchange(other.pieces_, {});
+#endif
     }
     return *this;
   }
@@ -49,6 +56,9 @@ class Arena {
  private:
   std::byte* base_ = nullptr;
   std::size_t capacity_ = 0;
+#if defined(TELA_HIP)
+  std::vector<void*> pieces_;  // tela-amd: physical pieces mapped back to back from base_
+#endif
 };
 
 }

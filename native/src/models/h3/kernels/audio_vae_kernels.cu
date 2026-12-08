@@ -52,8 +52,12 @@ snake_kernel(Act x, Act y, const float* __restrict__ alpha) {
 }
 
 __device__ __forceinline__ float rcp_fast(float x) {
+#if defined(TELA_HIP)  // tela-amd: v_rcp_f32
+  const float r = __builtin_amdgcn_rcpf(x);
+#else
   float r;
   asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+#endif
   return fmaf(r, fmaf(-x, r, 1.f), r);
 }
 

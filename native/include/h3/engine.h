@@ -179,6 +179,18 @@ H3_API size_t h3_progress_event_bytes(void);
 H3_API size_t h3_audio_ref_bytes(void);
 H3_API void h3_cancel(h3_engine* engine);
 
+// tela-amd: capability table for the studio page, so it can grey out settings this GPU cannot run.
+typedef struct h3_cap {
+  const char* part;    // "dit", "text", "vae-video-dec", "attn-dense", or "attn-sparse"
+  const char* value;   // the --quant value for that part
+  int supported;       // 1 when this GPU can run it
+  const char* reason;  // static string; "" when supported
+} h3_cap;
+// Fills up to `capacity` entries (out may be NULL when capacity is 0); returns the total count.
+H3_API int h3_caps(const h3_engine* engine, h3_cap* out, int capacity);
+// tela-amd: device bytes this engine holds (weight heaps + arena), not the process or other processes.
+H3_API size_t h3_vram_held(const h3_engine* engine);
+
 #ifdef __cplusplus
 }
 #endif

@@ -15,6 +15,15 @@ int main() {
     const gpu::Facts facts = gpu::read(0);
 
     std::string line;
+#if defined(TELA_HIP)
+    // tela-amd: no nvidia-smi. The independent source is the raw HIP device properties (not the shim): the shim
+    // reports compute capability 8.6 by contract, and memory.total is the card's real total.
+    {
+      hipDeviceProp_t raw{};
+      CUDA_CHECK(hipGetDeviceProperties(&raw, 0));
+      line = "8.6, " + std::to_string(raw.totalGlobalMem >> 20) + " (" + raw.gcnArchName + ")";
+    }
+#else
 #ifdef _WIN32
     FILE* pipe = _popen("nvidia-smi -i 0 --query-gpu=compute_cap,memory.total --format=csv,noheader,nounits", "r");
 #else
@@ -26,6 +35,7 @@ int main() {
     _pclose(pipe);
 #else
     pclose(pipe);
+#endif
 #endif
 
     int major = 0, minor = 0, integrated = 0;

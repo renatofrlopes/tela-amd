@@ -286,6 +286,8 @@ class Codecs {
   Codecs& operator=(const Codecs&) = delete;
 
   void configure(std::size_t vram_budget, bool is_preload_codecs);
+  // tela-amd: device bytes
+  std::size_t device_bytes() const;
   void check_required(bool need_video_enc, bool need_video_dec, bool need_image_dec, bool need_audio) const;
   bool should_overlap_encode() const;
   void set_encode_overlap(bool active) noexcept;

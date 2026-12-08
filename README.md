@@ -10,6 +10,64 @@
 Bare-metal C++20 and CUDA inference for MiniMax-H3 video, audio, and 16 MP stills
 </h3>
 
+> [!NOTE]
+> **This is `tela-amd`, an unofficial community fork of [sfumato-ai/tela](https://github.com/sfumato-ai/tela)** that adds a ROCm/HIP backend for **AMD RDNA4 GPUs (gfx1201, Radeon RX 9070 series) on Windows**. It is not affiliated with or endorsed by Sfumato AI. Report problems with the AMD build here, not upstream. Everything below this note is the upstream README; its NVIDIA benchmarks, releases and install commands describe the original CUDA engine.
+
+## About this fork
+
+- **What it adds:**
+  - A HIP build of the same engine. The CUDA build is unchanged: every AMD difference lives in `native/hip/` or behind `#if defined(TELA_HIP)`.
+  - Native RDNA4 WMMA kernels for the hot paths: W4A8 and INT8 GEMMs, DiT and video-decoder INT8 attention, Spark attention, and the video VAE convolution. Everything else runs through a bit-compatible emulation of NVIDIA's tensor-core PTX.
+  - [tela studio](#tela-studio): a browser page for hand-driven renders, added by this fork.
+- **Build and run:** see [`native/hip/README.md`](native/hip/README.md) (Windows, AMD HIP SDK 7.2, VS 2022 Build Tools, CMake 3.28+), and the AMD section of the [agent skill](skills/tela/SKILL.md#amd-rdna4--hip-build-tela-amd). There are no prebuilt AMD binaries; build from source.
+- **Limits on AMD:** the GPU reports itself to tela as compute capability 8.6, so tela takes its RTX 3090 paths: INT4 (W4A8) and INT8 checkpoints work, FP8 and NVFP4 do not. A 16 GB card needs the INT4 text encoder.
+- **Status:** experimental. Kernel changes are checked bit for bit against the emulation path by the `l0` tests. One open issue: about 1 in 5–8 Ref2VA video renders differ slightly run to run (around 48 dB PSNR, visually identical).
+- **License:** the same [Business Source License 1.1](LICENSE) (`BUSL-1.1`) as upstream, unchanged, with Sfumato AI's Additional Use Grant and commercial-use terms (free production use for individuals, non-commercial research, and organizations under USD 1M in Total Finances; each version becomes Apache-2.0 four years after its release). BUSL-1.1 covers modified copies and derivative works too. Every changed upstream file is marked `tela-amd` in the code and listed in [`native/hip/README.md`](native/hip/README.md#modified-upstream-files).
+- **Upstream changes:** this fork tracks `sfumato-ai/tela` and may lag behind it.
+
+### tela studio
+
+`tela studio` is this fork's browser page for hand-driven renders. Drop in reference pictures, videos and audio, write a prompt from a template, pick weights and attention, press Render, and watch the sampler step by step. It runs on the same engine as `tela serve`, so agents keep the CLI and the HTTP API.
+
+![tela studio after a finished 512x512 Ref2VA render](docs/assets/studio.png)
+
+```bat
+tela studio --checkpoint minimax-h3-ref2va-int4.safetensors
+```
+
+- **Launch:** `tela studio` starts `tela serve --studio` on `127.0.0.1:8765` and opens the page once the server is ready. Every serve flag works (`--spark on`, `--quant`, `--port`, ...). Name the checkpoint if only the INT4 one is installed, because the default preset loads the INT8 one.
+- **Loopback only:** the page has no login, so the server refuses `--studio` on a non-loopback address and checks the `Host` and `Origin` headers of every `/studio` request.
+- **Outputs and history:** renders use the CLI's auto-naming in `TELA_OUTPUT_DIR`, and each writes a `<output>.studio.json` sidecar. The history strip restores a past render's prompt, references and settings, so you can change one setting and render again.
+- **Memory panel:** live VRAM use for the engine, other processes and free memory, plus each render's resident DiT blocks, peak and whether blocks streamed from host RAM.
+
+Details are in [`docs/studio.md`](docs/studio.md).
+
+### Benchmarks on AMD (RX 9070, 16 GB)
+
+The upstream benchmark workloads rerun on an **AMD Radeon RX 9070 (gfx1201, 16 GB, ROCm/HIP 7.2, Windows 11)**. Inputs, prompts and seeds come from [`sfumato-ai/tela-showcase`](https://huggingface.co/datasets/sfumato-ai/tela-showcase). The renders use the INT4 checkpoints with `--quant dit=w4a8 --quant vae-video-dec=int8`, the Pika LoRA as `:branch`, and the default 6-step schedule. Each is a single CLI `tela render` after a warm-up run of the same job, so wall time includes the model load. The RTX 4090 column holds upstream's own `dit=w4a8` numbers from [`metrics_4090.json`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/metrics/metrics_4090.json), measured with the same configuration.
+
+| Workload · `dit=w4a8` + Spark | RX 9070 DiT | RX 9070 render | RTX 4090 DiT | RTX 4090 wall | RX 9070 vs 4090 (DiT) |
+|---|---:|---:|---:|---:|---:|
+| **Ref2VA `crush` (`736×1312` · 73 f, seed 1489)** | `124.9 s` | `156.8 s` | `33.6 s` | `39.6 s` | `3.7×` slower |
+| **Ref2VA `night car` (`1120×864` · 73 f, seed 1490)** | `126.8 s` | `156.9 s` | `34.4 s` | `39.9 s` | `3.7×` slower |
+
+| Attention mode · Ref2VA `crush` on RX 9070 | DiT | Speedup | Render |
+|---|---:|---:|---:|
+| **Dense (`--spark off`)** | `149.0 s` | `1.00×` | `179.5 s` |
+| **Spark (`--spark on`)** | **`124.9 s`** | **`1.19×`** | **`156.8 s`** |
+
+| H3-Image `16.82 MP` (`3552×4736`, `minimax-h3-image-int4`, `dit=w4a8`, Spark) on RX 9070 | DiT | Encode | Decode | Render |
+|---|---:|---:|---:|---:|
+| **Pure T2I** | `47.8 s` | `5.3 s` | `4.4 s` | `57.7 s` |
+| **Ref (`cara-face.png` at `640×768`)** | `53.0 s` | `9.0 s` | `4.3 s` | `66.9 s` |
+
+How to read these:
+
+- **Measured before the December 2026 upstream merge.** After it, `crush` takes `121.8 s` DiT with Spark and `146.7 s` dense (`151.5 s` and `176.0 s` render), even though upstream's new VRAM planner streams 16 of the 50 DiT blocks instead of 7. On AMD the LoRA branch skips upstream's new `mma.sync` fast path, which runs emulated on RDNA, and uses the BLAS GEMMs; with that path the branch cost `19` to `20 s` more per render. The output stays within `27`–`30 dB` PSNR of the earlier renders.
+- **Video doesn't fit in 16 GB.** The two Ref2VA workloads stream 7 of the 50 DiT blocks from host RAM. Upstream peaked at `15.7` to `17.6 GiB` on the 4090. The 32B text encoder is also evicted after every prompt and reloaded on the next run, which is most of the `~20 s` encode time; upstream's warm `tela serve` encode is about `1.9 s`.
+- **Stills fit.** `16.82 MP` stills run fully resident (`0/50` streamed blocks).
+- **Not compared:** upstream publishes `16.82 MP` H3-Image numbers only for INT8 and NVFP4 on an RTX PRO 6000. Neither precision runs on this card, so the stills table has no upstream column.
+
 <p align="center">
 | <a href="#about"><b>Why tela</b></a> | <a href="#benchmarks"><b>Benchmarks</b></a> | <a href="#visual-showcase"><b>Showcase</b></a> | <a href="#getting-started"><b>Quickstart</b></a> | <a href="docs/cli.md"><b>CLI &amp; Server Docs</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-INT4"><b>INT4 Weights</b></a> | <a href="https://huggingface.co/sfumato-ai/MiniMax-H3-NVFP4"><b>NVFP4 Weights</b></a> | <a href="skills/tela/SKILL.md"><b>Agent Skill</b></a> | <a href="#license"><b>Enterprise &amp; License</b></a> |
 </p>

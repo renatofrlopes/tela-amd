@@ -47,6 +47,7 @@ struct RenderSpec {
   std::uint64_t seed = 0;
   engine::VideoEncodeOptions video_encode{};
   bool has_crf = false;
+  bool is_studio = false;  // tela-amd: a studio page render, so the render lock can report whose turn it is
 };
 
 struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };

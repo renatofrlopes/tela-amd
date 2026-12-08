@@ -1,4 +1,7 @@
 #include "serve/internal.h"
+#include "studio_hub.h"    // tela-amd
+#include "studio_serve.h"  // tela-amd
+#include "studio_store.h"  // tela-amd
 
 #include "engine/options.h"
 #include "engine/pipeline.h"
@@ -78,16 +81,52 @@ struct ServerState {
   std::vector<parse::ModelRoot> model_roots;
   std::vector<std::string> last_options;
   std::mutex render_mu;
+  std::shared_ptr<studio::Hub> hub;  // tela-amd: null unless tela studio is enabled
+  HeldSnapshot held;                 // tela-amd: refreshed under render_mu
 };
+
+constexpr auto k_held_period = std::chrono::milliseconds(250);  // tela-amd: the page polls at about this rate
 
 struct RelayCtx {
   const ProgressFn* on_progress = nullptr;
   int last_pct = 0;
+  studio::Hub* hub = nullptr;      // tela-amd: set while a studio page watches
+  HeldSnapshot* held = nullptr;    // tela-amd: set with hub, so the engine figure follows the render
+  const h3_engine* engine = nullptr;
+  Clock::time_point next_held{};
+};
+
+void observe_studio(RelayCtx& ctx, const h3_progress_event& ev) {  // tela-amd: the render thread holds render_mu
+  if (!ctx.hub || !ctx.hub->watching()) return;
+  ctx.hub->observe(ev);  // the hub has its own lock, so no race with /studio/state
+  const auto now = Clock::now();
+  if (!ctx.held || now < ctx.next_held) return;
+  ctx.next_held = now + k_held_period;
+  ctx.held->refresh(ctx.engine);
+  ctx.hub->sample(ctx.held->bytes());
+}
+
+struct HeldRefresh {  // tela-amd: refreshes the snapshot on success and failure; declare after the render_mu lock
+  ServerState& st;
+  explicit HeldRefresh(ServerState& s) : st(s) {}
+  ~HeldRefresh() { if (st.hub) st.held.refresh(st.engine); }  // only /studio/state reads it
+  HeldRefresh(const HeldRefresh&) = delete;
+  HeldRefresh& operator=(const HeldRefresh&) = delete;
+};
+
+struct ReloadGuard {  // tela-amd: the studio page shows "reloading weights" while h3_set runs
+  studio::Hub* hub = nullptr;
+  explicit ReloadGuard(studio::Hub* h) : hub(h) { if (hub) hub->reloading(true); }
+  ~ReloadGuard() { if (hub) hub->reloading(false); }
+  ReloadGuard(const ReloadGuard&) = delete;
+  ReloadGuard& operator=(const ReloadGuard&) = delete;
 };
 
 void relay_progress(void* raw, const h3_progress_event* ev) {
   auto* ctx = static_cast<RelayCtx*>(raw);
-  if (!ctx || !ev || !ctx->on_progress || !*ctx->on_progress) return;
+  if (!ctx || !ev) return;
+  observe_studio(*ctx, *ev);  // tela-amd
+  if (!ctx->on_progress || !*ctx->on_progress) return;
   int pct = ctx->last_pct;
   switch (ev->stage) {
     case H3_STAGE_ENCODE_START: pct = 5; break;
@@ -128,9 +167,13 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   if (!job.video_encode.pix_fmt.empty()) encode.pix_fmt = job.video_encode.pix_fmt;
   engine::validate_video_encode(encode);
 
-  std::lock_guard<std::mutex> lk(st.render_mu);
+  const studio::Turn turn(st.render_mu, st.hub.get(), job.is_studio);  // tela-amd: render_mu, and whose turn
   if (!st.engine) throw std::runtime_error("engine is not loaded");
+  const HeldRefresh after_render{st};  // tela-amd
+  studio::Hub* watcher = st.hub && st.hub->watching() ? st.hub.get() : nullptr;  // tela-amd
   if (eff != st.last_options) {
+    const HeldRefresh after_set{st};    // tela-amd
+    const ReloadGuard reload(watcher);  // tela-amd
     std::vector<std::string> reset_opts{"reset=on"};
     reset_opts.insert(reset_opts.end(), eff.begin(), eff.end());
     std::vector<const char*> ptrs;
@@ -142,12 +185,13 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   const h3_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
                                         job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
                                         job.prompt_neg, job.cfg);
-  RelayCtx rctx{on_progress ? &on_progress : nullptr, 0};
-  if (on_progress) h3_set_progress(st.engine, &relay_progress, &rctx);
+  RelayCtx rctx{on_progress ? &on_progress : nullptr, 0, watcher, watcher ? &st.held : nullptr, st.engine, {}};
+  if (on_progress || watcher) h3_set_progress(st.engine, &relay_progress, &rctx);  // tela-amd: or a watching page
   struct Detach { h3_engine* eng; ~Detach() { h3_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
 
   h3_outputs out{};
   if (h3_render(st.engine, &inputs, &out)) throw std::runtime_error(h3_error(st.engine));
+  if (st.hub) st.hub->peak(out.peak_bytes);  // tela-amd
   h3_output_spec ospec{};
   h3_get_output_spec(st.engine, &ospec);
   const auto io0 = Clock::now();
@@ -176,7 +220,9 @@ serve_detail::ServerCore::ServerCore(RenderBackend b, std::string h, int p, int 
   (void)std::use_facet<std::ctype<char>>(std::locale::classic()).narrow('A', 0);
 
   http.new_task_queue = [w = max_workers] { return new httplib::ThreadPool(static_cast<std::size_t>(w)); };
-  http.set_payload_max_length(std::max<std::size_t>(1, backend.max_body_mb) << 20);
+  const std::size_t max_body = std::max<std::size_t>(1, backend.max_body_mb) << 20;
+  // tela-amd: 2 GiB uploads
+  http.set_payload_max_length(backend.hub ? std::max<std::size_t>(max_body, std::size_t(k_studio_max_upload)) : max_body);
   http.set_read_timeout(30, 0);
   http.set_write_timeout(300, 0);
   http.set_keep_alive_timeout(15);
@@ -212,6 +258,7 @@ void serve_detail::ServerCore::stop() noexcept {
   http.stop();
   if (listen_thread.joinable() && listen_thread.get_id() != std::this_thread::get_id()) listen_thread.join();
   stop_worker();
+  stop_studio();  // tela-amd
   if (owns_work_dir) { std::error_code ec; fs::remove_all(work_dir, ec); }
 }
 
@@ -284,11 +331,20 @@ int serve(const ServeConfig& cfg) {
   backend.free_vram = [&] {
     std::lock_guard<std::mutex> lock(st.render_mu);
     if (!st.engine) throw std::runtime_error("engine is not loaded");
+    const HeldRefresh after_free{st};  // tela-amd
     if (h3_free_vram(st.engine)) throw std::runtime_error(h3_error(st.engine));
     return query_vram_mb(st.device);
   };
   backend.cancel = [&] { if (h3_engine* eng = st.cancel_engine.load(std::memory_order_acquire)) h3_cancel(eng); };
   backend.render = [&](const RenderSpec& job, const ProgressFn& on_progress) { return execute_render(st, job, on_progress); };
+  nlohmann::json studio_caps_json = nlohmann::json::object();  // tela-amd: set once by the loader, under meta_mu
+  if (cfg.studio) {  // tela-amd: tela studio
+    st.hub = std::make_shared<studio::Hub>();
+    backend.hub = st.hub;
+    backend.store = std::make_shared<studio::Store>(output_name::default_dir());
+    backend.caps = [&] { std::lock_guard<std::mutex> lk(meta_mu); return studio_caps_json; };
+    backend.vram_held = [&] { return st.held.bytes(); };  // never calls into the engine: a reload may free codecs
+  }
 
   HttpServer server(std::move(backend), cfg.host, cfg.port);
   server.start();
@@ -312,16 +368,21 @@ int serve(const ServeConfig& cfg) {
         st.policy.startup_family = init_spec.family ? init_spec.family : "";
         st.policy.startup_checkpoint = engine::resolved_checkpoint(st.engine).string();
         st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
+        if (st.hub) st.held.refresh(st.engine);  // tela-amd
       }
       const std::string loaded_name = !st.policy.startup_checkpoint.empty() ? fs::path(st.policy.startup_checkpoint).filename().string()
                                                                            : engine::render_meta(eng).model;
       engine::ModelSpec sp{};
       if (!st.policy.startup_checkpoint.empty()) { if (auto p = probe_cached(st.policy.startup_checkpoint)) sp = p->spec; }
       else sp = {init_spec.family ? init_spec.family : "", 0, 16, init_spec.latent_c, init_spec.fps, init_spec.fps > 0.f, false};
-      { std::lock_guard<std::mutex> lk(meta_mu); active_model = loaded_name; startup_spec = sp; }
+      nlohmann::json caps = cfg.studio ? gpu_caps(eng, gpu_name, st.device, query_vram_mb(st.device).second)  // tela-amd
+                                       : nlohmann::json::object();
+      if (cfg.studio) caps["active_checkpoint"] = loaded_name;  // tela-amd: the page preselects it
+      { std::lock_guard<std::mutex> lk(meta_mu); active_model = loaded_name; startup_spec = sp; studio_caps_json = std::move(caps); }
       server.set_ready(true);
       std::fprintf(stderr, "tela serve: ready model=%s ready_s=%.2f\n", loaded_name.c_str(), since_ms(start_tp) / 1000.0);
       std::fflush(stderr);
+      if (cfg.open_browser) open_browser(server.host(), server.port());  // tela-amd: the engine is loaded
     } catch (...) {
       load_error = std::current_exception();
       g_stop.store(true, std::memory_order_release);
@@ -339,8 +400,9 @@ int serve(const ServeConfig& cfg) {
 
 namespace http {
 
-int run(const std::vector<std::string>& args) {
+int run(const std::vector<std::string>& args, bool is_studio_cmd) {  // tela-amd: is_studio_cmd for `tela studio`
   ServeConfig cfg;
+  bool has_studio = is_studio_cmd;  // tela-amd
   cfg.api_key = os::env_var("TELA_API_KEY");
   cfg.cors_origin = os::env_var("TELA_CORS_ORIGIN");
   if (const std::string wd = os::env_var("TELA_WORK_DIR"); !wd.empty()) cfg.work_dir = wd;
@@ -364,9 +426,11 @@ int run(const std::vector<std::string>& args) {
     else if (key == "log-format") { cfg.log_format = ascii_lower(cur.need(key, eq)); if (cfg.log_format != "text" && cfg.log_format != "json") usage("--log-format must be text or json"); }
     else if (key == "allow-local-paths") cfg.allow_local_paths = eq ? parse::toggle(key, *eq) : true;
     else if (key == "allow-legacy-render") cfg.allow_legacy_render = eq ? parse::toggle(key, *eq) : true;
+    else if (key == "studio") has_studio = eq ? parse::toggle(key, *eq) : true;  // tela-amd
     else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, has_crf)) push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
   resolve_video_encode(cfg.video_encode, has_crf);
+  if (has_studio) enable_studio(cfg, is_studio_cmd);  // tela-amd: after the loop, so --listen order does not matter
   return serve(cfg);
 }
 

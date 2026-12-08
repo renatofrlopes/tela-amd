@@ -27,6 +27,11 @@ constexpr int kSwigluStrip = 1536;
 constexpr int kPlainStrip = 4096;
 constexpr int kNormThreads = 256, kWarp = 32, kVec = 8, kMaxNormVecs = 24;
 constexpr int kMaxBatchedFactors = 4;
+#if defined(TELA_HIP)  // tela-amd: mma.sync and ldmatrix run emulated on RDNA, so the branch uses the BLAS GEMMs
+constexpr bool k_native_mma = false;
+#else
+constexpr bool k_native_mma = true;
+#endif
 using linear::int4::detail::device_supports_pdl;
 
 __device__ __forceinline__ void load_f8(const float* p, float (&v)[8]) {
@@ -231,8 +236,9 @@ __global__ void __launch_bounds__(256, MaxN <= 64 ? 3 : 2)
   const int gid = lane >> 2, t4 = lane & 3;
   const int num_k = (args.K + kBK - 1) / kBK;
 
-  __shared__ alignas(128) std::uint8_t sX[2][kBM * kBK * 2];
-  __shared__ alignas(128) std::uint8_t sA[2][MaxN * kBK * 2];
+  // tela-amd: alignas before __shared__, which clang requires and nvcc accepts
+  alignas(128) __shared__ std::uint8_t sX[2][kBM * kBK * 2];
+  alignas(128) __shared__ std::uint8_t sA[2][MaxN * kBK * 2];
 
   const std::uint64_t pf = l2::policy<l2::Evict::first>();
   const std::uint64_t pl = l2::policy<l2::Evict::last>();
@@ -660,9 +666,15 @@ __global__ void __launch_bounds__(256)
 __device__ __forceinline__ void ldmatrix_x4_trans(std::uint32_t& r0, std::uint32_t& r1, std::uint32_t& r2,
                                                   std::uint32_t& r3, const void* smem_ptr) {
   const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
+#if defined(TELA_HIP)  // tela-amd: the ptx_emu.h transpose load
+  std::uint32_t r[4];
+  tela_hip::emu::ldsm_t<4>(r, addr);
+  r0 = r[0], r1 = r[1], r2 = r[2], r3 = r[3];
+#else
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                : "r"(addr));
+#endif
 }
 
 struct KronW1Args {
@@ -938,7 +950,7 @@ bool can_kron_w1_first(const Factors& f, bool gated, int ldy) noexcept {
 }
 
 bool use_kron_tc(int r1, int c1, int inner, bool swap_halves) noexcept {
-  if (swap_halves && r1 % 2 != 0) return false;
+  if (!k_native_mma || (swap_halves && r1 % 2 != 0)) return false;
   return std::max(r1, c1) >= 32 || (inner % kVec != 0 && std::max(r1, c1) >= 8);
 }
 
@@ -1089,7 +1101,7 @@ BranchLayout plan(std::span<const Factors> factors, int rows, int cols, linear::
     }
   }
   if (l.mid_cols == 0) return l;
-  l.fast_tc = !has_kron && all_r8 && active_count <= kMaxBatchedFactors && l.total_rank <= 128;
+  l.fast_tc = k_native_mma && !has_kron && all_r8 && active_count <= kMaxBatchedFactors && l.total_rank <= 128;
   if (l.fast_tc) {
     l.mid_bytes = round_up(std::size_t(rows) * std::size_t(l.total_rank) * sizeof(__nv_bfloat16), detail::kAlign);
     return l;
@@ -1328,7 +1340,7 @@ int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int ro
   dargs.M = rows;
   dargs.K = cols;
   dargs.packed_mid = false;
-  bool fast_down = (cols > 0 && cols % 8 == 0);
+  bool fast_down = k_native_mma && cols > 0 && cols % 8 == 0;
   std::size_t off = 0;
   int count = 0, r_tot = 0;
   for (const Factors& f : factors) {

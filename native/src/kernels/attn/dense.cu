@@ -12,6 +12,10 @@
 #include <stdexcept>
 #include <type_traits>
 
+#if defined(TELA_HIP)
+#include "tela_hip/wmma.h"
+#endif
+
 namespace h3::attn {
 namespace {
 
@@ -398,12 +402,9 @@ __device__ __forceinline__ void reduce_top(float (&top)[2], const float (&qs)[2]
   }
 }
 
-template <int warps>
-__device__ __forceinline__ bool load_q_stage(const Params& p, unsigned char* smem, int h, int row0, int warp, int lane,
-                                             int gid, uint32_t (&qa)[4][4], float (&qs)[2]) {
-  constexpr int block_rows = warps * 16;
-  unsigned char* q8 = smem + warp * 16 * head_dim;
-  float* qscale = reinterpret_cast<float*>(smem + block_rows * head_dim) + warp * 16;
+// Stages a warp's 16 query rows in q8 as swizzled int8 with per-row scales in qscale (-1 marks an absent row).
+// tela-amd: split out of load_q_stage so the HIP WMMA kernel stages its queries the same way.
+__device__ __forceinline__ bool stage_queries(const Params& p, int h, int row0, int lane, unsigned char* q8, float* qscale) {
   bool any_query = false;
   if (p.ops.q) {
     for (int i = 0; i < 16; ++i) {
@@ -439,6 +440,16 @@ __device__ __forceinline__ bool load_q_stage(const Params& p, unsigned char* sme
     }
   }
   __syncwarp();
+  return any_query;
+}
+
+template <int warps>
+__device__ __forceinline__ bool load_q_stage(const Params& p, unsigned char* smem, int h, int row0, int warp, int lane,
+                                             int gid, uint32_t (&qa)[4][4], float (&qs)[2]) {
+  constexpr int block_rows = warps * 16;
+  unsigned char* q8 = smem + warp * 16 * head_dim;
+  float* qscale = reinterpret_cast<float*>(smem + block_rows * head_dim) + warp * 16;
+  const bool any_query = stage_queries(p, h, row0, lane, q8, qscale);
   const int row = ((lane >> 3) & 1) * 8 + (lane & 7);
 #pragma unroll
   for (int kc = 0; kc < 4; ++kc) ldsm4(qa[kc], to_smem(q8) + swizzle_xor8(row, 2 * kc + (lane >> 4), head_dim));
@@ -623,11 +634,242 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
   }
 }
 
+#if defined(TELA_HIP)
+// tela-amd: RDNA4 WMMA form of attend_dense<PvInt8>. Each wave computes S^T = K Q^T, so a lane owns query lane%16 and
+// the u8 P bytes it quantizes are already the A operand of O = P V. Integer sums are exact and every float op matches
+// PvInt8 element for element (l is kept as the four per-quad partials store_dense_output adds); like ex2.approx.ftz,
+// exponentials flush denormal results. PvInt8's P fragment puts byte 4 t4 + j of each 16-key V chunk at
+// key 8 (j / 2) + 2 t4 + j % 2, and V is stored in that order, so wave row r of the score tile is key chunk_key(r).
+namespace wm = tela_hip::wmma;
+
+__device__ __forceinline__ float biased(int s) { return __int_as_float(int(unsigned(s) + 0x4B400000u)); }
+__device__ __forceinline__ int chunk_key(int r) { return 8 * ((r >> 1) & 1) + 2 * (r >> 2) + (r & 1); }
+
+struct WaveInt8 {
+  wm::v2i q[head_dim / 16];  // B fragments of this wave's queries, one per 16-byte d step
+  float qs, m = -INFINITY, c = -INFINITY;
+  float l[4] = {0.f, 0.f, 0.f, 0.f};  // per (key % 8) / 2 class, as the mma.sync quad lanes hold it
+  float o[head_dim / 16][8] = {};     // O: query 8 (lane / 16) + v, d = 16 dt + lane % 16
+  bool live;
+};
+
+// v_exp_f32 flushes subnormal results like ex2.approx.ftz; exp2f adds a subnormal fix-up per call.
+__device__ __forceinline__ float ex2_ftz(float x) { return __builtin_amdgcn_exp2f(x); }
+// v_cvt_pk_u8_f32 rounds to nearest even and saturates to [0, 255], as cvt.rni + cvt.pack.sat.u8 do.
+__device__ __forceinline__ int pack_u8x4(float a, float b, float c, float d) {
+  unsigned r = __builtin_amdgcn_cvt_pk_u8_f32(a, 0, 0u);
+  r = __builtin_amdgcn_cvt_pk_u8_f32(b, 1, r);
+  r = __builtin_amdgcn_cvt_pk_u8_f32(c, 2, r);
+  return int(__builtin_amdgcn_cvt_pk_u8_f32(d, 3, r));
+}
+
+// o = fma(o, alpha, x) in o's own register. As v_fmac the compiler writes x's register and then copies all 64
+// accumulators back at the end of every tile.
+__device__ __forceinline__ void rescale_add(float& o, float alpha, float x) { asm("v_fma_f32 %0, %0, %1, %2" : "+v"(o) : "v"(alpha), "v"(x)); }
+
+// v_sad_u8(x, 0) = byte sum
+__device__ __forceinline__ unsigned byte_sum(unsigned x, unsigned acc) { return __builtin_amdgcn_sad_u8(x, 0u, acc); }
+
+// DPP and permlane16 controls. row_share:n broadcasts lane n of each 16-lane row; row_xmask:8 swaps a row's halves.
+constexpr int dpp_row_share = 0x150, dpp_row_xmask = 0x160;
+
+template <int N>
+__device__ __forceinline__ float row_lane(float x) {
+  return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), dpp_row_share + N, 0xf, 0xf, true));
+}
+
+// Scores of key block Kb: S^T rows 16 Kb + chunk_key(r), scaled by the pairs of row lane 4 Kb + v / 2.
+template <int Kb>
+__device__ __forceinline__ void score_block(uint32_t k_lane, const wm::v2i (&q)[head_dim / 16], float4 kp, float (&t)[8]) {
+  wm::v8i s = {};
+#pragma unroll
+  for (int ds = 0; ds < head_dim / 16; ++ds) s = wm::mma_s8(wm::lds_v2i((k_lane ^ uint32_t(ds << 4)) + Kb * 16 * head_dim), q[ds], s);
+  t[0] = fmaf(biased(s[0]), row_lane<4 * Kb>(kp.x), row_lane<4 * Kb>(kp.y));
+  t[1] = fmaf(biased(s[1]), row_lane<4 * Kb>(kp.z), row_lane<4 * Kb>(kp.w));
+  t[2] = fmaf(biased(s[2]), row_lane<4 * Kb + 1>(kp.x), row_lane<4 * Kb + 1>(kp.y));
+  t[3] = fmaf(biased(s[3]), row_lane<4 * Kb + 1>(kp.z), row_lane<4 * Kb + 1>(kp.w));
+  t[4] = fmaf(biased(s[4]), row_lane<4 * Kb + 2>(kp.x), row_lane<4 * Kb + 2>(kp.y));
+  t[5] = fmaf(biased(s[5]), row_lane<4 * Kb + 2>(kp.z), row_lane<4 * Kb + 2>(kp.w));
+  t[6] = fmaf(biased(s[6]), row_lane<4 * Kb + 3>(kp.x), row_lane<4 * Kb + 3>(kp.y));
+  t[7] = fmaf(biased(s[7]), row_lane<4 * Kb + 3>(kp.z), row_lane<4 * Kb + 3>(kp.w));
+}
+
+// x is held per query (lane % 16); y[v] is x of query 8 (lane / 16) + v, the query of D element v in this lane.
+__device__ __forceinline__ void per_element(float x, float (&y)[8]) {
+  const int z = __builtin_amdgcn_update_dpp(__float_as_int(x), __float_as_int(x), dpp_row_xmask + 8, 0x2, 0xf, false);
+#pragma unroll
+  for (int v = 0; v < 8; ++v) y[v] = __int_as_float(__builtin_amdgcn_permlane16(z, z, 0x11111111u * v, 0x11111111u * v, false, false));
+}
+
+// Scores are S^T = K Q^T, so this lane holds query lane % 16 against keys 16 kb + chunk_key(8 (lane / 16) + v), and its u8
+// P bytes are the A operand of O = P V; lane % 16 is then the d column, so a lane needs one V unit per dt. The 32 key
+// scale pairs a half-wave uses are spread one float4 per lane and broadcast with row_share. Both swizzles XOR a row's
+// low bits into its chunk index, so each LDS address is a lane base XOR a chunk constant plus an immediate offset.
+__device__ __forceinline__ void softmax_pv_wmma(uint32_t kt, const float2* ks, const float* vpeak, float pv_tau, int lane,
+                                                WaveInt8& w) {
+  const int half = 8 * (lane >> 4), row = lane & 15, ck = chunk_key(row);
+  const uint32_t k_lane = (kt + ck * head_dim + half) ^ uint32_t((ck & 7) << 4);
+  const uint32_t v_lane = (kt + k_bytes + row * 64 + half) ^ uint32_t(((row >> 1) & 3) << 4);
+  // Lane n of a row holds the pairs of keys 16 (n / 4) + chunk_key(half + 2 (n % 4)) and the one after it.
+  const float4 kp = *reinterpret_cast<const float4*>(ks + 16 * (row >> 2) + chunk_key(half + 2 * (row & 3)));
+  float t[tile / 16][8];
+  score_block<0>(k_lane, w.q, kp, t[0]);
+  score_block<1>(k_lane, w.q, kp, t[1]);
+  score_block<2>(k_lane, w.q, kp, t[2]);
+  score_block<3>(k_lane, w.q, kp, t[3]);
+  static_assert(tile / 16 == 4, "one score_block per 16 keys");
+  float top = -3e38f;
+#pragma unroll
+  for (int kb = 0; kb < tile / 16; ++kb)
+#pragma unroll
+    for (int v = 0; v < 8; ++v) top = fmaxf(top, t[kb][v]);
+  top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, 16)) * w.qs;
+  if (!__any_sync(0xffffffffu, w.live && top > w.m + pv_tau)) return;
+
+  const float ref = fmaxf(w.m - 20.f, top), alpha = ex2_ftz(w.c - ref), bias = PvInt8::shift - ref;
+  w.c = ref;
+  w.m = fmaxf(w.m, ref);
+  wm::v2i p[tile / 16];
+  unsigned own[2] = {0u, 0u};  // key classes half / 4 and half / 4 + 1
+#pragma unroll
+  for (int kb = 0; kb < tile / 16; ++kb) {
+    float e[8];
+#pragma unroll
+    for (int v = 0; v < 8; ++v) e[v] = ex2_ftz(fmaf(t[kb][v], w.qs, bias));
+    p[kb][0] = pack_u8x4(e[0], e[1], e[2], e[3]);
+    p[kb][1] = pack_u8x4(e[4], e[5], e[6], e[7]);
+    own[0] = byte_sum(unsigned(p[kb][0]), own[0]);
+    own[1] = byte_sum(unsigned(p[kb][1]), own[1]);
+  }
+  const unsigned other[2] = {unsigned(__shfl_xor_sync(0xffffffffu, int(own[0]), 16)),
+                             unsigned(__shfl_xor_sync(0xffffffffu, int(own[1]), 16))};
+  const unsigned sum[4] = {half ? other[0] : own[0], half ? other[1] : own[1], half ? own[0] : other[0], half ? own[1] : other[1]};
+#pragma unroll
+  for (int j = 0; j < 4; ++j) w.l[j] = fmaf(w.l[j], alpha, float(sum[j]));
+
+  float alpha_e[8];
+  per_element(alpha, alpha_e);
+#pragma unroll
+  for (int dt = 0; dt < head_dim / 16; ++dt) {
+    wm::v8i acc = {};
+#pragma unroll
+    for (int kb = 0; kb < tile / 16; ++kb) acc = wm::mma_u8s8(p[kb], wm::lds_v2i((v_lane ^ uint32_t(kb << 4)) + dt * 16 * 64), acc);
+    const float u = vpeak[16 * dt + row];
+#pragma unroll
+    for (int v = 0; v < 8; ++v) rescale_add(w.o[dt][v], alpha_e[v], float(acc[v]) * u);  // |acc| < 2^22: exact
+  }
+}
+
+// Copies one tile (K, V, key scales, V units: 1088 16-byte chunks) into smem through a register ring, so a tile's global
+// loads are in flight while the tile before it is computed. Chunk ranges are multiples of 32, so every branch below is
+// wave-uniform.
+template <int threads>
+struct Ring {
+  using S = Smem<PvInt8, 2>;
+  static constexpr int k_chunks = k_bytes / 16, v_chunks = PvInt8::v_bytes / 16, s_chunks = tile * 8 / 16;
+  static constexpr int chunks = k_chunks + v_chunks + 2 * s_chunks, per_thread = (chunks + threads - 1) / threads;
+  typedef int v4i __attribute__((ext_vector_type(4)));  // HIP's uint4 struct ends up in scratch here
+  v4i reg[per_thread];
+
+  // Selects, not branches: a register loaded inside a branch is waited for at the branch's end.
+  __device__ void load(const Params& p, int h, int t, int tid) {
+    const std::size_t at = std::size_t(h) * p.tiles + t;
+    const char* k = reinterpret_cast<const char*>(p.ops.k) + at * k_bytes;
+    const char* v = static_cast<const char*>(p.ops.v) + at * PvInt8::v_bytes - 16 * k_chunks;
+    const char* ks = reinterpret_cast<const char*>(p.ops.k_scale + at * tile) - 16 * (k_chunks + v_chunks);
+    const char* vp = reinterpret_cast<const char*>(p.ops.v_peak + at * head_dim) - 16 * (k_chunks + v_chunks + s_chunks);
+#pragma unroll
+    for (int n = 0; n < per_thread; ++n) {
+      const int i = min(tid + n * threads, chunks - 1);
+      const char* src = i < k_chunks ? k : i < k_chunks + v_chunks ? v : i < k_chunks + v_chunks + s_chunks ? ks : vp;
+      reg[n] = *reinterpret_cast<const v4i*>(src + 16 * i);
+    }
+  }
+
+  __device__ void store(unsigned char* smem, int slot, int tid) const {
+#pragma unroll
+    for (int n = 0; n < per_thread; ++n) {
+      const int i = tid + n * threads;
+      uint32_t dst;
+      if (i < k_chunks) dst = slot * S::stage + swizzle_xor8(i >> 3, i & 7, head_dim);
+      else if (i < k_chunks + v_chunks) dst = slot * S::stage + k_bytes + PvInt8::v_dst(i - k_chunks);
+      else if (i < k_chunks + v_chunks + s_chunks) dst = S::scales + slot * S::per_stage + 16 * (i - k_chunks - v_chunks);
+      else if (i < chunks) dst = S::scales + slot * S::per_stage + tile * 8 + 16 * (i - k_chunks - v_chunks - s_chunks);
+      else continue;
+      *reinterpret_cast<v4i*>(smem + dst) = reg[n];
+    }
+  }
+};
+
+// Two LDS slots whatever `stages` is: tile j + 1 is stored after the barrier that ends tile j - 1 and tile j + 2 is
+// loaded into registers, so one barrier per tile orders both slots.
+template <int warps, int stages>
+__global__ void __launch_bounds__(warps * 32) attend_dense_wmma(const Params p) {
+  using S = Smem<PvInt8, 2>;
+  static_assert(Smem<PvInt8, stages>::bytes >= S::bytes, "the launch reserves at least two slots");
+  constexpr int threads = warps * 32, block_rows = warps * 16;
+  extern __shared__ __align__(128) unsigned char smem[];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, half = 8 * (lane >> 4), row = lane & 15;
+  const int h = blockIdx.y, row0 = blockIdx.x * block_rows + warp * 16;
+  const uint32_t base = to_smem(smem);
+
+  h3::kernels::pdl_wait();
+
+  WaveInt8 w;
+  bool any_query;
+  {
+    unsigned char* q8 = smem + warp * 16 * head_dim;
+    float* qscale = reinterpret_cast<float*>(smem + block_rows * head_dim) + warp * 16;
+    any_query = stage_queries(p, h, row0, lane, q8, qscale);
+#pragma unroll
+    for (int ds = 0; ds < head_dim / 16; ++ds) w.q[ds] = wm::lds_v2i(to_smem(q8) + swizzle_xor8(row, ds, head_dim) + half);
+    w.live = qscale[row] >= 0.f;
+    w.qs = fmaxf(qscale[row], 0.f);
+  }
+  if (!__syncthreads_or(any_query) || p.tiles == 0) return;
+
+  const int first = p.reverse_kv ? p.tiles - 1 : 0, dir = p.reverse_kv ? -1 : 1;
+  Ring<threads> ring;
+  ring.load(p, h, first, tid);
+  ring.store(smem, 0, tid);
+  if (p.tiles > 1) ring.load(p, h, first + dir, tid);
+  for (int j = 0; j < p.tiles; ++j) {
+    __syncthreads();
+    if (j + 1 < p.tiles) ring.store(smem, (j + 1) & 1, tid);
+    if (j + 2 < p.tiles) ring.load(p, h, first + dir * (j + 2), tid);
+    const unsigned char* scales = smem + S::scales + (j & 1) * S::per_stage;
+    softmax_pv_wmma(base + (j & 1) * S::stage, reinterpret_cast<const float2*>(scales),
+                    reinterpret_cast<const float*>(scales + tile * 8), p.pv_tau, lane, w);
+  }
+
+  h3::kernels::pdl_launch_dependents();
+  // Lane % 16 owns d = 16 dt + lane % 16 for queries 8 (lane / 16) + v.
+  float inv_e[8];
+  per_element(1.f / ((w.l[0] + w.l[1]) + (w.l[2] + w.l[3])), inv_e);
+#pragma unroll
+  for (int v = 0; v < 8; ++v) {
+    const int r = row0 + half + v, e = r < p.rows ? p.order[std::size_t(h) * p.rows + r] : -1;
+    if (e < 0 || e >= p.src.queries) continue;
+    __nv_bfloat16* dst = p.out + std::size_t(e) * (p.out_heads * head_dim) + h * head_dim + row;
+#pragma unroll
+    for (int dt = 0; dt < head_dim / 16; ++dt) dst[16 * dt] = __float2bfloat16_rn(w.o[dt][v] * inv_e[v] * (1.f / 127.f));
+  }
+}
+#endif  // TELA_HIP
+
 template <class Pv, int warps, int stages>
 void launch(const Params& p, cudaStream_t stream) {
   constexpr int bytes = Smem<Pv, stages>::bytes;
-  configure_smem<attend_dense<Pv, warps, stages>>(bytes);
   const dim3 grid((p.rows + warps * 16 - 1) / (warps * 16), p.heads);
+#if defined(TELA_HIP)
+  if constexpr (std::is_same_v<Pv, PvInt8>) {  // tela-amd
+    configure_smem<attend_dense_wmma<warps, stages>>(bytes);
+    attend_dense_wmma<warps, stages><<<grid, warps * 32, bytes, stream>>>(p);
+    CUDA_CHECK(cudaGetLastError());
+    return;
+  }
+#endif
+  configure_smem<attend_dense<Pv, warps, stages>>(bytes);
   attend_dense<Pv, warps, stages><<<grid, warps * 32, bytes, stream>>>(p);
   CUDA_CHECK(cudaGetLastError());
 }

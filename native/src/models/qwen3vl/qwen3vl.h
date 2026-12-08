@@ -313,6 +313,8 @@ const Tokenizer& tokenizer(const Encoder& encoder) noexcept;
 
 void set_vram_budget(Encoder& encoder, std::size_t bytes);
 void release_scratch(Encoder& encoder);
+// tela-amd: device bytes
+std::size_t device_bytes(const Encoder& encoder);
 
 std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_rows, int cached_rows,
                                 std::size_t vram_budget = 0, bool save_prefix = true,

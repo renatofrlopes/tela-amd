@@ -5,7 +5,7 @@
 
 #include <type_traits>
 
-#ifdef __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)  // tela-amd: hipcc defines __HIPCC__, not __CUDACC__
 #define H3_CAST_HD __host__ __device__ __forceinline__
 #else
 #define H3_CAST_HD inline

@@ -207,11 +207,19 @@ void run_edge_cases(const fs::path& path, const std::vector<std::uint8_t>& ref) 
 }
 
 #ifdef _WIN32
+// tela-amd: fault a fresh mapping in, so is_cached()'s timed 1 MiB probe sees the warm fixture (page faults alone
+// can push it under the 4 GiB/s bar) and the cached path these Win32 tests lock against runs every time.
+void warm_mapping(const os::MappedFile& file) {
+  volatile std::uint8_t touched = 0;
+  for (std::size_t i = 0; i < file.size(); i += 4096) touched = touched ^ std::uint8_t(file.data()[i]);
+}
+
 void run_partial_upload_retry(const fs::path& path, const std::vector<std::uint8_t>& ref) {
   constexpr std::size_t off = 137, chunk = h3::PinnedUploader::k_default_slot_bytes;
   const std::size_t len = ref.size() - off;
   require(len > chunk, "fixture must cross a staging slot");
   auto file = std::make_shared<os::MappedFile>(path);
+  warm_mapping(*file);  // tela-amd
   auto stream = h3::gpu::Stream::create();
   h3::Heap heap;
   void* restored = heap.alloc_unmapped(len, 256, file, off);
@@ -277,6 +285,7 @@ void run_partial_upload_retry(const fs::path& path, const std::vector<std::uint8
 
 void run_cached_retry(const fs::path& path, const std::vector<std::uint8_t>& ref) {
   os::MappedFile file(path);
+  warm_mapping(file);  // tela-amd
   const fs::path moved = path.wstring() + L".moved";
   fs::rename(path, moved);
   struct Cleanup {

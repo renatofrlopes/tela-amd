@@ -15,6 +15,16 @@
 #endif
 #endif
 
+// Empty-asm scheduling barriers: keep the compiler from hoisting work across a point (register pressure).
+// tela-amd: AMDGPU spells the register constraint "v" (VGPR) instead of PTX's "r"/"f".
+#if defined(TELA_HIP)
+#define TELA_SCHED_BARRIER(x, dep) asm volatile("" : "+v"(x) : "v"(dep))
+#define TELA_SCHED_BARRIER1(x) asm volatile("" : "+v"(x))
+#else
+#define TELA_SCHED_BARRIER(x, dep) asm volatile("" : "+r"(x) : "r"(dep))
+#define TELA_SCHED_BARRIER1(x) asm volatile("" : "+f"(x))
+#endif
+
 namespace h3::l2 {
 
 enum class Evict : uint8_t {
@@ -366,7 +376,9 @@ __device__ __forceinline__ void st8(void* ptr, uint2 v, uint64_t pol) {
 }
 
 __device__ __forceinline__ void cp_async16(uint32_t dst, const void* gmem) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(TELA_HIP)
+    *static_cast<uint4*>(tela_hip_shared_ptr(dst)) = *static_cast<const uint4*>(gmem);  // tela-amd: synchronous copy
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(dst), "l"(gmem) : "memory");
 #else
     (void)dst;

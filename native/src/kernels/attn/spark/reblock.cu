@@ -90,9 +90,13 @@ std::int64_t hilbert_distance(std::array<std::int64_t, 3> v, int bits) {
 }
 
 __device__ __forceinline__ float div_full(float a, float b) {
+#if defined(TELA_HIP)
+  return __fdividef(a, b);  // tela-amd: div.full.f32 is the approximate (2 ulp) divide
+#else
   float r;
   asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
   return r;
+#endif
 }
 __device__ __forceinline__ float round_bf16(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 __device__ __forceinline__ float warp_sum(float v) {
@@ -416,12 +420,24 @@ __device__ void build_directions(Proxy& p, WarpScratch* scratch, const int* cum,
 }
 
 constexpr int gram_threads = 1024, gram_stride = head_dim + 1;
+#if defined(TELA_HIP)
+// tela-amd: RDNA allows 64 KB of smem. The Cholesky touches only the lower triangle of the symmetric Gram matrix,
+// so HIP keeps that triangle packed (33 KB instead of 66 KB); every value is computed as before.
+__device__ __forceinline__ int gram_at(int r, int c) { return r * (r + 1) / 2 + c; }
+__device__ __forceinline__ bool gram_kept(int r, int c) { return c <= r; }
+constexpr int gram_floats = head_dim * (head_dim + 1) / 2;
+#else
+__device__ __forceinline__ int gram_at(int r, int c) { return r * gram_stride + c; }
+__device__ __forceinline__ bool gram_kept(int, int) { return true; }
+constexpr int gram_floats = head_dim * gram_stride;
+#endif
+constexpr std::size_t factor_smem_bytes = (gram_floats + 32 * head_dim) * sizeof(float);
 
 template <bool from_samples>
 __global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, const __nv_bfloat16* q_samples, const Domain domain, __nv_bfloat16* factor) {
   extern __shared__ __align__(16) float smem[];
   float* m = smem;
-  float* batch = smem + head_dim * gram_stride;
+  float* batch = smem + gram_floats;
   __shared__ float ridge, diagonal;
   const int h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int count = domain.video_tokens / leaf;
@@ -429,7 +445,10 @@ __global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, 
 #pragma unroll
   for (int quarter = 0; quarter < 4; ++quarter)
 #pragma unroll
-    for (int e = 0; e < 4; ++e) m[i * gram_stride + quarter * 32 + group * 4 + e] = 0.f;
+    for (int e = 0; e < 4; ++e) {
+      const int col = quarter * 32 + group * 4 + e;
+      if (gram_kept(i, col)) m[gram_at(i, col)] = 0.f;
+    }
   for (int first = 0; first < count; first += 32) {
     if (first + warp < count) {
       float x[4];
@@ -452,46 +471,48 @@ __global__ void __launch_bounds__(gram_threads) factor_kernel(const Source src, 
         p2 = fmaf(xi, xj.z, p2);
         p3 = fmaf(xi, xj.w, p3);
       }
-      float* dst = m + i * gram_stride + quarter * 32 + group * 4;
-      dst[0] += p0;
-      dst[1] += p1;
-      dst[2] += p2;
-      dst[3] += p3;
+      const float p[4] = {p0, p1, p2, p3};
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        const int col = quarter * 32 + group * 4 + e;
+        if (gram_kept(i, col)) m[gram_at(i, col)] += p[e];
+      }
     }
     __syncthreads();
   }
   const float inv_count = 1.f / float(count);
 #pragma unroll
-  for (int quarter = 0; quarter < 4; ++quarter) {
-    float* dst = m + i * gram_stride + quarter * 32 + group * 4;
+  for (int quarter = 0; quarter < 4; ++quarter)
 #pragma unroll
-    for (int e = 0; e < 4; ++e) dst[e] *= inv_count;
-  }
+    for (int e = 0; e < 4; ++e) {
+      const int col = quarter * 32 + group * 4 + e;
+      if (gram_kept(i, col)) m[gram_at(i, col)] *= inv_count;
+    }
   __syncthreads();
   if (threadIdx.x == 0) {
     float trace = 0.f;
-    for (int k = 0; k < head_dim; ++k) trace += m[k * gram_stride + k];
+    for (int k = 0; k < head_dim; ++k) trace += m[gram_at(k, k)];
     ridge = fmaxf(1e-3f * (trace / float(head_dim)), 1e-6f);
   }
   __syncthreads();
-  if (threadIdx.x < head_dim) m[threadIdx.x * gram_stride + threadIdx.x] += ridge;
+  if (threadIdx.x < head_dim) m[gram_at(threadIdx.x, threadIdx.x)] += ridge;
   const int row = threadIdx.x;
   for (int j = 0; j < head_dim; ++j) {
     float s = 0.f;
     if (row >= j && row < head_dim) {
       float dot = 0.f;
-      for (int k = 0; k < j; ++k) dot = fmaf(m[row * gram_stride + k], m[j * gram_stride + k], dot);
-      s = m[row * gram_stride + j] - dot;
+      for (int k = 0; k < j; ++k) dot = fmaf(m[gram_at(row, k)], m[gram_at(j, k)], dot);
+      s = m[gram_at(row, j)] - dot;
       if (row == j) diagonal = sqrtf(fmaxf(s, 1e-12f));
     }
     __syncthreads();
-    if (row > j && row < head_dim) m[row * gram_stride + j] = __fdiv_rn(s, diagonal);
-    if (row == j) m[j * gram_stride + j] = diagonal;
+    if (row > j && row < head_dim) m[gram_at(row, j)] = __fdiv_rn(s, diagonal);
+    if (row == j) m[gram_at(j, j)] = diagonal;
     __syncthreads();
   }
   if (row < head_dim)
     for (int j = 0; j < head_dim; j += 2) {
-      const __nv_bfloat162 pair = __floats2bfloat162_rn(j <= row ? m[row * gram_stride + j] : 0.f, j + 1 <= row ? m[row * gram_stride + j + 1] : 0.f);
+      const __nv_bfloat162 pair = __floats2bfloat162_rn(j <= row ? m[gram_at(row, j)] : 0.f, j + 1 <= row ? m[gram_at(row, j + 1)] : 0.f);
       *reinterpret_cast<__nv_bfloat162*>(&factor[(std::size_t(h) * head_dim + row) * head_dim + j]) = pair;
     }
 }
@@ -1035,7 +1056,7 @@ std::size_t reblock_bytes(int video_tokens, int heads) { return carve(video_toke
 
 void fit_factor(const Source& src, const Domain& domain, __nv_bfloat16* factor, cudaStream_t stream) {
   check_call(src, domain);
-  const std::size_t bytes = (head_dim * gram_stride + 32 * head_dim) * sizeof(float);
+  const std::size_t bytes = factor_smem_bytes;
   ptx::configure_smem<factor_kernel<false>>(int(bytes));
   factor_kernel<false><<<domain.heads, gram_threads, bytes, stream>>>(src, nullptr, domain, factor);
   CUDA_CHECK(cudaGetLastError());
@@ -1056,7 +1077,7 @@ void run_reblock(const Source& src, const __nv_bfloat16* q_samples, const std::i
   if (!factor) {
     __nv_bfloat16* dst_factor = reinterpret_cast<__nv_bfloat16*>(base + c.factor);
     if constexpr (chunked) {
-      const std::size_t bytes = (head_dim * gram_stride + 32 * head_dim) * sizeof(float);
+      const std::size_t bytes = factor_smem_bytes;
       ptx::configure_smem<factor_kernel<true>>(int(bytes));
       factor_kernel<true><<<heads, gram_threads, bytes, stream>>>(Source{}, q_samples, domain, dst_factor);
       CUDA_CHECK(cudaGetLastError());

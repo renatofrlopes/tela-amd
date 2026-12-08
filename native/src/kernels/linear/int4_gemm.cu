@@ -1,6 +1,7 @@
 #include "kernels/linear/blas.h"
 #include "kernels/linear/int4_common.cuh"
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -179,7 +180,7 @@ __global__ void __launch_bounds__(kThreads, 2)
         if (ni2 > 0) {
           std::uint32_t dep;
           memcpy(&dep, &acc[3][ni2 * 2 - 1][3], sizeof(dep));
-          asm volatile("" : "+r"(br) : "r"(dep));
+          TELA_SCHED_BARRIER(br, dep);  // tela-amd: "+v" under HIP, where "r" is a scalar register
         }
         const int bc = (lane >> 3) & 1;
         std::uint32_t b00, b10, b01, b11, c00, c10, c01, c11;
@@ -362,17 +363,31 @@ struct SmemSvd256 {
   alignas(128) __nv_bfloat16 Lup[kBN256 * kRankTile];
 };
 
+#if defined(TELA_HIP)
+// tela-amd: RDNA allows 64 KB per workgroup. cp.async is synchronous under HIP, so one stage costs no overlap, and
+// the Plain/Gate epilogue stages 128 of the 256 rows per pass. Numerics are unchanged (same fp16 accumulation).
+constexpr int kStages256 = 1;
+constexpr int kEpiRows256 = 128;
+#else
+constexpr int kStages256 = 2;
+constexpr int kEpiRows256 = kBM256;
+#endif
+
 struct SmemEpi256 {
-  alignas(128) __nv_bfloat16 plain[kBM256 * (kBN256 + 8)];
+  alignas(128) __nv_bfloat16 plain[std::max(kEpiRows256 * (kBN256 + 8), kBM256 * 72)];
 };
 
 union SmemUnion256 {
-  StageBuf256 st[2];
+  StageBuf256 st[kStages256];
   SmemSvd256 svd;
   SmemEpi256 epi;
 };
 constexpr std::size_t kSmemBytes256 = sizeof(SmemUnion256);
+#if defined(TELA_HIP)
+static_assert(kSmemBytes256 == 49920 && kSmemBytes256 <= 65536);
+#else
 static_assert(kSmemBytes256 == 99840 && kSmemBytes256 <= 101376);
+#endif
 
 // Group-256 256x128x256 tile: 99,840 B SMEM (<= 101,376 B), 4x mma.m16n8k64/group, <= 255 regs (0 spills on sm_86/sm_89).
 struct Gemm256Args {
@@ -467,8 +482,8 @@ __global__ void __launch_bounds__(256, 1)
 
 #pragma unroll 1
   for (int kt = 0; kt < num_k_tiles; ++kt) {
-    const int st = kt & 1;
-    if (kt + 1 < num_k_tiles) issue_stage(kt + 1, st ^ 1);
+    const int st = kt & (kStages256 - 1);
+    if (kStages256 == 2 && kt + 1 < num_k_tiles) issue_stage(kt + 1, st ^ 1);
     const StageBuf256& buf = sm.st[st];
 
     std::uint32_t fa[4][4][4];
@@ -493,7 +508,7 @@ __global__ void __launch_bounds__(256, 1)
       if (ni2 > 0) {
         std::uint32_t dep;
         memcpy(&dep, &acc_h2[3][ni2 * 2 - 1][1], sizeof(dep));
-        asm volatile("" : "+r"(br) : "r"(dep));
+        TELA_SCHED_BARRIER(br, dep);
       }
       const int bc0 = (lane >> 3) & 1;
       const int n0 = ni2 * 2, n1 = ni2 * 2 + 1;
@@ -532,6 +547,12 @@ __global__ void __launch_bounds__(256, 1)
         const __half2 s23 = __hmul2(__hmul2(i32x2_to_h2(d2, d3), h2_inv64), sw1);
         acc_h2[mi][n1][0] = __hfma2(s01, __half2half2(buf.sA[r0]), acc_h2[mi][n1][0]);
         acc_h2[mi][n1][1] = __hfma2(s23, __half2half2(buf.sA[r0 + 8]), acc_h2[mi][n1][1]);
+      }
+    }
+    if constexpr (kStages256 == 1) {
+      if (kt + 1 < num_k_tiles) {
+        __syncthreads();
+        issue_stage(kt + 1, 0);
       }
     }
     if (kt + 1 < num_k_tiles) cp_async_wait<0>();
@@ -651,6 +672,27 @@ __global__ void __launch_bounds__(256, 1)
   } else {
     constexpr int kLD = kBN256 + 8;
     __nv_bfloat16* sC = sm.epi.plain;
+#if defined(TELA_HIP)
+#pragma unroll 1
+    for (int pass = 0; pass < kBM256 / kEpiRows256; ++pass) {
+      if (wm * 64 / kEpiRows256 == pass)
+        store_plain_smem<kLD, HasBias>(acc, a.bias, sC, wm * 64 - pass * kEpiRows256, bn + wn * 64, wn, gid, t4, a.N);
+      __syncthreads();
+#pragma unroll 1
+      for (int it = 0; it < kEpiRows256 / 16; ++it) {
+        const int idx = tid + it * 256;
+        const int r = idx >> 4, c = (idx & 15) * 8;
+        const int g_row = bm + pass * kEpiRows256 + r, g_col = bn + c;
+        if (g_row >= a.M || g_col >= a.N) continue;
+        if constexpr (Epilogue == EpilogueKind::Plain) {
+          *reinterpret_cast<uint4*>(a.y + std::size_t(g_row) * a.N + g_col) = *reinterpret_cast<const uint4*>(sC + r * kLD + c);
+        } else {
+          apply_gate_epilogue8(sC + r * kLD + c, a.gate, g_row, g_col, a.N);
+        }
+      }
+      __syncthreads();
+    }
+#else
     store_plain_smem<kLD, HasBias>(acc, a.bias, sC, wm * 64, bn + wn * 64, wn, gid, t4, a.N);
     __syncthreads();
 #pragma unroll 1
@@ -665,6 +707,7 @@ __global__ void __launch_bounds__(256, 1)
         apply_gate_epilogue8(sC + r * kLD + c, a.gate, g_row, g_col, a.N);
       }
     }
+#endif
   }
 }
 

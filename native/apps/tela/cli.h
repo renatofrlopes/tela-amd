@@ -31,7 +31,8 @@ inline std::string usage_text() {
       "                   [-o out.mp4|out.png|folder/] [--name <template>]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela refmod --ref <path>[:<size>] ... -o <name|path> [--name <label>] [--mask <path>] [--concept <type>] [--description <text>] [--retention <0..1|preset>] [--dtype f32|f16|bf16] [--models <dir>] [--device <n>]\n"
-      "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--key value ...]\n"
+      "       tela serve [--models <dir>] [--checkpoint <file> | --preset <file>] [--port 8765 | --listen 127.0.0.1:8765] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--studio] [--key value ...]\n"
+      "       tela studio [serve flags]   (serve --studio on loopback, then open http://127.0.0.1:<port>/studio)\n"
       "       tela doctor [--json] [--device <n>] [--models <dir>]\n"
       "       tela quantize --in <checkpoint> -o <out.safetensors> [--format int4|nvfp4] [--act-scales <file>] [--hessians <dir>] [--hadamard none|16] [--lora ...] [--models <dir>] [--device <n>]\n"
       "       tela --version\n"
@@ -124,6 +125,6 @@ inline void resolve_video_encode(engine::VideoEncodeOptions& opt, bool has_crf) 
 namespace render { int run(const std::vector<std::string>& args); }
 namespace quantize { int run(const std::vector<std::string>& args); }
 namespace refmod { int run(const std::vector<std::string>& args); }
-namespace http { int run(const std::vector<std::string>& args); }
+namespace http { int run(const std::vector<std::string>& args, bool is_studio_cmd = false); }  // tela-amd: is_studio_cmd
 
 }

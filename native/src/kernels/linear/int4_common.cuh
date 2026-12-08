@@ -15,6 +15,11 @@
 #include <cstdint>
 #include <type_traits>
 
+#if defined(TELA_HIP)
+#include "tela_hip/ptx_emu.h"
+#include "tela_hip/wmma.h"
+#endif
+
 namespace h3::linear::int4::detail {
 
 using kernels::device_supports_pdl;
@@ -247,9 +252,13 @@ __device__ __forceinline__ std::uint32_t pack_s8x4_sat127(float a, float b, floa
 }
 
 __device__ __forceinline__ float rcp_approx(float x) {
+#if defined(TELA_HIP)  // tela-amd: v_rcp_f32
+  return __builtin_amdgcn_rcpf(x);
+#else
   float r;
   asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
   return r;
+#endif
 }
 
 __device__ __forceinline__ float rcp_fast(float x) {
@@ -280,11 +289,15 @@ __device__ __forceinline__ __half2 i32x2_to_h2(std::int32_t a, std::int32_t b) {
 
 // 64-bit row*stride+col without hoisting 64-bit strides across the 255-reg IMMA K-loop (0 spills on sm_86/sm_89).
 __device__ __forceinline__ std::size_t wide_off(int row, int stride, std::size_t col) {
+#if defined(TELA_HIP)
+  return std::size_t(static_cast<std::uint32_t>(row)) * static_cast<std::uint32_t>(stride) + col;
+#else
   std::size_t out;
   asm("mad.wide.u32 %0, %1, %2, %3;"
       : "=l"(out)
       : "r"(static_cast<std::uint32_t>(row)), "r"(static_cast<std::uint32_t>(stride)), "l"(col));
   return out;
+#endif
 }
 
 __device__ __forceinline__ void load_inv_smooth(const __nv_bfloat16* __restrict__ smooth, int offset, float (&inv_sm)[8]) {
@@ -299,6 +312,69 @@ __device__ __forceinline__ void load_inv_smooth(const __nv_bfloat16* __restrict_
   }
 }
 
+#if defined(TELA_HIP)
+// tela-amd: NVIDIA warp-PTX wrappers implemented with exact fragment semantics (tela_hip/ptx_emu.h).
+__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, bool pred) {
+  tela_hip::emu::cp16(static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr)), gmem_ptr, pred ? 16 : 0);
+}
+__device__ __forceinline__ void cp_async_commit() {}
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {}
+__device__ __forceinline__ void ldmatrix_x2(std::uint32_t& r0, std::uint32_t& r1, const void* smem_ptr) {
+  std::uint32_t r[2];
+  tela_hip::emu::ldsm<2>(r, static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr)));
+  r0 = r[0], r1 = r[1];
+}
+__device__ __forceinline__ void ldmatrix_x4(std::uint32_t& r0, std::uint32_t& r1, std::uint32_t& r2,
+                                            std::uint32_t& r3, const void* smem_ptr) {
+  std::uint32_t r[4];
+  tela_hip::emu::ldsm<4>(r, static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr)));
+  r0 = r[0], r1 = r[1], r2 = r[2], r3 = r[3];
+}
+template <class Dot>
+__device__ __forceinline__ void emu_mma_s32(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2, std::int32_t& d3,
+                                            std::uint32_t a0, std::uint32_t a1, std::uint32_t a2, std::uint32_t a3,
+                                            std::uint32_t b0, std::uint32_t b1, bool sat, Dot dot) {
+  std::int32_t d[4] = {d0, d1, d2, d3};
+  const std::uint32_t a[4] = {a0, a1, a2, a3};
+  tela_hip::emu::mma_s32(d, a, b0, b1, sat, dot);
+  d0 = d[0], d1 = d[1], d2 = d[2], d3 = d[3];
+}
+__device__ __forceinline__ void mma_s4_m16n8k64_zero(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2,
+                                                     std::int32_t& d3, std::uint32_t a0, std::uint32_t a1,
+                                                     std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
+                                                     std::uint32_t b1) {
+  d0 = d1 = d2 = d3 = 0;
+  emu_mma_s32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, true, tela_hip::emu::DotI4{});
+}
+__device__ __forceinline__ void mma_s4_m16n8k64_acc(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2,
+                                                    std::int32_t& d3, std::uint32_t a0, std::uint32_t a1,
+                                                    std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
+                                                    std::uint32_t b1) {
+  emu_mma_s32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, true, tela_hip::emu::DotI4{});
+}
+__device__ __forceinline__ void mma_bf16_m16n8k16(float& d0, float& d1, float& d2, float& d3, std::uint32_t a0,
+                                                  std::uint32_t a1, std::uint32_t a2, std::uint32_t a3,
+                                                  std::uint32_t b0, std::uint32_t b1) {
+  float d[4] = {d0, d1, d2, d3};
+  const std::uint32_t a[4] = {a0, a1, a2, a3};
+  tela_hip::emu::mma_f32(d, a, b0, b1, true);
+  d0 = d[0], d1 = d[1], d2 = d[2], d3 = d[3];
+}
+__device__ __forceinline__ void mma_s8_m16n8k32_zero(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2,
+                                                     std::int32_t& d3, std::uint32_t a0, std::uint32_t a1,
+                                                     std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
+                                                     std::uint32_t b1) {
+  d0 = d1 = d2 = d3 = 0;
+  emu_mma_s32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, false, tela_hip::emu::DotI8<true>{});
+}
+__device__ __forceinline__ void mma_s8_m16n8k32_acc(std::int32_t& d0, std::int32_t& d1, std::int32_t& d2,
+                                                    std::int32_t& d3, std::uint32_t a0, std::uint32_t a1,
+                                                    std::uint32_t a2, std::uint32_t a3, std::uint32_t b0,
+                                                    std::uint32_t b1) {
+  emu_mma_s32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, false, tela_hip::emu::DotI8<true>{});
+}
+#else
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, bool pred) {
   const std::uint32_t smem_addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
   const int src_size = pred ? 16 : 0;
@@ -383,6 +459,8 @@ __device__ __forceinline__ void mma_s8_m16n8k32_acc(std::int32_t& d0, std::int32
       : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
+#endif  // TELA_HIP
+
 __device__ __forceinline__ void unpack_s4x8_to_s8x8_x16(std::uint32_t w, std::uint32_t& out_lo,
                                                         std::uint32_t& out_hi) {
   const std::uint32_t odd = w & 0xF0F0F0F0u;
@@ -434,12 +512,20 @@ __device__ __forceinline__ void map_cta_swizzle(int cta_tile_id, int m_tiles, in
 __device__ __forceinline__ void epilogue_lora_down_r32(const __nv_bfloat16* sX0, const __nv_bfloat16* sX1,
                                                        const __nv_bfloat16* sL0, const __nv_bfloat16* sL1,
                                                        float* fc2_lora_t_f32, int M, int bm, int tg, int warp,
-                                                       int lane) {
+                                                       int lane
+#if defined(TELA_HIP)
+                                                       , int l_ld
+#endif
+                                                       ) {
   constexpr int kR32 = 32;
   const int lwm = warp >> 1, lwn = warp & 1, gid = lane >> 2, t4 = lane & 3;
   const int b_r = lwn * 16 + (lane & 7) + ((lane & 16) >> 1);
   const int b_c = ((lane >> 3) & 1) << 3;
   float lacc[2][2][4] = {{{0.f}}};
+#if defined(TELA_HIP)
+  (void)b_r;
+  (void)b_c;
+#endif
 #pragma unroll
   for (int half_k = 0; half_k < 2; ++half_k) {
     const __nv_bfloat16* sXh = (half_k == 0) ? sX0 : sX1;
@@ -454,7 +540,20 @@ __device__ __forceinline__ void epilogue_lora_down_r32(const __nv_bfloat16* sX0,
         ldmatrix_x4(a0[mi], a1[mi], a2[mi], a3[mi], &sXh[swz_bf16_128(ar, ac)]);
       }
       std::uint32_t b00, b10, b01, b11;
+#if defined(TELA_HIP)
+      // tela-amd: sLh is the lora_down tile in global memory (row stride l_ld); read the ldmatrix_x4 fragments
+      // directly: matrix j covers rows +8*(j>>1), cols +8*(j&1); each lane takes row gid, cols 2*t4..2*t4+1.
+      {
+        const __nv_bfloat16* l0 = sLh + std::size_t(lwn * 16 + gid) * l_ld + ks * 16 + t4 * 2;
+        const __nv_bfloat16* l1 = l0 + std::size_t(8) * l_ld;
+        b00 = *reinterpret_cast<const std::uint32_t*>(l0);
+        b10 = *reinterpret_cast<const std::uint32_t*>(l0 + 8);
+        b01 = *reinterpret_cast<const std::uint32_t*>(l1);
+        b11 = *reinterpret_cast<const std::uint32_t*>(l1 + 8);
+      }
+#else
       ldmatrix_x4(b00, b10, b01, b11, &sLh[swz_bf16_128(b_r, ks * 16 + b_c)]);
+#endif
 #pragma unroll
       for (int mi = 0; mi < 2; ++mi) {
         mma_bf16_m16n8k16(lacc[mi][0][0], lacc[mi][0][1], lacc[mi][0][2], lacc[mi][0][3], a0[mi], a1[mi], a2[mi], a3[mi], b00, b10);
@@ -526,6 +625,44 @@ __device__ __forceinline__ void store_swiglu_smem(const float (&acc)[4][8][4], _
   }
 }
 
+#if defined(TELA_HIP)
+// tela-amd: the first 128-column SwiGLU half stays in registers during the second mainloop, because staging it in
+// smem would exceed RDNA's 64 KB per workgroup. Rounds exactly as store_swiglu_smem.
+__device__ __forceinline__ void pack_swiglu(const float (&acc)[4][8][4], std::uint32_t (&out)[4][4][2]) {
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi) {
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      const __nv_bfloat162 lo = __floats2bfloat162_rn(swiglu(acc[mi][ni][0], acc[mi][ni + 4][0]),
+                                                      swiglu(acc[mi][ni][1], acc[mi][ni + 4][1]));
+      const __nv_bfloat162 hi = __floats2bfloat162_rn(swiglu(acc[mi][ni][2], acc[mi][ni + 4][2]),
+                                                      swiglu(acc[mi][ni][3], acc[mi][ni + 4][3]));
+      memcpy(&out[mi][ni][0], &lo, sizeof(std::uint32_t));
+      memcpy(&out[mi][ni][1], &hi, sizeof(std::uint32_t));
+    }
+  }
+}
+
+__device__ __forceinline__ void store_swiglu_packed(const std::uint32_t (&p)[4][4][2], __nv_bfloat16* dst, int wm,
+                                                    int wn, int gid, int t4) {
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi) {
+    const int r0 = wm * 64 + mi * 16 + gid, r1 = r0 + 8;
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+      const int col = wn * 32 + ni * 8 + t4 * 2;
+      const int c_blk = col >> 3, c_in = col & 7;
+      *reinterpret_cast<std::uint32_t*>(dst + r0 * 128 + ((c_blk ^ (r0 & 7)) << 3) + c_in) = p[mi][ni][0];
+      *reinterpret_cast<std::uint32_t*>(dst + r1 * 128 + ((c_blk ^ (r1 & 7)) << 3) + c_in) = p[mi][ni][1];
+    }
+  }
+}
+
+// smem budget: both 128x128 bf16 SwiGLU halves, staged after the mainloops (sX1 at 0, sX0 at 32 KB).
+inline constexpr std::size_t kSwiGLU256StageBytes = 32768;
+inline constexpr std::size_t kSwiGLU256Smem = 2 * kSwiGLU256StageBytes;
+#endif
+
 template <int Stride, bool HasBias>
 __device__ __forceinline__ void store_plain_smem(const float (&acc)[4][8][4], const __nv_bfloat16* bias,
                                                  __nv_bfloat16* sC, int row_base, int warp_n, int wn, int gid, int t4,
@@ -580,6 +717,13 @@ __device__ __noinline__ void quantize_and_lora_down_256(std::uint8_t* smem_raw, 
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   auto* sX0 = reinterpret_cast<__nv_bfloat16*>(smem_raw + main_smem_bytes);
   auto* sX1 = reinterpret_cast<__nv_bfloat16*>(smem_raw);
+#if defined(TELA_HIP)
+  // tela-amd: the SwiGLU halves fill all 64 KB of smem, so the epilogue reads lora_down from global memory
+  // and stores the row scales directly.
+  const __nv_bfloat16* sL0 = fc2_lora_down + bn_grp;
+  const __nv_bfloat16* sL1 = fc2_lora_down + bn_grp + 128;
+  (void)tid;
+#else
   auto* sL0 = reinterpret_cast<__nv_bfloat16*>(smem_raw + 32768);
   auto* sL1 = reinterpret_cast<__nv_bfloat16*>(smem_raw + 40960);
   auto* sSc = reinterpret_cast<__half*>(smem_raw + main_smem_bytes + 32768);
@@ -595,6 +739,7 @@ __device__ __noinline__ void quantize_and_lora_down_256(std::uint8_t* smem_raw, 
                  "l"(fc2_lora_down + std::size_t(r) * N_half + bn_grp + 128 + c));
   }
   cp_async_commit();
+#endif
 
   float inv_sm[8];
   load_inv_smooth(fc2_smooth, bn_grp + lane * 8, inv_sm);
@@ -621,18 +766,29 @@ __device__ __noinline__ void quantize_and_lora_down_256(std::uint8_t* smem_raw, 
       if (g_row < M) {
         *reinterpret_cast<std::uint32_t*>(static_cast<std::uint8_t*>(fc2_codes) +
                                           std::size_t(g_row) * (N_half >> 1) + (bn_grp >> 1) + lane * 4) = pk;
+#if !defined(TELA_HIP)
         if (lane == 0) sSc[lr] = s_h;
+#endif
       }
     } else {
       walsh_hadamard_unscaled<256>(v, lane);
       const uint2 pk = quantize_group_s8_pack<256, true>(v, s_h);
       if (g_row < M) {
         l2::store_u32x2_cs(static_cast<std::int8_t*>(fc2_codes) + std::size_t(g_row) * N_half + bn_grp + lane * 8, pk);
+#if !defined(TELA_HIP)
         if (lane == 0) sSc[lr] = s_h;
+#endif
       }
     }
+#if defined(TELA_HIP)
+    if (lane == 0 && g_row < fc2_s_stride)
+      fc2_s_x[std::size_t(bn_grp >> 8) * fc2_s_stride + g_row] = (g_row < M) ? s_h : __float2half(0.f);
+#endif
   }
 
+#if defined(TELA_HIP)
+  epilogue_lora_down_r32(sX0, sX1, sL0, sL1, fc2_lora_t_f32, M, bm, tg, warp, lane, N_half);
+#else
   cp_async_wait<0>();
   __syncthreads();
 
@@ -640,6 +796,7 @@ __device__ __noinline__ void quantize_and_lora_down_256(std::uint8_t* smem_raw, 
     fc2_s_x[std::size_t(bn_grp >> 8) * fc2_s_stride + bm + tid] = (bm + tid < M) ? sSc[tid] : __float2half(0.f);
 
   epilogue_lora_down_r32(sX0, sX1, sL0, sL1, fc2_lora_t_f32, M, bm, tg, warp, lane);
+#endif
 }
 
 bool use_n_serpentine_swizzle(int dev);
@@ -671,9 +828,13 @@ struct SmemMain {
 };
 
 __device__ __forceinline__ void cp_async_l2(void* smem_ptr, const void* gmem_ptr, bool pred) {
+#if defined(TELA_HIP)
+  tela_hip::emu::cp16(static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr)), gmem_ptr, pred ? 16 : 0);
+#else
   const std::uint32_t addr = static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr));
   const int src_size = pred ? 16 : 0;
   asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n" ::"r"(addr), "l"(gmem_ptr), "r"(src_size));
+#endif
 }
 
 __device__ __forceinline__ float i32_div1024(std::int32_t d) {
@@ -723,6 +884,7 @@ __device__ __forceinline__ constexpr int b_ni2_delta(int ni2) {
   else return ni2 * 1024;
 }
 
+#if !defined(TELA_HIP)  // tela-amd: HIP builds run the W4A8 kernels of w4a8_wmma.cuh
 template <bool IsDualSwiGLU, int GroupSize>
 __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_x, const __half* s_x,
                                              const std::uint8_t* q_w, const __half* w_scale, int M, int N, int K,
@@ -929,6 +1091,8 @@ __device__ __forceinline__ void run_mainloop(SmemMain& sm, const std::int8_t* q_
       acc[mi][ni][2] = f23.x * 64.f; acc[mi][ni][3] = f23.y * 64.f;
     }
 }
+
+#endif  // !TELA_HIP
 
 template <bool IsDualSwiGLU>
 __device__ __forceinline__ void mma_bf16_stage_r32(const std::uint8_t* stage_base, int wm, int wn, int lane,

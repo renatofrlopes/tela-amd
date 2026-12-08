@@ -14,6 +14,8 @@ permissions:
 
 jobs:
   CLAAssistant:
+    # tela-amd: the CLA is Sfumato AI's, so the check runs only in sfumato-ai/tela
+    if: github.repository == 'sfumato-ai/tela'
     runs-on: ubuntu-latest
     steps:
       - name: "CLA Assistant"

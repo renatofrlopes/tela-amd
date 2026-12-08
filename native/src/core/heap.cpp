@@ -38,6 +38,46 @@ struct Driver {
 };
 
 const Driver& driver() {
+#if defined(TELA_HIP)
+  // tela-amd: HIP runtime VMM
+  static const Driver api = [] {
+    Driver d;
+    d.get_error_name = [](CUresult r, const char** s) -> CUresult { *s = hipGetErrorName(r); return hipSuccess; };
+    d.mem_create = [](CUmemGenericAllocationHandle* h, std::size_t n, const CUmemAllocationProp* p,
+                      unsigned long long f) -> CUresult {
+      hipMemGenericAllocationHandle_t handle = nullptr;
+      const CUresult r = hipMemCreate(&handle, n, p, f);
+      *h = reinterpret_cast<CUmemGenericAllocationHandle>(handle);
+      return r;
+    };
+    d.mem_map = [](CUdeviceptr a, std::size_t n, std::size_t off, CUmemGenericAllocationHandle h,
+                   unsigned long long f) -> CUresult { return hipMemMap(reinterpret_cast<void*>(a), n, off, reinterpret_cast<hipMemGenericAllocationHandle_t>(h), f);
+    };
+    d.mem_release = [](CUmemGenericAllocationHandle h) -> CUresult {
+      return hipMemRelease(reinterpret_cast<hipMemGenericAllocationHandle_t>(h));
+    };
+    d.mem_set_access = [](CUdeviceptr a, std::size_t n, const CUmemAccessDesc* desc, std::size_t count) -> CUresult {
+      return hipMemSetAccess(reinterpret_cast<void*>(a), n, desc, count);
+    };
+    d.mem_unmap = [](CUdeviceptr a, std::size_t n) -> CUresult { return hipMemUnmap(reinterpret_cast<void*>(a), n); };
+    d.mem_address_free = [](CUdeviceptr a, std::size_t n) -> CUresult {
+      return hipMemAddressFree(reinterpret_cast<void*>(a), n);
+    };
+    d.mem_get_granularity = [](std::size_t* g, const CUmemAllocationProp* p,
+                               CUmemAllocationGranularity_flags f) -> CUresult {
+      return hipMemGetAllocationGranularity(g, p, f);
+    };
+    d.mem_address_reserve = [](CUdeviceptr* a, std::size_t n, std::size_t align, CUdeviceptr hint,
+                               unsigned long long f) -> CUresult {
+      void* p = nullptr;
+      const CUresult r = hipMemAddressReserve(&p, n, align, reinterpret_cast<void*>(hint), f);
+      *a = reinterpret_cast<CUdeviceptr>(p);
+      return r;
+    };
+    return d;
+  }();
+  return api;
+#else
   static const Driver api = [] {
     const char* lib_name = os::cuda_driver_library_name();
     void* lib = os::load_library(lib_name);
@@ -59,6 +99,7 @@ const Driver& driver() {
     return d;
   }();
   return api;
+#endif
 }
 
 void check_driver(CUresult result, const char* what, int device = -1) {

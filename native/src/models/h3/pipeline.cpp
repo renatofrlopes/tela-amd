@@ -786,6 +786,10 @@ class H3Pipeline final : public engine::Pipeline {
   }
 
   void set_cancel_flag(const std::atomic<bool>* flag) noexcept override { cancel_flag_ = flag; }
+  std::size_t held_bytes() const noexcept override {  // tela-amd: the peak_bytes counters plus the text arena
+    return model_.heap.mapped() + model_.branch_heap.mapped() + model_.arena.capacity() +
+           (codecs_ ? codecs_->device_bytes() : 0);
+  }
 
   void check_cancelled() const {
     if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire))

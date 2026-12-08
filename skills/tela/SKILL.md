@@ -11,6 +11,58 @@ Runs on NVIDIA RTX 30 / 40 / 50 series GPUs — Ampere (`sm_86`), Ada (`sm_89`),
 
 Always read **both** your model's prompting guide (`models/<model>.md`) and its task playbook (`tasks/<model>/<task>.md`) before composing a command or prompt.
 
+This fork (`tela-amd`) also builds for **AMD RDNA4 (gfx1201, Radeon RX 9070) on Windows** through ROCm/HIP: see [AMD RDNA4 / HIP Build](#amd-rdna4--hip-build-tela-amd) before running on an AMD GPU.
+
+## AMD RDNA4 / HIP Build (`tela-amd`)
+
+Full details: [`native/hip/README.md`](../../native/hip/README.md).
+
+- **Build (Windows):** needs the AMD HIP SDK 7.2 (`HIP_PATH`), VS 2022 Build Tools (C++), and CMake 3.28+. From `native/`, run `hip\build.cmd`; add `-DH3_TESTS=ON` for the `l0` tests. The output is `native/build/hip/tela.exe`. To rebuild only the CLI, run `cmake --build build\hip --target h3-cli` from a VS x64 developer prompt.
+- **Run:**
+  - On a system that also has an AMD iGPU, the iGPU is usually HIP device 0: select the discrete card with `HIP_VISIBLE_DEVICES` (for example `1`).
+  - Put `%HIP_PATH%bin` and `ffmpeg` on `PATH`. Without the HIP runtime DLLs on `PATH`, `tela.exe` exits silently (status `0xC0000135`, DLL not found).
+  - Optional self-contained layout: keep models, renders and the encode cache inside the checkout, in the gitignored `models/`, `output/` and `cache/` folders. Point `TELA_MODELS`, `TELA_OUTPUT_DIR` and `TELA_CACHE` at them and set `COMFYUI_MODELS=off`; uninstalling is then deleting the checkout and those variables.
+  - With that layout, never run `git clean -x`: it deletes the ignored models. Use `git clean -fd`.
+
+```bat
+:: <checkout> is where you cloned tela-amd; <ffmpeg> is your ffmpeg bin folder
+set HIP_VISIBLE_DEVICES=1
+set PATH=%HIP_PATH%bin;<ffmpeg>;%PATH%
+set TELA_MODELS=<checkout>\models
+set TELA_OUTPUT_DIR=<checkout>\output
+set TELA_CACHE=<checkout>\cache
+set COMFYUI_MODELS=off
+native\build\hip\tela.exe doctor
+```
+
+- For hand-driven experiments, run `tela studio` and use the page at http://127.0.0.1:8765/studio; agents keep using the CLI or the HTTP API.
+- **Precision on AMD:** the HIP runtime reports compute capability **8.6**, so tela takes the RTX 3090 paths.
+  - Use `dit=w4a8` (INT4 checkpoints) or `dit=int8`, with INT8 Sage attention.
+  - FP8, NVFP4, `nvfp4a8`, and `attn=fp4` are unavailable; never pass them on AMD.
+  - `--spark on` works.
+  - The Blackwell NVFP4 checkpoints don't load.
+  - Text encoder: use the 14.7 GB `text_encoders/qwen3vl_32b_minimax_h3_int4.safetensors` on the 16 GB RX 9070. When that file exists, tela picks it ahead of the INT8 file and switches to `text=w4a8` without a flag.
+  - `tela doctor` still prints `text=missing` when only this file is present, because it checks for the INT8 file alone.
+- **Native WMMA kernels on `main`:**
+  - W4A8 GEMMs: plain, gate, SwiGLU, and the fused SwiGLU + quantize.
+  - The video VAE's INT8 GEMMs.
+  - DiT INT8 Sage dense attention.
+  - Spark exact kernels.
+  - Video-decoder INT8 attention.
+  - Conv3d implicit GEMM.
+  - Everything else runs through a bit-compatible PTX emulation (`tela_hip/ptx_emu.h`). It is correct but slower.
+- **Reference timing (RX 9070, 16 GB):** a 736x1024, 73-frame Ref2VA render (W4A8, Pika LoRA as `:branch`) took about 74 s at the last measurement. Sampling was about 58 s and video decode about 10 s. The README lists each kernel's before/after numbers.
+- **Kernel profiling:** set `TELA_HIP_PROFILE=<file.tsv>` to get per-kernel GPU totals at exit from `tela.exe`. The Windows HIP SDK has no command-line profiler. Read the shares, not the absolute times.
+- **Windows VRAM:**
+  - WDDM silently places allocations that don't fit into system RAM, where reads run at PCIe speed.
+  - The HIP build caps free memory by what WDDM reports resident and sets `GPU_RESOURCE_CACHE_SIZE=0`.
+  - Close other GPU-heavy apps before long renders.
+- **Known issue:** about 1 in 5–8 Ref2VA video renders differ slightly run to run (≈48 dB PSNR, visually identical). Stills are deterministic.
+- **Validation:**
+  - Kernel changes must match the emulation path bit for bit, checked through the `l0` parity tests (`ctest` in `native/build/hip`).
+  - Per-launch comparisons count too.
+  - Whole-render PSNR does not validate kernels: Ref2VA amplifies rounding-level differences.
+
 ## Supported models
 
 | Model family | Prompting & model guide | Tasks folder |

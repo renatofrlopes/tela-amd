@@ -7,3 +7,11 @@ build*/
 __pycache__/
 
 .env
+
+# tela-amd: local model, render and cache roots (TELA_MODELS, TELA_OUTPUT_DIR, TELA_CACHE)
+/models/
+/output/
+/cache/
+
+# superpowers plan workspaces
+/.superpowers/

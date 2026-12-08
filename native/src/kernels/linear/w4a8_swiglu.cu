@@ -1,4 +1,7 @@
 #include "kernels/linear/int4_common.cuh"
+#if defined(TELA_HIP)
+#include "kernels/linear/w4a8_wmma.cuh"
+#endif
 
 namespace h3::linear::w4a8 {
 namespace {
@@ -6,6 +9,7 @@ namespace {
 using namespace detail;
 
 constexpr int kRank32 = 32;
+#if !defined(TELA_HIP)  // tela-amd: HIP builds launch w4a8_wmma.cuh
 constexpr std::size_t kSwiGLUBaseSmem = sizeof(SmemMain) + kBM * 128 * sizeof(__nv_bfloat16) + kBM * sizeof(__half);
 constexpr std::size_t kSwiGLUSmem = kSwiGLUBaseSmem + 128;
 static_assert(sizeof(SmemMain) == 67840 && sizeof(SwiGLUBranch) * kMaxSwiGLUBranches <= 128 &&
@@ -61,6 +65,7 @@ __global__ void __launch_bounds__(kThreads, 1) swiglu_quant256_r32_kernel(SwiGLU
                                              a.fc2_s_x, a.fc2_lora_t_f32, a.act_out, a.M, a.N_half, a.fc2_s_stride, bm,
                                              tg_out * 256, tg_out);
 }
+#endif
 
 }
 
@@ -73,6 +78,20 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
   if (rows > 0) {
     CUDA_CHECK(cudaMemsetAsync(plan.args.fc2_lora_t_f32, 0, std::size_t(rows) * kRank32 * sizeof(float), stream));
     const int grid = ((rows + kBM - 1) / kBM) * plan.g_tiles;
+#if defined(TELA_HIP)
+    // tela-amd: w4a8_wmma.cuh
+    const auto& p = plan.args;
+    wmma::Args args{.q_x = p.q_x, .s_x = p.s_x, .q_w = p.q_w, .w_scale = p.w_scale, .M = p.M, .N = 2 * p.N_half,
+                    .K = p.K, .s_x_stride = p.s_x_stride, .fc2_smooth = p.fc2_smooth, .fc2_lora_down = p.fc2_lora_down,
+                    .fc2_codes = p.fc2_codes, .fc2_s_x = p.fc2_s_x, .fc2_lora_t_f32 = p.fc2_lora_t_f32,
+                    .act_out = p.act_out, .fc2_s_stride = p.fc2_s_stride};
+    if (p.fc1_rank == kRank32 && p.lora_t != nullptr && p.lora_up != nullptr)
+      args.low_rank[args.low_rank_count++] = {p.lora_t, p.lora_up, kRank32};
+    for (int bi = 0; bi < p.branch_count; ++bi)
+      args.low_rank[args.low_rank_count++] = {p.branches[bi].mid, p.branches[bi].up, p.branches[bi].rank};
+    if (act_out) wmma::launch<wmma::Epi::swiglu_quant, 256, false, true>(args, grid, stream);
+    else wmma::launch<wmma::Epi::swiglu_quant, 256, false, false>(args, grid, stream);
+#else
     auto launch = [&]<bool HasBr, bool EmitA>() {
       const int dev = configure_smem<swiglu_quant256_r32_kernel<HasBr, EmitA>>(int(kSwiGLUSmem));
       plan.args.n_serpentine = use_n_serpentine_swizzle(dev);
@@ -85,6 +104,7 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
     if (branch_count > 0) run_br.template operator()<true>();
     else run_br.template operator()<false>();
     CUDA_CHECK(cudaGetLastError());
+#endif
     launch_reduce_lora_t_r32(plan.args.fc2_lora_t_f32, plan.lora_t, rows, 1, stream);
   }
   return plan.coded;

@@ -1,5 +1,12 @@
 cmake_minimum_required(VERSION 3.28)
 
+# tela-amd: ROCm/HIP backend for AMD RDNA4. Everything HIP-specific lives in native/hip/.
+option(TELA_HIP "Build the ROCm/HIP backend (AMD GPUs) instead of CUDA" OFF)
+if(TELA_HIP)
+  include(${CMAKE_CURRENT_SOURCE_DIR}/hip/hip.cmake)
+  return()
+endif()
+
 if(UNIX AND NOT DEFINED CMAKE_CXX_COMPILER AND NOT DEFINED ENV{CXX})
   find_program(H3_CXX NAMES g++-15 g++-14 g++-13 g++)
   if(H3_CXX)
@@ -379,10 +386,14 @@ if(UNIX AND NOT APPLE)
   set_target_properties(tela_w4a4 PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
 endif()
 
+# tela-amd: serve/studio.cpp and studio_*.cpp are tela studio: its /studio/* routes, hub and store.
 set(_h3_serve_sources
   apps/tela/serve/jobs.cpp
   apps/tela/serve/routes.cpp
   apps/tela/serve/http.cpp
+  apps/tela/serve/studio.cpp
+  apps/tela/studio_hub.cpp
+  apps/tela/studio_store.cpp
 )
 
 add_executable(h3-cli
@@ -398,6 +409,19 @@ set_target_properties(h3-cli PROPERTIES OUTPUT_NAME tela)
 target_include_directories(h3-cli PRIVATE apps/tela)
 target_include_directories(h3-cli SYSTEM PRIVATE third_party)
 target_link_libraries(h3-cli PRIVATE httplib::httplib)
+
+# tela-amd: the studio page, embedded in tela as byte arrays (generated/studio_assets.h).
+set(_studio_assets ${PROJECT_SOURCE_DIR}/apps/tela/studio/index.html ${PROJECT_SOURCE_DIR}/apps/tela/studio/studio.css
+                   ${PROJECT_SOURCE_DIR}/apps/tela/studio/studio.js)
+set(_studio_header ${CMAKE_BINARY_DIR}/generated/studio_assets.h)
+add_custom_command(OUTPUT ${_studio_header}
+  COMMAND ${CMAKE_COMMAND} -DOUT=${_studio_header} "-DASSETS=${_studio_assets}" -P ${PROJECT_SOURCE_DIR}/cmake/embed_assets.cmake
+  DEPENDS ${_studio_assets} ${PROJECT_SOURCE_DIR}/cmake/embed_assets.cmake
+  COMMENT "Embedding the studio page" VERBATIM)
+add_custom_target(studio_assets DEPENDS ${_studio_header})
+# Every target that compiles serve/studio.cpp (tela and the serve tests) builds the header first.
+set_source_files_properties(apps/tela/serve/studio.cpp PROPERTIES
+  OBJECT_DEPENDS ${_studio_header} INCLUDE_DIRECTORIES ${CMAKE_BINARY_DIR}/generated)
 
 add_executable(h3-validate apps/validate/main.cpp)
 set(_h3_apps h3-cli h3-validate)
@@ -487,7 +511,7 @@ if(H3_TESTS)
   h3_add_test(cpu audio_vae_resample tests/cpu/audio_vae_resample.cpp h3_audio_vae)
   h3_add_test(cpu bench_samples tests/cpu/bench_samples.cpp)
   h3_add_test(cpu cli_combinations tests/cpu/cli_combinations.cpp h3_engine httplib::httplib)
-  target_sources(test_cli_combinations PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
+  target_sources(test_cli_combinations PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources} apps/tela/preview.cpp)
   add_dependencies(test_cli_combinations h3-cli)
   h3_add_test(cpu concurrency tests/cpu/concurrency.cpp h3_engine httplib::httplib)
   target_sources(test_concurrency PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources} apps/tela/preview.cpp)
@@ -506,7 +530,7 @@ if(H3_TESTS)
   h3_add_test(cpu engine_geometry tests/cpu/engine_geometry.cpp h3_engine)
   h3_add_test(cpu engine_inpaint tests/cpu/engine_inpaint.cpp h3_engine)
   h3_add_test(cpu engine_interactions tests/cpu/engine_interactions.cpp h3_engine httplib::httplib)
-  target_sources(test_engine_interactions PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
+  target_sources(test_engine_interactions PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources} apps/tela/preview.cpp)
   h3_add_test(cpu engine_media tests/cpu/engine_media.cpp h3_engine_util)
   h3_add_test(cpu engine_modalities_samplers tests/cpu/engine_modalities_samplers.cpp h3_engine)
   h3_add_test(cpu engine_options tests/cpu/engine_options.cpp h3_engine)
@@ -520,8 +544,15 @@ if(H3_TESTS)
   h3_add_test(cpu engine_registry tests/cpu/engine_registry.cpp h3_engine)
   h3_add_test(cpu engine_request tests/cpu/engine_request.cpp h3_engine)
   h3_add_test(cpu engine_serve tests/cpu/engine_serve.cpp h3_engine httplib::httplib)
-  target_sources(test_engine_serve PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources})
+  target_sources(test_engine_serve PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources} apps/tela/preview.cpp)
   h3_add_test(cpu engine_switch_cpu tests/cpu/engine_switch_cpu.cpp h3_engine_util)
+  h3_add_test(cpu studio_hub tests/cpu/studio_hub.cpp h3_engine)
+  # tela-amd: the hub and the store live in the CLI executable, so their tests compile them in.
+  target_sources(test_studio_hub PRIVATE ${PROJECT_SOURCE_DIR}/apps/tela/studio_hub.cpp ${PROJECT_SOURCE_DIR}/apps/tela/preview.cpp)
+  h3_add_test(cpu studio_store tests/cpu/studio_store.cpp h3_engine)
+  target_sources(test_studio_store PRIVATE ${PROJECT_SOURCE_DIR}/apps/tela/studio_store.cpp ${PROJECT_SOURCE_DIR}/apps/tela/render_spec.cpp)
+  h3_add_test(cpu studio_serve tests/cpu/studio_serve.cpp h3_engine httplib::httplib)  # tela-amd
+  target_sources(test_studio_serve PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources} apps/tela/preview.cpp)
   h3_add_test(cpu gpu_pick tests/cpu/gpu_pick.cpp h3_gpu h3_engine)
   h3_add_test(cpu kernels_linear_int4_hsvd tests/cpu/kernels_linear_int4_hsvd.cpp h3_kernels)
   h3_add_test(cpu kernels_nvfp4_format tests/cpu/kernels_nvfp4_format.cpp h3_kernels h3_engine)
@@ -553,6 +584,7 @@ if(H3_TESTS)
   h3_add_test(l0 core_heap_alloc tests/l0/core_heap_alloc.cpp h3_core)
   h3_add_test(l0 core_heap_lifecycle tests/l0/core_heap_lifecycle.cpp h3_engine)
   h3_add_test(l0 core_io tests/l0/core_io.cu h3_core)
+  h3_add_test(l0 engine_caps tests/l0/engine_caps.cpp h3_engine)
   h3_add_test(l0 engine_switch_lifecycle tests/l0/engine_switch_lifecycle.cpp h3_engine_core)
   h3_add_test(l0 gpu_read tests/l0/gpu_read.cpp h3_gpu)
   h3_add_test(l0 kernels_attn_dense tests/l0/kernels_attn_dense.cpp h3_kernels)

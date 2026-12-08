@@ -3,14 +3,14 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIP__)  // tela-amd: also HIP
 #include <cuda_fp16.h>
 #define H3_NVFP4_HD __host__ __device__ __forceinline__
 #else
 #define H3_NVFP4_HD inline
 #endif
 
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)  // tela-amd: also HIP device pass
 #define H3_NVFP4_UNROLL _Pragma("unroll")
 #else
 #define H3_NVFP4_UNROLL
@@ -46,7 +46,7 @@ H3_NVFP4_HD float global_scale_from_amax(float amax) {
 }
 
 H3_NVFP4_HD std::uint32_t float_to_bits(float x) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)  // tela-amd: also HIP device pass
   return __float_as_uint(x);
 #else
   std::uint32_t u = 0;
@@ -56,7 +56,7 @@ H3_NVFP4_HD std::uint32_t float_to_bits(float x) {
 }
 
 H3_NVFP4_HD float bits_to_float(std::uint32_t u) {
-#if defined(__CUDA_ARCH__)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)  // tela-amd: also HIP device pass
   return __uint_as_float(u);
 #else
   float x = 0.0f;

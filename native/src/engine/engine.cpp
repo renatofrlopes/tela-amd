@@ -356,6 +356,45 @@ void free_vram(h3_engine& e) {
   if (e.stream) gpu::sync_setup(e.stream);
 }
 
+// tela-amd: ABI h3_vram_held
+std::size_t vram_held(const h3_engine& e) { return e.pipeline ? e.pipeline->held_bytes() : 0; }
+
+int caps(const h3_engine& e, h3_cap* out, int capacity) {
+  const gpu::Facts& facts = e.profile.facts;
+  const bool int4_base = gpu::supported(linear::Format::int4, linear::Path::base, facts);
+  const bool nvfp4 = gpu::supported(linear::Format::nvfp4, linear::Path::base, facts);
+  const bool nvfp4_w4a8 = gpu::supported(linear::Format::nvfp4, linear::Path::w4a8, facts);
+  const bool fp8 = gpu::supported(attn::Path::mma_fp8, facts);
+  const bool fp4 = gpu::supported(attn::Path::mma_fp4, facts);
+  constexpr const char* need_fp4 = "needs sm_120/sm_121";
+  constexpr const char* need_fp8 = "needs sm_89 or newer";
+  constexpr const char* no_s4 = "s4x4 MMA removed on sm_90+";
+  const h3_cap table[] = {
+      {"dit", "bf16", 1, ""},
+      {"dit", "int8", 1, ""},
+      {"dit", "w4a4", int4_base, int4_base ? "" : no_s4},
+      {"dit", "w4a8", 1, ""},
+      {"dit", "nvfp4", nvfp4, nvfp4 ? "" : need_fp4},
+      {"dit", "nvfp4a8", nvfp4_w4a8, nvfp4_w4a8 ? "" : need_fp4},
+      {"text", "int8", 1, ""},
+      {"text", "int4", 1, ""},
+      {"text", "w4a8", 1, ""},
+      {"vae-video-dec", "int8", 1, ""},
+      {"vae-video-dec", "int8:bf16", 1, ""},
+      {"vae-video-dec", "int4", int4_base, int4_base ? "" : no_s4},
+      {"attn-dense", "f16", 1, ""},
+      {"attn-dense", "fp4", fp4, fp4 ? "" : need_fp4},
+      {"attn-dense", "fp8", fp8, fp8 ? "" : need_fp8},
+      {"attn-dense", "int8", 1, ""},
+      {"attn-sparse", "fp4", fp4, fp4 ? "" : need_fp4},
+      {"attn-sparse", "fp8", fp8, fp8 ? "" : need_fp8},
+      {"attn-sparse", "int8", 1, ""},
+  };
+  constexpr int total = static_cast<int>(std::size(table));
+  for (int i = 0; out && i < capacity && i < total; ++i) out[i] = table[i];
+  return total;
+}
+
 void quantize_checkpoint(const char* const* options, int count, const char* out_path, h3_progress_fn fn, void* ctx) {
   if (!out_path || !*out_path)
     throw std::runtime_error("h3_quantize_checkpoint: out_path must not be empty");

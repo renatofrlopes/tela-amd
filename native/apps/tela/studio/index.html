@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tela studio</title>
+<link rel="stylesheet" href="/studio/studio.css">
+</head>
+<body>
+<header class="bar"><span class="v">tela studio</span><span class="dim" id="engine-line">connecting...</span></header>
+
+<div class="layout">
+  <aside class="settings">
+    <section class="box"><div class="lbl">Engine</div>
+      <div class="row"><span class="k">gpu</span><span class="v" id="gpu">--</span></div>
+      <div class="row"><span class="k">arch</span><span class="v" id="arch">--</span></div>
+      <div class="row"><span class="k">vram</span><span class="v" id="vram">--</span></div>
+    </section>
+
+    <section class="box"><div class="lbl">Weights</div>
+      <select id="checkpoint" title="checkpoint under diffusion_models/"></select>
+      <label class="row"><span class="k">dit</span><select id="q-dit" data-part="dit"></select></label>
+      <label class="row"><span class="k">text</span><select id="q-text" data-part="text"></select></label>
+      <label class="row"><span class="k">vae dec</span><select id="q-vae-video-dec" data-part="vae-video-dec"></select></label>
+      <div class="hint">a new checkpoint or format reloads the weights</div>
+    </section>
+
+    <section class="box"><div class="lbl">LoRAs</div>
+      <div id="loras"></div>
+      <button type="button" class="link" id="add-lora">+ add LoRA</button>
+    </section>
+
+    <section class="box"><div class="lbl">Attention</div>
+      <label class="row"><span class="k">spark</span><input type="checkbox" id="spark" checked></label>
+      <label class="row"><span class="k">top-k</span><input type="number" id="spark-topk" min="0.01" max="1" step="0.05" value="0.2"></label>
+      <label class="row"><span class="k">warmup</span><input type="number" id="spark-warmup" min="0" max="1" step="0.05" value="0.2"></label>
+      <label class="row"><span class="k">dense</span><select id="q-attn-dense" data-part="attn-dense"></select></label>
+      <label class="row"><span class="k">sparse</span><select id="q-attn-sparse" data-part="attn-sparse"></select></label>
+    </section>
+
+    <section class="box" id="memory"><div class="lbl">Memory</div>
+      <div class="sub">now</div>
+      <div class="mem"><div id="mem-held" title="this engine"></div><div id="mem-other" title="other processes"></div></div>
+      <div class="row" title="model weights stay loaded between renders; POST /free parks them in host RAM"><span class="k"><span class="sw held"></span>engine</span><span class="v" id="mem-engine">--</span></div>
+      <div class="row" title="other processes on this GPU"><span class="k"><span class="sw other"></span>other</span><span class="v" id="mem-other-gb">--</span></div>
+      <div class="row"><span class="k"><span class="sw free"></span>free</span><span class="v" id="mem-free">--</span></div>
+      <div class="sub"><span id="mem-run">last render</span> <span class="badge" id="mem-stream" hidden>streaming</span></div>
+      <div class="row" title="DiT blocks resident on the GPU; the rest stream from host RAM each step"><span class="k">dit blocks</span><span class="v" id="mem-blocks">--</span></div>
+      <div class="row" title="the engine's peak device bytes in the render"><span class="k">peak</span><span class="v" id="mem-peak">--</span></div>
+    </section>
+  </aside>
+
+  <main class="main">
+    <section class="box" id="refs"><div class="lbl">References</div>
+      <div class="chips">
+        <div id="chips" class="chip-list"></div>
+        <label class="drop" title="drop or pick pictures, videos or audio">+ drop<input type="file" id="ref-file" multiple hidden></label>
+        <div class="hint" id="refs-hint">click a chip to put its tag in the prompt</div>
+      </div>
+      <div id="frame-slots" class="slots" hidden>
+        <div class="slot" id="first-frame" data-slot="first_frame"><span class="k">first frame</span><span class="slot-name">drop a picture</span></div>
+        <div class="slot" id="last-frame" data-slot="last_frame"><span class="k">last frame</span><span class="slot-name">drop a picture</span></div>
+        <input type="file" id="slot-file" accept="image/*" hidden>
+      </div>
+    </section>
+
+    <section class="box"><div class="lbl">Prompt <select id="template" class="template" title="inserts a prompt skeleton at the cursor; the list follows the checkpoint"><option value="">insert template...</option></select></div>
+      <textarea id="prompt" rows="9" spellcheck="false" placeholder="describe the shot; click a reference chip to insert its tag"></textarea>
+    </section>
+
+    <div class="controls">
+      <label>size <input id="size" class="w-size" placeholder="auto" title="WxH or 0.92mp; empty picks the model's size"></label>
+      <label>frames <input type="number" id="frames" class="w-num" min="1" value="73"></label>
+      <label>seed <input type="number" id="seed" class="w-seed" min="0"></label><button type="button" class="link" id="reseed" title="new random seed">dice</button>
+      <label>steps <input type="number" id="steps" class="w-num" min="0" value="0" title="0 keeps the preset"></label>
+      <label>audio <select id="audio"><option value="">auto</option><option>forced</option><option>generate</option><option>none</option></select></label>
+      <span class="grow"></span>
+      <button type="button" id="render" class="go">Render &#9656;</button>
+    </div>
+    <div id="error" class="error" hidden></div>
+
+    <details id="advanced"><summary>advanced</summary>
+      <div class="adv-grid">
+        <label>sampler <select data-opt="sampler"><option value="">preset</option><option>lcm</option><option>euler</option><option>piflow</option></select></label>
+        <label>shift <input data-opt="shift" placeholder="preset"></label>
+        <label>cfg <input type="number" id="cfg" step="0.1" min="0" placeholder="preset"></label>
+        <label>step cache <select data-opt="step-cache"><option value="">preset</option><option>off</option><option>reuse</option><option>tea</option><option>taylor</option><option>reuse+tea</option><option>reuse+taylor</option></select></label>
+        <label>window frames <input type="number" data-opt="window-frames" min="0" placeholder="auto"></label>
+        <label>window overlap <input type="number" data-opt="window-overlap" min="0" placeholder="auto"></label>
+        <label>window rope <select data-opt="window-rope"><option value="">preset</option><option>local</option><option>global</option></select></label>
+        <label>window blend <select data-opt="window-blend"><option value="">preset</option><option>auto</option><option>average</option><option>pin</option></select></label>
+        <label>crf <input type="number" data-opt="crf" min="0" max="51" placeholder="encoder"></label>
+      </div>
+      <label class="neg">negative prompt <textarea id="prompt-neg" rows="2" spellcheck="false"></textarea></label>
+    </details>
+
+    <div class="stage">
+      <div id="preview" class="checker"><div class="placeholder dim">preview</div><div id="reloading" class="overlay" hidden>reloading weights</div></div>
+      <div class="hud">
+        <div><span class="v strong" id="hud-step">idle</span> <span class="dim" id="hud-rate"></span></div>
+        <div class="row"><span class="k">encode</span><span class="track"><span class="fill" id="bar-encode"></span></span><span class="v t" id="t-encode">--</span></div>
+        <div class="row"><span class="k">sample</span><span class="track"><span class="fill" id="bar-sample"></span></span><span class="v t" id="t-sample">--</span></div>
+        <div class="row"><span class="k">decode</span><span class="track"><span class="fill" id="bar-decode"></span></span><span class="v t" id="t-decode">--</span></div>
+        <div class="dim" id="out-name"></div>
+      </div>
+    </div>
+
+    <section class="box"><div class="lbl">History</div>
+      <div id="history" class="history"><span class="dim">no studio renders yet</span></div>
+    </section>
+  </main>
+</div>
+<script src="/studio/studio.js"></script>
+</body>
+</html>

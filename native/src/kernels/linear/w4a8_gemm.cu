@@ -1,4 +1,7 @@
 #include "kernels/linear/int4_common.cuh"
+#if defined(TELA_HIP)
+#include "kernels/linear/w4a8_wmma.cuh"
+#endif
 
 #include <stdexcept>
 #include <string>
@@ -40,6 +43,7 @@ struct GemmArgs {
   bool n_serpentine;
 };
 
+#if !defined(TELA_HIP)  // tela-amd: HIP builds launch w4a8_wmma.cuh
 template <bool IsDualSwiGLU>
 __device__ __forceinline__ void add_svd_generic(SmemSvd& svd, const __nv_bfloat16* lora_t, const __nv_bfloat16* lora_up,
                                                 int M, int N, int bm, int bn, int rank, float (&acc)[4][8][4]) {
@@ -127,8 +131,25 @@ __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(GemmArgs a) {
       sm.epi.buf, acc, a.bias, a.y, a.gate, a.M, a.N, bm, bn, tid, wm, wn, gid, t4);
 }
 
+#endif
+
 template <EpilogueKind Epilogue, int GroupSize, bool HasBias>
 void dispatch_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
+#if defined(TELA_HIP)
+  // tela-amd: w4a8_wmma.cuh
+  constexpr wmma::Epi epi = Epilogue == EpilogueKind::DualSwiGLU ? wmma::Epi::swiglu
+                            : Epilogue == EpilogueKind::Gate       ? wmma::Epi::gate
+                                                                   : wmma::Epi::plain;
+  const int m_tiles = (x.rows + kBM - 1) / kBM;
+  const int n_tiles = epi == wmma::Epi::swiglu ? ((w.rows / 2) + 127) / 128 : (w.rows + kBN - 1) / kBN;
+  if (m_tiles * n_tiles <= 0) return;
+  wmma::Args args{.q_x = static_cast<const std::int8_t*>(x.codes), .s_x = x.group_scale,
+                  .q_w = static_cast<const std::uint8_t*>(w.codes), .w_scale = w.w_scale, .bias = w.bias, .y = y,
+                  .gate = gate, .M = x.rows, .N = w.rows, .K = w.cols, .s_x_stride = x.scale_stride};
+  if (w.rank > 0 && x.lora_t != nullptr && w.lora_up != nullptr)
+    args.low_rank[args.low_rank_count++] = {x.lora_t, w.lora_up, w.rank};
+  wmma::launch<epi, GroupSize, HasBias>(args, m_tiles * n_tiles, stream);
+#else
   const int dev = configure_smem<gemm_kernel<Epilogue, GroupSize, HasBias>>(int(kSmemBytes));
   const int m_tiles = (x.rows + kBM - 1) / kBM;
   const int n_tiles =
@@ -141,6 +162,7 @@ void dispatch_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate,
                 x.rows, w.rows, w.cols, x.scale_stride, w.scale_stride > 0 ? w.scale_stride : w.rows, w.rank, use_n_serpentine_swizzle(dev)};
   gemm_kernel<Epilogue, GroupSize, HasBias><<<grid, kThreads, kSmemBytes, stream>>>(args);
   CUDA_CHECK(cudaGetLastError());
+#endif
 }
 
 template <EpilogueKind Epilogue>

@@ -469,6 +469,11 @@ void Codecs::configure(std::size_t vram_budget, bool is_preload_codecs) {
   impl_->apply_budget(vram_budget, is_preload_codecs);
 }
 
+std::size_t Codecs::device_bytes() const {  // tela-amd: for h3_vram_held
+  std::lock_guard<std::mutex> lock(impl_->state_mu);
+  return impl_->text ? text_encoder::device_bytes(*impl_->text) : 0;
+}
+
 void Codecs::check_required(bool need_video_enc, bool need_video_dec, bool need_image_dec, bool need_audio) const {
   if (need_video_enc) check_file(impl_->paths.video_vae, "video VAE encoder");
   if (need_video_dec) check_file(impl_->paths.video_vae_decode, "video VAE decoder");

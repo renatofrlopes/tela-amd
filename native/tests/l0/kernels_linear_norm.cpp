@@ -49,6 +49,12 @@ void check_case(const Case& c, Rng& rng) {
   DeviceBuf<bf16> h_fused(h_host), h_unfused(h_host), normed(sz(c.rows, c.cols));
   const std::size_t bytes = linear::coded_bytes(linear::Format::int8, linear::Input::plain, c.count, c.cols);
   DeviceBuf<std::uint8_t> fused(bytes), unfused(bytes);
+#if defined(TELA_HIP)
+  // tela-amd: neither path writes the scale padding (rows rounded up to the scale stride), and hipMalloc hands back
+  // reused memory with stale bytes; give both buffers the same contents so only written bytes can differ.
+  CUDA_CHECK(cudaMemset(fused.ptr, 0, bytes));
+  CUDA_CHECK(cudaMemset(unfused.ptr, 0, bytes));
+#endif
   const float *gate = mod.slot(2, c.cols), *shift = mod.slot(3, c.cols), *scale = mod.slot(4, c.cols);
 
   if (c.has_residual) norm::gate(h_unfused.ptr, y.ptr, gate, mod.stride, mod.ranges.ptr, mod.count, c.cols, 0);

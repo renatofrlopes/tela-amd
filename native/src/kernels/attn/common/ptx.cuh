@@ -11,6 +11,10 @@
 #include <atomic>
 #include <cstdint>
 
+#if defined(TELA_HIP)
+#include "tela_hip/ptx_emu.h"
+#endif
+
 namespace h3::attn::ptx {
 
 __device__ __forceinline__ std::uint32_t to_smem(const void* p) {
@@ -34,6 +38,50 @@ __device__ __forceinline__ void cp_async16_evict(std::uint32_t dst, const void* 
 #endif
 }
 
+#if defined(TELA_HIP)
+// tela-amd: NVIDIA warp-PTX wrappers implemented with exact fragment semantics (tela_hip/ptx_emu.h).
+__device__ __forceinline__ void cp_async16_z(std::uint32_t dst, const void* src, int src_bytes) {
+  tela_hip::emu::cp16(dst, src, src_bytes);
+}
+__device__ __forceinline__ void cp_commit() {}
+template <int N>
+__device__ __forceinline__ void cp_wait() {}
+__device__ __forceinline__ void ldsm2(std::uint32_t (&r)[2], std::uint32_t addr) { tela_hip::emu::ldsm<2>(r, addr); }
+__device__ __forceinline__ void ldsm4(std::uint32_t (&r)[4], std::uint32_t addr) { tela_hip::emu::ldsm<4>(r, addr); }
+__device__ __forceinline__ void ldsm4_t(std::uint32_t (&r)[4], std::uint32_t addr) { tela_hip::emu::ldsm_t<4>(r, addr); }
+__device__ __forceinline__ void mma_s8(int (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
+  tela_hip::emu::mma_s32(d, a, b0, b1, false, tela_hip::emu::DotI8<true>{});
+}
+__device__ __forceinline__ void mma_s8_sat(std::int32_t (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0,
+                                           std::uint32_t b1) {
+  tela_hip::emu::mma_s32(d, a, b0, b1, true, tela_hip::emu::DotI8<true>{});
+}
+__device__ __forceinline__ void mma_u8s8(int (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
+  tela_hip::emu::mma_s32(d, a, b0, b1, false, tela_hip::emu::DotI8<false>{});
+}
+__device__ __forceinline__ void mma_u8s8_sat(std::int32_t (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0,
+                                             std::uint32_t b1) {
+  tela_hip::emu::mma_s32(d, a, b0, b1, true, tela_hip::emu::DotI8<false>{});
+}
+__device__ __forceinline__ void mma_f16(float (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
+  tela_hip::emu::mma_f32(d, a, b0, b1, false);
+}
+__device__ __forceinline__ void mma_f16_f16(std::uint32_t (&d)[2], const std::uint32_t (&a)[4], std::uint32_t b0,
+                                            std::uint32_t b1) {
+  tela_hip::emu::mma_f16_f16(d, a, b0, b1);
+}
+__device__ __forceinline__ void mma_bf16(float (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
+  tela_hip::emu::mma_f32(d, a, b0, b1, true);
+}
+__device__ __forceinline__ void mma_e4m3_f16(std::uint32_t (&d)[2], const std::uint32_t (&a)[4], std::uint32_t b0,
+                                             std::uint32_t b1) {
+  tela_hip::emu::mma_e4m3_f16(d, a, b0, b1);
+}
+__device__ __forceinline__ float ex2(float x) { return exp2f(x); }
+__device__ __forceinline__ std::uint32_t pack_u8(float a, float b, float c, float d) {
+  return tela_hip::emu::pack_u8(a, b, c, d);
+}
+#else
 __device__ __forceinline__ void cp_async16_z(std::uint32_t dst, const void* src, int src_bytes) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "r"(src_bytes));
 }
@@ -138,6 +186,8 @@ __device__ __forceinline__ std::uint32_t pack_u8(float a, float b, float c, floa
   return packed;
 }
 
+#endif  // TELA_HIP
+
 __device__ __forceinline__ std::uint32_t pack_f16(float lo, float hi) {
   const __half2 h = __floats2half2_rn(lo, hi);
   return *reinterpret_cast<const std::uint32_t*>(&h);
@@ -149,7 +199,9 @@ __device__ __forceinline__ std::uint32_t pack_bf16(float lo, float hi) {
 }
 
 __device__ __forceinline__ std::uint16_t pack_e4m3x2(float a, float b) {
-#if __CUDA_ARCH__ >= 890
+#if defined(TELA_HIP)
+  return tela_hip::emu::pack_e4m3x2(a, b);
+#elif __CUDA_ARCH__ >= 890
   std::uint16_t lo;
   asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(b), "f"(a));
   return lo;
@@ -162,7 +214,7 @@ __device__ __forceinline__ std::uint16_t pack_e4m3x2(float a, float b) {
 }
 
 __device__ __forceinline__ std::uint32_t pack_e4m3(float a, float b, float c, float d) {
-#if __CUDA_ARCH__ >= 890
+#if defined(TELA_HIP) || __CUDA_ARCH__ >= 890
   const std::uint16_t lo = pack_e4m3x2(a, b);
   const std::uint16_t hi = pack_e4m3x2(c, d);
   return std::uint32_t(lo) | (std::uint32_t(hi) << 16);

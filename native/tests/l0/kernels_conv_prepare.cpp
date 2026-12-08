@@ -343,7 +343,18 @@ int main(int argc, char** argv) {
     for (const Case& c : cases)
       if (!is_small || c.values() <= 4'000'000) run_case(c, is_small, references);
     if (is_small) return;
+#if defined(TELA_HIP)
+    // tela-amd: tela's bit locks are NVIDIA's; HIP differs in the last bits (hardware exp2/rsqrt, FMA contraction).
+    // This is the gfx1201 (RX 9070) lock, written down after every oracle check passed; other AMD GPUs are unlocked.
+    constexpr std::uint64_t locked_hash_gfx1201 = 0x7855e030d5222242ull;
+    const bool hip_locked = tela_hip_is_arch("gfx1201");
+    std::printf("output hash %016llx (locked %016llx)\n", static_cast<unsigned long long>(hash),
+                static_cast<unsigned long long>(hip_locked ? locked_hash_gfx1201 : hash));
+    require(!hip_locked || hash == locked_hash_gfx1201,
+            "outputs changed from the locked gfx1201 build: if on purpose, write the new hash into locked_hash_gfx1201");
+#else
     std::printf("output hash %016llx (locked %016llx)\n", static_cast<unsigned long long>(hash), static_cast<unsigned long long>(locked_hash));
     require(hash == locked_hash, "outputs changed from the locked build: if on purpose, write the new hash into locked_hash");
+#endif
   });
 }

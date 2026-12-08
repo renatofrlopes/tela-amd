@@ -284,7 +284,11 @@ int Process::finish() {
 }
 
 const char* cuda_driver_library_name() noexcept {
-#ifdef _WIN32
+#if defined(TELA_HIP) && defined(_WIN32)  // tela-amd: the HIP runtime stands in for the CUDA driver
+  return "amdhip64_7.dll";
+#elif defined(TELA_HIP)
+  return "libamdhip64.so";
+#elif defined(_WIN32)
   return "nvcuda.dll";
 #else
   return "libcuda.so.1";
