@@ -280,7 +280,7 @@ __device__ __forceinline__ void swiglu_tile(const v8f (&acc)[2][4], __nv_bfloat1
 // s1), with all 16 waves:
 //   - each wave quantizes 8 rows to int8 exactly as quantize_and_lora_down_256 does (smooth, Hadamard, group scale);
 //   - the rank-32 LoRA-down partial t[128 x 32] = X L^T is one 16 x 16 bf16 WMMA tile per wave over K = 256, X
-//     from LDS and lora_down rows straight from global memory, added into fc2_lora_t_f32.
+//     from LDS and lora_down rows straight from global memory, stored into the group's fc2_lora_t_f32 slice.
 template <bool EmitAct>
 __device__ __forceinline__ void quantize_epilogue(std::uint8_t* smem, const Args& a, int bm, int bn_grp) {
   constexpr int k_rank = 32;
@@ -330,13 +330,13 @@ __device__ __forceinline__ void quantize_epilogue(std::uint8_t* smem, const Args
     __builtin_memcpy(&fl, &lv, sizeof lv);
     t = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(fx, fl, t);
   }
-  // fp32 atomics sum the column groups into one slice, in the layout of epilogue_lora_down_r32 (the caller
-  // zeroes it and allocates rows x 32 floats).
-  float* part = a.fc2_lora_t_f32 + nt * 16 + lrow;
+  // One rows x 32 slice per column group, in the layout of epilogue_lora_down_r32: each element is written once
+  // and reduce_lora_t_r32 sums the slices in a fixed order.
+  float* part = a.fc2_lora_t_f32 + std::size_t(bn_grp >> 8) * std::size_t(a.M) * k_rank + nt * 16 + lrow;
 #pragma unroll
   for (int v = 0; v < 8; ++v) {
     const int r = bm + mt * 16 + lk + v;
-    if (r < a.M) atomicAdd(&part[std::size_t(r) * k_rank], t[v]);
+    if (r < a.M) part[std::size_t(r) * k_rank] = t[v];
   }
 }
 

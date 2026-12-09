@@ -44,24 +44,14 @@ namespace {
 
 namespace fs = std::filesystem;
 using models::h3::Clock;
+using models::h3::CodecAction;
+using models::h3::ConfigurePlan;
+using models::h3::ConfigureSnapshot;
 using models::h3::ProgressRelay;
 using models::h3::RenderState;
 using models::h3::ScopeGuard;
+using models::h3::WeightAction;
 using models::h3::since_ms;
-
-enum class WeightAction : std::uint8_t { keep, rebranch, reload_same_device, reload_new_device };
-enum class CodecAction : std::uint8_t { keep, reconfigure_preload, reset };
-
-struct ConfigurePlan {
-  bool first_configure = false, had_prev_branches = false;
-  WeightAction weights = WeightAction::keep;
-  CodecAction codecs = CodecAction::keep;
-  bool reopen_plan = false, reload_ref_lora = false, reset_cache = false;
-  fs::path effective_image_vae;
-  bool reloads_weights() const noexcept {
-    return weights == WeightAction::reload_same_device || weights == WeightAction::reload_new_device;
-  }
-};
 
 struct ConfigureStage {
   model::Options next_options;
@@ -107,11 +97,12 @@ bool same_loras(const std::vector<lora::File>& a, const std::vector<lora::File>&
 }
 
 bool same_codecs(const model::Options& a, const model::Options& b) {
-  return a.text_encoder == b.text_encoder && a.video_vae == b.video_vae && a.video_vae_decode == b.video_vae_decode &&
-         a.image_vae == b.image_vae && a.audio_vae == b.audio_vae && a.tokenizer == b.tokenizer &&
-         a.is_vae_encode_int8 == b.is_vae_encode_int8 && a.vae_decode_precision == b.vae_decode_precision &&
-         a.text_precision == b.text_precision && a.vram_budget_bytes == b.vram_budget_bytes &&
-         a.ram_budget_bytes == b.ram_budget_bytes && a.spill_dir == b.spill_dir;
+  return a.text_encoder == b.text_encoder && a.plato_key == b.plato_key && a.video_vae == b.video_vae &&
+         a.video_vae_decode == b.video_vae_decode && a.image_vae == b.image_vae && a.audio_vae == b.audio_vae &&
+         a.tokenizer == b.tokenizer && a.is_vae_encode_int8 == b.is_vae_encode_int8 &&
+         a.vae_decode_precision == b.vae_decode_precision && a.text_precision == b.text_precision &&
+         a.vram_budget_bytes == b.vram_budget_bytes && a.ram_budget_bytes == b.ram_budget_bytes &&
+         a.spill_dir == b.spill_dir;
 }
 
 plan::Settings effective_attention(const model::Options& options) {
@@ -131,6 +122,7 @@ std::string identity_of(const model::Options& o) {
   else if (o.vae_decode_precision == vae::DecodePrecision::int8_bf16) id += "|vae_dec=int8_bf16";
   static constexpr const char* k_text_tags[] = {"", "|text_int4=1", "|text=w4a8", "|text=nvfp4", "|text=nvfp4a8", "|text=bf16"};
   id += k_text_tags[static_cast<std::size_t>(o.text_precision)];
+  if (!o.plato_key.empty()) id += "|plato_key=" + o.plato_key.string();
   if (o.window_frames != 0) id += "|wf=" + std::to_string(o.window_frames);
   if (o.window_overlap != 0) id += "|wo=" + std::to_string(o.window_overlap);
   if (!o.codec_opsd.ref_mask.empty()) id += "|ref_mask=" + o.codec_opsd.ref_mask.string();
@@ -150,6 +142,7 @@ void check_files(const model::Options& opts, bool check_render_inputs = false) {
     engine::check_file(opts.dwd_adapter, "DWD adapter");
     model::SolH3DWDHead::validate(opts.dwd_adapter);
   }
+  if (!opts.plato_key.empty()) engine::check_file(opts.plato_key, "PlatoKey");
   if (!check_render_inputs) return;
   if (!opts.codec_opsd.lora.empty()) engine::check_file(opts.codec_opsd.lora, "Ref LoRA");
   if (!opts.codec_opsd.ref_mask.empty()) engine::check_file(opts.codec_opsd.ref_mask, "ref_mask");
@@ -219,6 +212,8 @@ model::Options resolve_options(model::Options options, bool query_gpu = true) {
   }
   options.text_encoder = parse::resolve_model(options.text_encoder, "text_encoders", roots, "text_encoder", false);
   options.text_precision = model::resolve_text_precision(options, has_fp4);
+  if (!options.plato_key.empty())
+    options.plato_key = parse::resolve_model(options.plato_key, "plato_keys", roots, "plato_key");
   model::resolve_vae_paths(options, roots, true);
   if (!options.tokenizer.empty())
     options.tokenizer = parse::resolve_model(options.tokenizer, "text_encoders", roots, "tokenizer");
@@ -552,37 +547,14 @@ class H3Pipeline final : public engine::Pipeline {
  private:
   ConfigurePlan plan_configure(const model::Options& next, const gpu::Precision& next_precision,
                                const std::vector<lora::File>& cur_eff, const std::vector<lora::File>& next_eff) const {
-    ConfigurePlan plan;
-    plan.first_configure = !configured_;
-    const std::vector<lora::File> cur_branches = configured_ ? loras_with(cur_eff, lora::Apply::branch) : std::vector<lora::File>{};
-    plan.had_prev_branches = !cur_branches.empty();
-    if (configured_ && next.device != options_.device) plan.weights = WeightAction::reload_new_device;
-    else if (!configured_ || model::needs_weight_reload(is_ready_, options_, next, model_.profile.precision,
-                                                        next_precision, cur_eff, next_eff))
-      plan.weights = WeightAction::reload_same_device;
-    else if (!same_loras(loras_with(next_eff, lora::Apply::branch), cur_branches))
-      plan.weights = WeightAction::rebranch;
-
-    model::Options normalized = next;
-    if (plan.weights == WeightAction::keep && !model_.weights.has_audio && model_.weights.head.kind == model::HeadKind::pdd &&
-        !normalized.has_explicit_image_vae && normalized.image_vae == "auto")
-      normalized.image_vae = options_.image_vae;
-    plan.effective_image_vae = normalized.image_vae;
-
-    plan.reopen_plan = !configured_ || !is_ready_ || plan.weights == WeightAction::reload_new_device ||
-                       !(effective_attention(normalized) == effective_attention(options_));
-    if (configured_ && (plan.weights == WeightAction::reload_new_device || !same_codecs(normalized, options_)))
-      plan.codecs = CodecAction::reset;
-    else if (configured_ && normalized.is_preload_codecs != options_.is_preload_codecs)
-      plan.codecs = CodecAction::reconfigure_preload;
-    const bool ref_lora_changed =
-        configured_ && (normalized.codec_opsd.is_enabled != options_.codec_opsd.is_enabled ||
-                        normalized.codec_opsd.lora != options_.codec_opsd.lora ||
-                        normalized.codec_opsd.lora_strength != options_.codec_opsd.lora_strength);
-    plan.reload_ref_lora = plan.reloads_weights() || ref_lora_changed;
-    plan.reset_cache = !configured_ || plan.reloads_weights() || plan.codecs == CodecAction::reset ||
-                       identity_of(normalized) != identity_of(options_);
-    return plan;
+    return models::h3::plan_configure(
+        {.configured = configured_,
+         .is_ready = is_ready_,
+         .has_audio = model_.weights.has_audio,
+         .head_kind = model_.weights.head.kind,
+         .precision = model_.profile.precision,
+         .options = &options_},
+        next, next_precision, cur_eff, next_eff);
   }
 
   void release_resources(cudaStream_t stream) noexcept {
@@ -993,4 +965,47 @@ bool needs_weight_reload(bool is_ready, const Options& cur, const Options& next,
 }
 
 }
+
+namespace models::h3 {
+
+ConfigurePlan plan_configure(const ConfigureSnapshot& cur, const model::Options& next,
+                             const gpu::Precision& next_precision, const std::vector<lora::File>& cur_eff,
+                             const std::vector<lora::File>& next_eff) {
+  const model::Options& cur_opts = *cur.options;
+  ConfigurePlan plan;
+  plan.first_configure = !cur.configured;
+  const std::vector<lora::File> cur_branches =
+      cur.configured ? loras_with(cur_eff, lora::Apply::branch) : std::vector<lora::File>{};
+  plan.had_prev_branches = !cur_branches.empty();
+  if (cur.configured && next.device != cur_opts.device) plan.weights = WeightAction::reload_new_device;
+  else if (!cur.configured || model::needs_weight_reload(cur.is_ready, cur_opts, next, cur.precision, next_precision,
+                                                         cur_eff, next_eff))
+    plan.weights = WeightAction::reload_same_device;
+  else if (!same_loras(loras_with(next_eff, lora::Apply::branch), cur_branches))
+    plan.weights = WeightAction::rebranch;
+
+  model::Options normalized = next;
+  if (!plan.reloads_weights() && !cur.has_audio && cur.head_kind == model::HeadKind::pdd &&
+      !normalized.has_explicit_image_vae && normalized.image_vae == "auto")
+    normalized.image_vae = cur_opts.image_vae;
+  plan.effective_image_vae = normalized.image_vae;
+
+  plan.reopen_plan = !cur.configured || !cur.is_ready || plan.weights == WeightAction::reload_new_device ||
+                     !(effective_attention(normalized) == effective_attention(cur_opts));
+  if (cur.configured && (plan.weights == WeightAction::reload_new_device || !same_codecs(normalized, cur_opts)))
+    plan.codecs = CodecAction::reset;
+  else if (cur.configured && normalized.is_preload_codecs != cur_opts.is_preload_codecs)
+    plan.codecs = CodecAction::reconfigure_preload;
+  const bool ref_lora_changed =
+      cur.configured && (normalized.codec_opsd.is_enabled != cur_opts.codec_opsd.is_enabled ||
+                         normalized.codec_opsd.lora != cur_opts.codec_opsd.lora ||
+                         normalized.codec_opsd.lora_strength != cur_opts.codec_opsd.lora_strength);
+  plan.reload_ref_lora = plan.reloads_weights() || ref_lora_changed;
+  plan.reset_cache = !cur.configured || plan.reloads_weights() || plan.codecs == CodecAction::reset ||
+                     identity_of(normalized) != identity_of(cur_opts);
+  return plan;
+}
+
+}
+
 }

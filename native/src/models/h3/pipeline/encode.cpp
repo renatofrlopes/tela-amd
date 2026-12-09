@@ -495,9 +495,10 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
       s.geometry.video_t, s.geometry.audio_t, s.geometry.total_ref_audio_t(), opts.window_frames, opts.window_overlap,
       [&](int win_t) -> engine::WindowFit {
         const engine::WindowTokenEstimate est = engine::estimate_window_tokens(s.geometry, s.refmod_blocks, win_t);
+        if (!engine::window_tokens_fit_int(est, 1024)) return {false, 0};
         const model::FitEstimate fe = model::estimate_fit(
-            model, 1024 + est.media_tokens, 1024, est.ref_video_tokens, est.media_tokens, est.latent_floats, steps,
-            s.eff_attn, s.eff.cfg_scale > 1.0f, !opts.dwd_adapter.empty());
+            model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
+            est.latent_floats, steps, s.eff_attn, s.eff.cfg_scale > 1.0f, !opts.dwd_adapter.empty());
         return {fe.fits, fe.peak_bytes};
       });
   engine::check_render_compat(
@@ -521,7 +522,8 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
 
 void run_conditioning_and_pack(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                engine::Cache& cache, cudaStream_t stream, RenderState& s, engine::RenderResult& out) {
-  const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.has_guides() || s.geometry.has_keyframes() || s.canvas.active;
+  const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.has_guides() || s.geometry.has_keyframes() ||
+                              (s.canvas.active && s.canvas.encoded.latent.empty());
   const bool use_dwd = !opts.dwd_adapter.empty();
   const bool need_image_dec = !use_dwd && s.geometry.video_t == 1 && !opts.image_vae.empty();
   const bool need_audio = s.geometry.has_any_audio() ||
@@ -533,7 +535,9 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
   const bool text_is_w4 = opts.text_precision == text_encoder::WeightPrecision::int4 ||
                           opts.text_precision == text_encoder::WeightPrecision::w4a8 ||
                           text_encoder::is_nvfp4_precision(opts.text_precision);
-  const std::size_t enc_host_need_bytes = text_is_w4 ? (std::size_t(16) << 30) : (std::size_t(3) << 30);
+  const std::size_t text_host_bytes = text_encoder::estimate_host_bytes(opts.text_encoder, opts.text_precision);
+  const std::size_t enc_host_need_bytes =
+      text_is_w4 ? text_host_bytes : std::min(text_host_bytes / 4, std::size_t(3) << 30);
   if (host_ram_tight_for(enc_host_need_bytes)) release_dit_host_pins(model, stream);
 
   const std::size_t eff_budget_bytes = effective_budget_bytes(model, opts.device, opts.vram_budget_bytes);

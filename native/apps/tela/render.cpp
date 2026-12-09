@@ -47,6 +47,12 @@ struct ShotEntry {
   bool has_cfg = false;
 };
 
+int resolve_frames_for_fps(const RenderSpec& spec, double fps) {
+  if (spec.frames > 0) return spec.frames;
+  if (spec.seconds) return std::max(1, int(std::nearbyint(*spec.seconds * (fps > 0.0 ? fps : 24.0))));
+  return 0;
+}
+
 bool is_off_token(std::string_view s) {
   const std::string low = ascii_lower(s);
   return low.empty() || low == "none" || low == "off";
@@ -178,7 +184,9 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   for (const fs::path& list : guide_lists) {
     std::ifstream in(list);
     if (!in) throw std::runtime_error("cannot read " + list.string());
-    for (std::string line; std::getline(in, line);) {
+    bool first_line = true;
+    for (std::string line; std::getline(in, line); first_line = false) {
+      if (first_line && line.starts_with("\xEF\xBB\xBF")) line.erase(0, 3);
       const std::string_view t = parse::trim(line);
       if (!t.empty() && t.front() != '#') cli.batch_guides.emplace_back(t);
     }
@@ -189,6 +197,7 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   if (!cli.request.empty() && cli.output.empty()) usage("--request requires -o <latent.safetensors>");
   if (!cli.shots.empty() && !cli.batch_guides.empty()) usage("--shots cannot be combined with --guides");
   if (!cli.shots.empty() && !cli.request.empty()) usage("--shots cannot be combined with --request");
+  if (cli.spec.frames > 0 && cli.spec.seconds) usage("--frames and --seconds cannot both be set");
   if (cli.spec.seed == 0) cli.spec.seed = random_seed();
   return cli;
 }
@@ -197,9 +206,13 @@ std::vector<ShotEntry> load_shots_json(const std::string& raw) {
   std::string text;
   if (!raw.empty() && raw.front() == '@') {
     text = resolve_prompt_text(raw);
+  } else if (raw.empty() || raw.front() == '[' || raw.front() == '{' ||
+             raw.find('\n') != std::string::npos || raw.find('\r') != std::string::npos ||
+             raw.find('\0') != std::string::npos) {
+    text = raw;
   } else {
     std::error_code ec;
-    text = fs::is_regular_file(fs::path(raw), ec) ? resolve_prompt_text("@" + raw) : raw;
+    text = fs::is_regular_file(path_from_utf8(raw), ec) ? resolve_prompt_text("@" + raw) : raw;
   }
   const nlohmann::json doc = nlohmann::json::parse(text);
   const nlohmann::json* arr = doc.is_array() ? &doc
@@ -227,6 +240,8 @@ std::vector<ShotEntry> load_shots_json(const std::string& raw) {
     entry.has_seed = spec_obj.contains("seed") && !spec_obj["seed"].is_null();
     entry.has_cfg = spec_obj.contains("cfg") && !spec_obj["cfg"].is_null();
     parse_spec_json(spec_obj, entry.spec, SpecPolicy::local_fs, nullptr, nullptr, true);
+    if (entry.spec.frames > 0 && entry.spec.seconds)
+      throw std::runtime_error("--shots: shot " + std::to_string(i + 1) + " cannot set both 'frames' and 'seconds'");
     entry.refs = parse_refs(entry.spec.refs);
     shots.push_back(std::move(entry));
   }
@@ -290,6 +305,7 @@ void run_dry_run(const RenderCli& cli) {
     probed->family->validate(check_opts);
   }
 
+  const double dry_fps = (probed && probed->spec.default_fps > 0.f) ? double(probed->spec.default_fps) : 24.0;
   nlohmann::json plan = {
       {"dry_run", true},
       {"version", H3_VERSION},
@@ -303,7 +319,7 @@ void run_dry_run(const RenderCli& cli) {
       {"prompt_neg", cli.spec.prompt_neg},
       {"width", cli.spec.width},
       {"height", cli.spec.height},
-      {"frames", cli.spec.frames},
+      {"frames", resolve_frames_for_fps(cli.spec, dry_fps)},
       {"seed", cli.spec.seed},
       {"cfg", cli.spec.cfg},
       {"refs", cli.spec.refs},
@@ -465,10 +481,11 @@ void run_clips(const RenderCli& cli) {
   if (is_image_out && (!cli.refs.guides.empty() || is_batch))
     throw std::runtime_error("video --ref/--guide requires --frames >= 5 (image output " + cli.output.string() +
                              " is not allowed; use an .mp4 output)");
-  const int eff_frames = (cli.spec.frames == 0 && is_image_out) ? 1 : cli.spec.frames;
-  if (is_image_out && eff_frames > 1)
+  const int est_frames =
+      (cli.spec.frames == 0 && !cli.spec.seconds && is_image_out) ? 1 : resolve_frames_for_fps(cli.spec, 24.0);
+  if (is_image_out && est_frames > 1)
     throw std::runtime_error("image output " + cli.output.string() + " requires --frames 1");
-  const int max_clip_frames = eff_frames <= 0 ? 0 : eff_frames + 32;
+  const int max_clip_frames = cli.spec.frames > 0 ? cli.spec.frames + 32 : 0;
 
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
   const output_name::Spec out_spec{cli.output, eff_name, {}, is_batch, output_name::overwrite_enabled()};
@@ -507,6 +524,13 @@ void run_clips(const RenderCli& cli) {
   const Engine engine(engine_options, open_hud ? PreviewHud::callback : nullptr, open_hud.get());
   HudDetachGuard detach{engine.handle, open_hud};
   const engine::RenderMeta meta = engine::render_meta(engine.handle);
+  h3_output_spec init_spec{};
+  h3_get_output_spec(engine.handle, &init_spec);
+  const double model_fps = init_spec.fps > 0.f ? double(init_spec.fps) : 24.0;
+  const int eff_frames =
+      (cli.spec.frames == 0 && !cli.spec.seconds && is_image_out) ? 1 : resolve_frames_for_fps(cli.spec, model_fps);
+  if (is_image_out && eff_frames > 1)
+    throw std::runtime_error("image output " + cli.output.string() + " requires --frames 1");
 
   LoadedRefs init = init_fut.get();
   std::future<void> pending_write;
@@ -618,6 +642,7 @@ void run_shots(const RenderCli& cli) {
   h3_output_spec init_spec{};
   h3_get_output_spec(engine.handle, &init_spec);
   const double shot_fps = init_spec.fps > 0.f ? double(init_spec.fps) : 24.0;
+  const int cli_default_frames = resolve_frames_for_fps(cli.spec, shot_fps);
 
   const fs::path tmp_dir = fs::temp_directory_path() /
                            ("tela-shots-" + std::to_string(os::process_id()) + "-" + std::to_string(random_seed()));
@@ -643,10 +668,8 @@ void run_shots(const RenderCli& cli) {
     if (!lf_key.empty()) delta.push_back(lf_key + "=" + sf.last);
     engine.set(delta);
 
-    const int eff_frames = sh.spec.frames > 0
-                               ? sh.spec.frames
-                               : (sh.spec.seconds ? std::max(1, int(std::nearbyint(*sh.spec.seconds * shot_fps)))
-                                                  : cli.spec.frames);
+    const int eff_frames =
+        (sh.spec.frames > 0 || sh.spec.seconds) ? resolve_frames_for_fps(sh.spec, shot_fps) : cli_default_frames;
     const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
     const LoadedRefs media = load_refs(eff_refs, eff_frames <= 0 ? 0 : eff_frames + 32);
     const std::uint64_t seed = sh.has_seed ? sh.spec.seed : (cli.spec.seed + i);
@@ -698,6 +721,10 @@ void run_shots(const RenderCli& cli) {
 namespace render {
 
 int run(const std::vector<std::string>& args) {
+  if (!args.empty() && (args[0] == "--help" || args[0] == "-h")) {
+    std::printf("sfumato tela %s (abi v%u)\n%s\n", H3_VERSION, h3_abi_version(), usage_text().c_str());
+    return 0;
+  }
   const RenderCli cli = parse_args(args);
   if (cli.dry_run) {
     run_dry_run(cli);

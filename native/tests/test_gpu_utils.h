@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -52,16 +53,41 @@ struct VramScope {
     CUDA_CHECK(cudaGetDevice(&dev));
     CUDA_CHECK(cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev));
     discrete = (integrated == 0);
+#if defined(TELA_HIP)
+    (void)stream_bytes();  // measured before the baseline, not mid-test
+#endif
     std::size_t total = 0;
     CUDA_CHECK(cudaMemGetInfo(&free0, &total));
   }
+
+#if defined(TELA_HIP)
+  // tela-amd: an AMD stream holds device memory until destroyed (27 MiB on gfx1201; a CUDA stream holds none), and
+  // the code under test keeps its own stream alive across checks (the engine's from h3_open to h3_close). The slack
+  // allows exactly one stream, measured here.
+  static std::size_t stream_bytes() {
+    static const std::size_t bytes = [] {
+      std::size_t before = 0, after = 0, total = 0;
+      cudaStream_t s = nullptr;
+      CUDA_CHECK(cudaMemGetInfo(&before, &total));
+      CUDA_CHECK(cudaStreamCreate(&s));
+      CUDA_CHECK(cudaMemGetInfo(&after, &total));
+      CUDA_CHECK(cudaStreamDestroy(s));
+      return before > after ? before - after : std::size_t(0);
+    }();
+    return bytes;
+  }
+#endif
 
   void check_clean(const char* label) const {
     check::require(h3::Pinned::total_pinned_bytes() == pins0, std::string(label) + ": pinned bytes leaked");
     if (!discrete) return;
     std::size_t free_now = 0, total = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_now, &total));
-    check::require(free_now + (std::size_t(64) << 20) >= free0, std::string(label) + ": VRAM leaked");
+    std::size_t slack = std::size_t(4) << 20;
+#if defined(TELA_HIP)
+    slack += stream_bytes();
+#endif
+    check::require(free_now + slack >= free0, std::string(label) + ": VRAM leaked");
   }
 };
 
@@ -232,22 +258,25 @@ inline std::vector<__nv_bfloat16> channel_rms_bf16(const std::vector<float>& x, 
 struct Parity {
   double max_abs = 0.0;
   double rel_l2 = 0.0;
+  double rms_ratio = 1.0;
 };
 
 using check::scalar_f64;
 
 template <class Got, class Ref>
 inline Parity compare_parity(const Got* got, const Ref* ref, std::size_t n, bool check_finite = false) {
-  double err2 = 0.0, ref2 = 0.0, max_abs = 0.0;
+  double err2 = 0.0, ref2 = 0.0, got2 = 0.0, max_abs = 0.0;
   for (std::size_t i = 0; i < n; ++i) {
     const double g = check::scalar_f64(got[i]), r = check::scalar_f64(ref[i]);
     if (check_finite) check::require(std::isfinite(g), "non-finite output at index " + std::to_string(i));
     const double d = g - r;
     err2 += d * d;
     ref2 += r * r;
+    got2 += g * g;
     max_abs = std::max(max_abs, std::fabs(d));
   }
-  return {max_abs, std::sqrt(err2 / std::max(ref2, 1e-24))};
+  const double ratio = ref2 > 1e-24 ? std::sqrt(got2 / ref2) : (got2 <= 1e-24 ? 1.0 : std::numeric_limits<double>::infinity());
+  return {max_abs, std::sqrt(err2 / std::max(ref2, 1e-24)), ratio};
 }
 
 template <class Got, class Ref>

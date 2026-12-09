@@ -76,7 +76,6 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
                                                     act_out, "w4a8 multiply_swiglu_quantize");
   const int rows = plan.args.M;
   if (rows > 0) {
-    CUDA_CHECK(cudaMemsetAsync(plan.args.fc2_lora_t_f32, 0, std::size_t(rows) * kRank32 * sizeof(float), stream));
     const int grid = ((rows + kBM - 1) / kBM) * plan.g_tiles;
 #if defined(TELA_HIP)
     // tela-amd: w4a8_wmma.cuh
@@ -105,7 +104,7 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
     else run_br.template operator()<false>();
     CUDA_CHECK(cudaGetLastError());
 #endif
-    launch_reduce_lora_t_r32(plan.args.fc2_lora_t_f32, plan.lora_t, rows, 1, stream);
+    launch_reduce_lora_t_r32(plan.args.fc2_lora_t_f32, plan.lora_t, rows, plan.g_tiles, stream);
   }
   return plan.coded;
 }

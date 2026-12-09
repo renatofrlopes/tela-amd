@@ -17,6 +17,8 @@
 #include <condition_variable>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <set>
 #include <string>
@@ -247,6 +249,72 @@ void test_option_schema_completeness() {
           "family isolation strips H3 startup options on different family");
 }
 
+void test_canvas_upload_suffix() {
+  const TempDir tmp("tela_canvas_suffix");
+  cli::ScopedTempFiles temps;
+  const cli::MediaResolver resolver{cli::SpecPolicy::http_upload, tmp.dir, &temps};
+  const std::string uri = "data:application/x-safetensors;base64,YQ==";
+  for (const char* filename : {"clip.safetensors", "clip.SAFETENSORS"})
+    require(fs::path(resolver.materialize_upload("canvas", "a", filename, "application/octet-stream")).extension() ==
+                ".safetensors", "canvas filename selects safetensors");
+  for (const std::string& typed : {uri, std::string("data:Application/Vnd.Safetensors;version=1;base64,YQ==")})
+    require(fs::path(resolver.resolve_media("canvas", typed)).extension() == ".safetensors", "canvas MIME selects safetensors");
+  require(fs::path(resolver.resolve_media("canvas", "data:application/octet-stream;base64,YQ==")).extension() == ".png",
+          "untyped canvas retains image fallback");
+  for (const char* param : {"image", "ref", "mask", "input_reference"}) {
+    require(fs::path(resolver.materialize_upload(param, "a", "clip.safetensors", "application/x-safetensors")).extension() ==
+                ".png", "latent filename is scoped to canvas");
+    require(fs::path(resolver.resolve_media(param, uri)).extension() == ".png", "latent MIME is scoped to canvas");
+  }
+}
+
+void test_canvas_upload_preflight() {
+  const TempDir tmp("tela_canvas_preflight");
+  const fs::path path = tmp.dir / "still.safetensors";
+  const std::vector<float> values(model::latent_channels * 2 * 2, -0.25f);
+  const auto bytes = std::as_bytes(std::span(values));
+  const std::pair<std::string, TensorView> tensor{"video", {Dtype::f32, {model::latent_channels, 1, 2, 2},
+                                                            bytes.data(), bytes.size()}};
+  write_safetensors(path, std::span(&tensor, 1));
+  std::ifstream file(path, std::ios::binary);
+  const std::string payload((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+  std::atomic<int> renders{0};
+  cli::RenderBackend backend;
+  backend.work_dir = tmp.dir / "work";
+  backend.render = [&](const cli::RenderSpec& spec, const cli::ProgressFn&) -> cli::RenderResult {
+    ++renders;
+    const fs::path uploaded = cli::find_option_value(spec.options, "canvas");
+    require(uploaded.extension() == ".safetensors" && read_as<float>(Safetensors(uploaded), "video") == values,
+            "backend receives the uploaded latent canvas");
+    write_bytes(spec.out, "image");
+    return {.out = spec.out};
+  };
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0);
+  server.start();
+  httplib::Client client("127.0.0.1", server.port());
+  const httplib::UploadFormDataItems parts{{"prompt", "edit", {}, {}}, {"image", "rgb", "ref.png", "image/png"},
+                                            {"canvas", payload, "clip.SAFETENSORS", "application/octet-stream"}};
+  const auto multipart = client.Post("/v1/images/edits", parts);
+  require(multipart && multipart->status == 200, "multipart canvas reaches the backend");
+
+  nlohmann::json options = {"canvas=data:application/x-safetensors;base64," + cli::base64::encode(payload)};
+  const auto post_options = [&] {
+    return client.Post("/v1/images/generations", nlohmann::json{{"prompt", "edit"}, {"options", options}}.dump(),
+                       "application/json");
+  };
+  const auto json = post_options();
+  require(json && json->status == 200, "options canvas reaches the backend");
+  options.push_back("mask=data:image/png;base64,YQ==");
+  const auto bad = post_options();
+  require(bad && bad->status == 400 && renders.load() == 2, "masked latent fails before render");
+  const auto error = nlohmann::json::parse(bad->body).at("error");
+  require(error.at("param") == "mask" && error.at("code") == "invalid_value", "preflight identifies the mask");
+  options = {"canvas=data:image/png,invalid"};
+  const auto malformed = post_options();
+  require(malformed && malformed->status == 400 && nlohmann::json::parse(malformed->body)["error"]["param"] == "options",
+          "malformed nested canvas retains the options error parameter");
+}
+
 void test_openai_error_envelope_and_wire_http() {
   TempDir tmp("tela_wire_http");
   const fs::path diff_dir = tmp.dir / "models" / "diffusion_models";
@@ -464,7 +532,8 @@ void test_openai_images_generations_and_edits() {
           "multipart image[] with filename-before-name parses both uploads");
   for (const std::string& p : last_spec.refs) require(!fs::exists(p), "multipart temp cleaned up");
 
-  if (has_ffmpeg()) {
+  require(has_ffmpeg(), "ffmpeg required on PATH for RGBA mask test");
+  {
     const fs::path rgba_mask_path = tmp.dir / "rgba_mask.png";
     std::vector<std::uint8_t> rgba(4u * 4u * 4u, 0u);
     for (int y = 0; y < 4; ++y) {
@@ -572,14 +641,21 @@ void test_openai_videos_contract() {
   require(j1["remixed_from_video_id"].is_null(), "remixed_from_video_id present as null");
   const std::string id1 = j1["id"].get<std::string>();
 
-  nlohmann::json done1;
-  for (int i = 0; i < 100; ++i) {
-    const auto g = cli_http.Get("/v1/videos/" + id1);
-    require(g && g->status == 200, "GET /v1/videos/{id} 200");
-    done1 = nlohmann::json::parse(g->body);
-    if (done1["status"] == "completed") break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
+  const auto wait_video_status = [](httplib::Client& client, const std::string& id, std::string_view want,
+                                    const httplib::Headers& hdrs = {}) -> nlohmann::json {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    nlohmann::json last;
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto g = hdrs.empty() ? client.Get("/v1/videos/" + id) : client.Get("/v1/videos/" + id, hdrs);
+      require(g && g->status == 200, "GET /v1/videos/{id} 200");
+      last = nlohmann::json::parse(g->body);
+      if (last["status"].is_string() && last["status"].get<std::string>() == want) return last;
+      std::this_thread::yield();
+    }
+    return last;
+  };
+
+  const nlohmann::json done1 = wait_video_status(cli_http, id1, "completed");
   require(done1["status"] == "completed" && done1["seconds"].is_string() &&
               done1["completed_at"].is_number_integer() && done1["expires_at"].is_number_integer() &&
               done1["expires_at"].get<std::int64_t>() > done1["completed_at"].get<std::int64_t>(),
@@ -601,13 +677,7 @@ void test_openai_videos_contract() {
   const auto r_fail = cli_http.Post("/v1/videos", R"({"prompt":"boom","seconds":"8"})", "application/json");
   require(r_fail && r_fail->status == 202, "failing job queued with string seconds");
   const std::string id_fail = nlohmann::json::parse(r_fail->body)["id"].get<std::string>();
-  nlohmann::json failed_j;
-  for (int i = 0; i < 100; ++i) {
-    const auto g = cli_http.Get("/v1/videos/" + id_fail);
-    failed_j = nlohmann::json::parse(g->body);
-    if (failed_j["status"] == "failed") break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
+  const nlohmann::json failed_j = wait_video_status(cli_http, id_fail, "failed");
   require(failed_j["status"] == "failed" && failed_j["error"]["code"].is_string() &&
               failed_j["seconds"].is_string(),
           "failed Video error.code and seconds are JSON strings");
@@ -634,6 +704,7 @@ void test_openai_videos_contract() {
   }
   const auto r_hold = cli_http.Post("/v1/videos", R"({"prompt":"hold-job","frames":4})", "application/json");
   require(r_hold && r_hold->status == 202, "hold job queued");
+  const std::string id_hold = nlohmann::json::parse(r_hold->body)["id"].get<std::string>();
   {
     std::unique_lock<std::mutex> lk(gate_mu);
     gate_cv.wait(lk, [&] { return entered; });
@@ -650,7 +721,12 @@ void test_openai_videos_contract() {
     hold = false;
   }
   gate_cv.notify_all();
-  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  const nlohmann::json hold_done = wait_video_status(cli_http, id_hold, "completed");
+  require(hold_done["status"] == "completed", "hold-job completed after release");
+  const auto r_fence = cli_http.Post("/v1/videos", R"({"prompt":"fence-job","frames":4})", "application/json");
+  require(r_fence && r_fence->status == 202, "fence job queued");
+  const std::string id_fence = nlohmann::json::parse(r_fence->body)["id"].get<std::string>();
+  require(wait_video_status(cli_http, id_fence, "completed")["status"] == "completed", "fence job completed");
   {
     std::lock_guard<std::mutex> lk(gate_mu);
     require(std::find(rendered_prompts.begin(), rendered_prompts.end(), "never-run") == rendered_prompts.end(),
@@ -772,10 +848,18 @@ void test_prod_lifecycle_and_tsan_concurrency() {
   require(created && created->status == 202, "authenticated POST /v1/videos returns 202");
   const std::string vid = nlohmann::json::parse(created->body)["id"].get<std::string>();
 
-  for (int i = 0; i < 100; ++i) {
-    const auto g = cli_http.Get("/v1/videos/" + vid, auth);
-    if (g && g->status == 200 && nlohmann::json::parse(g->body)["status"] == "completed") break;
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    bool completed = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto g = cli_http.Get("/v1/videos/" + vid, auth);
+      if (g && g->status == 200 && nlohmann::json::parse(g->body)["status"] == "completed") {
+        completed = true;
+        break;
+      }
+      std::this_thread::yield();
+    }
+    require(completed, "toctou video completed before stress");
   }
 
   constexpr int k_readers = 8;
@@ -799,7 +883,7 @@ void test_prod_lifecycle_and_tsan_concurrency() {
   threads.emplace_back([&] {
     httplib::Client c("127.0.0.1", server.port());
     gate.arrive_and_wait();
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    std::this_thread::yield();
     const auto del = c.Delete("/v1/videos/" + vid, auth);
     if (!del || del->status != 200) intact.store(false, std::memory_order_relaxed);
   });
@@ -850,6 +934,8 @@ void test_prod_lifecycle_and_tsan_concurrency() {
 
 int main() {
   return check::run("engine_serve", [] {
+    test_canvas_upload_suffix();
+    test_canvas_upload_preflight();
     test_option_schema_completeness();
     test_openai_error_envelope_and_wire_http();
     test_openai_images_generations_and_edits();

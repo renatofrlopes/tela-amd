@@ -94,7 +94,7 @@ target_include_directories(h3_core PUBLIC src include)
 target_include_directories(h3_core SYSTEM PRIVATE third_party)
 target_link_libraries(h3_core PUBLIC hip::host Threads::Threads)
 if(WIN32)
-  target_link_libraries(h3_core PUBLIC gdi32)
+  target_link_libraries(h3_core PUBLIC gdi32 shell32)
 endif()
 
 file(GLOB_RECURSE _h3_kernel_sources CONFIGURE_DEPENDS src/kernels/*.cpp src/kernels/*.cu)
@@ -124,8 +124,10 @@ target_include_directories(h3_vram PUBLIC src)
 target_link_libraries(h3_vram PUBLIC h3_core)
 
 set(_h3_common_sources
+  src/models/common/blob_store.cpp
   src/models/common/graph.cpp
   src/models/common/horizon_basis.cu
+  src/models/common/plato_key.cpp
   src/models/common/sampler.cu
   src/models/common/quantize.cpp
   src/models/common/hessian.cu
@@ -272,6 +274,9 @@ set_target_properties(h3-cli PROPERTIES OUTPUT_NAME tela)
 target_include_directories(h3-cli PRIVATE apps/tela)
 target_include_directories(h3-cli SYSTEM PRIVATE third_party)
 target_link_libraries(h3-cli PRIVATE h3_engine httplib::httplib)
+if(WIN32)
+  target_sources(h3-cli PRIVATE apps/tela/tela.manifest)  # UTF-8 code page, long paths
+endif()
 
 # The studio page, embedded in tela.exe as byte arrays (generated/studio_assets.h).
 set(_studio_assets ${PROJECT_SOURCE_DIR}/apps/tela/studio/index.html ${PROJECT_SOURCE_DIR}/apps/tela/studio/studio.css
@@ -361,6 +366,7 @@ if(H3_TESTS)
   h3_add_test(cpu layout_regroup tests/cpu/layout_regroup.cpp h3_dit)
   h3_add_test(cpu lora_kohya tests/cpu/lora_kohya.cpp h3_lora h3_dit)
   h3_add_test(cpu model_anyflow2 tests/cpu/model_anyflow2.cpp h3_dit h3_engine)
+  h3_add_test(cpu model_blob_store tests/cpu/model_blob_store.cpp h3_common h3_h3_pipeline)
   h3_add_test(cpu model_linears tests/cpu/model_linears.cpp h3_dit)
   h3_add_test(cpu model_modulation tests/cpu/model_modulation.cpp h3_dit h3_engine)
   h3_add_test(cpu model_nvfp4_cache tests/cpu/model_nvfp4_cache.cpp h3_dit h3_engine)
@@ -370,6 +376,7 @@ if(H3_TESTS)
   h3_add_test(cpu model_w4a4_checkpoint tests/cpu/model_w4a4_checkpoint.cpp h3_dit)
   h3_add_test(cpu plan_make tests/cpu/plan_make.cpp h3_plan h3_engine)
   h3_add_test(cpu plan_ratios tests/cpu/plan_ratios.cpp h3_plan)
+  h3_add_test(cpu plato_key tests/cpu/plato_key.cpp h3_common h3_qwen3vl h3_engine)
   h3_add_test(cpu text_encoder_nvfp4 tests/cpu/text_encoder_nvfp4.cpp h3_qwen3vl h3_engine)
   h3_add_test(cpu text_encoder_tokenizer tests/cpu/text_encoder_tokenizer.cpp h3_h3_pipeline h3_qwen3vl)
   h3_add_test(cpu text_encoder_tokens tests/cpu/text_encoder_tokens.cpp h3_h3_pipeline h3_qwen3vl)
@@ -379,6 +386,9 @@ if(H3_TESTS)
   target_sources(test_vae_image PRIVATE apps/tela/render_spec.cpp)
   h3_add_test(cpu vram_pick tests/cpu/vram_pick.cpp h3_vram)
   h3_add_test(cpu spill_file_lifecycle_and_stale_sweep tests/cpu/spill_file.cpp h3_core)
+  h3_add_test(cpu regressions_v0518 tests/cpu/regressions_v0518.cpp h3_qwen3vl h3_engine httplib::httplib)
+  target_sources(test_regressions_v0518 PRIVATE apps/tela/render_spec.cpp ${_h3_serve_sources} apps/tela/preview.cpp)
+  add_dependencies(test_regressions_v0518 h3-cli)
 
   # GPU kernel parity tests: the oracle for the port (each compares a kernel against a reference).
   h3_add_test(l0 basis_head tests/l0/basis_head.cu h3_dit)
@@ -403,6 +413,8 @@ if(H3_TESTS)
   h3_add_test(l0 kernels_linear_norm tests/l0/kernels_linear_norm.cpp h3_kernels)
   h3_add_test(l0 kernels_linear_w4a8 tests/l0/kernels_linear_w4a8.cu h3_kernels)
   h3_add_test(l0 kernels_norm tests/l0/kernels_norm.cpp h3_kernels)
+  h3_add_test(l0 model_branch_heap tests/l0/model_branch_heap.cpp h3_dit)
   h3_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp h3_nn)
+  h3_add_test(l0 plato_key_gpu tests/l0/plato_key_gpu.cpp h3_common)
   h3_add_test(l0 vae_dec_attn tests/l0/vae_dec_attn.cpp h3_video_vae)
 endif()

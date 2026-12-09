@@ -61,8 +61,8 @@ void check_slot_layout_and_views() {
 }
 
 void check_checkpoint_detection() {
-  const fs::path dir = fs::temp_directory_path() / "h3_test_qwen3vl_w4a8_detect";
-  fs::create_directories(dir);
+  check::ScratchDir scratch("qwen3vl_w4a8_detect");
+  const fs::path& dir = scratch.dir;
   const fs::path i8_path = dir / "mock_i8.safetensors";
   const fs::path w4_path = dir / "mock_w4.safetensors";
 
@@ -95,12 +95,11 @@ void check_checkpoint_detection() {
     require(te::is_qwen3vl_checkpoint(st), "W4A8 mock must detect as Qwen3-VL");
     require(te::is_w4a8_checkpoint(st), "W4A8 mock must detect as W4A8");
   }
-  std::error_code ec;
-  fs::remove_all(dir, ec);
 }
 
 void check_embed_i8_scale_shapes_and_auto_pick() {
-  const fs::path dir = fs::temp_directory_path() / "h3_test_qwen3vl_embed_scale";
+  check::ScratchDir scratch("qwen3vl_embed_scale");
+  const fs::path& dir = scratch.dir;
   fs::create_directories(dir / "text_encoders");
 
   const auto touch = [](const fs::path& p) {
@@ -175,16 +174,20 @@ void check_embed_i8_scale_shapes_and_auto_pick() {
   });
   require(bad_err.find("embed_tokens.weight_scale") != std::string::npos,
           "mismatched embed_tokens.weight_scale must fail validation, got: " + bad_err);
-
-  std::error_code ec;
-  fs::remove_all(dir, ec);
 }
 
 void check_w4_tight_ram_spill_and_cache_mmap() {
-  const fs::path root = check::disk_scratch("qwen3vl_w4_spill_test");
+  const fs::path root = check::disk_scratch("qwen3vl_w4_spill_test_" + std::to_string(os::process_id()));
   std::error_code ec;
   fs::remove_all(root, ec);
   fs::create_directories(root, ec);
+  struct RootCleanup {
+    fs::path dir;
+    ~RootCleanup() noexcept {
+      std::error_code rm_ec;
+      fs::remove_all(dir, rm_ec);
+    }
+  } root_cleanup{root};
 
   const fs::path ckpt_path = root / "tiny_w4.safetensors";
   const fs::path spill_dir = root / "spill";
@@ -253,10 +256,18 @@ void check_w4_tight_ram_spill_and_cache_mmap() {
 
   const Safetensors st(ckpt_path);
 
-  os::set_host_ram_budget_bytes(std::size_t(16) << 30);
+  const fs::path blocked_cache = root / "blocked_cache_file";
+  { std::ofstream(blocked_cache) << "x"; }
+  os::set_env("TELA_CACHE", blocked_cache.string().c_str());
+  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
   te::Host spilled = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
-  require(spilled.data() == nullptr && spilled.store.spilled(), "tight-RAM load_w4 spills via LayerTable");
+  require(spilled.data() == nullptr && spilled.store.spilled(), "unwritable-cache tight-RAM load_w4 spills via LayerTable");
   require(spilled.pieces.copies.size() == static_cast<std::size_t>(cfg.layers), "tight-RAM load_w4 piece count");
+  os::set_env("TELA_CACHE", cache_dir.string().c_str());
+  te::Host streamed = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
+  require(!streamed.store && streamed.data() == nullptr && streamed.mapped_files.size() == 1,
+          "tight-RAM load_w4 streams directly into PackedLayerCache and mmaps it");
+  streamed = {};
 
   os::set_host_ram_budget_bytes(std::size_t(64) << 30);
   te::Host ram_host = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
@@ -270,7 +281,7 @@ void check_w4_tight_ram_spill_and_cache_mmap() {
     require(std::memcmp(c_sp.host, c_ram.host, c_sp.bytes) == 0, "spilled W4 layer bytes match RAM bit-for-bit");
   }
 
-  os::set_host_ram_budget_bytes(std::size_t(16) << 30);
+  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
   te::Host cached = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
   require(!cached.store && cached.data() == nullptr && cached.mapped_files.size() == 1,
           "tight-RAM load_w4 hits W4CacheHeader mmap cache with zero spill session");
@@ -284,7 +295,6 @@ void check_w4_tight_ram_spill_and_cache_mmap() {
   spilled = {};
   cached = {};
   ram_host = {};
-  fs::remove_all(root, ec);
 }
 
 }
