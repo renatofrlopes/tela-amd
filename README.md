@@ -1,6 +1,6 @@
-# tela-amd
+# tela-amd: MiniMax-H3 on AMD Radeon GPUs (ROCm/HIP, Windows)
 
-ROCm/HIP port of [sfumato-ai/tela](https://github.com/sfumato-ai/tela) for AMD RDNA4 GPUs on Windows.
+Generate **MiniMax-H3** video with audio and images up to 16 MP on an **AMD Radeon RX 9070 (RDNA4, gfx1201)** under **ROCm/HIP on Windows**. `tela-amd` is a ROCm/HIP port of [sfumato-ai/tela](https://github.com/sfumato-ai/tela), a C++20 inference engine with no Python runtime.
 
 > [!NOTE]
 > **This is `tela-amd`, an unofficial community fork of [sfumato-ai/tela](https://github.com/sfumato-ai/tela)** that adds a ROCm/HIP backend for **AMD RDNA4 GPUs (gfx1201, Radeon RX 9070 series) on Windows**. It is not affiliated with or endorsed by Sfumato AI. Report problems with the AMD build here, not upstream. The [original tela README](#original-tela-readme) follows the fork sections; its NVIDIA benchmarks, releases and install commands describe the original CUDA engine.
