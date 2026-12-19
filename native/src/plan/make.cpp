@@ -9,7 +9,6 @@
 #include "core/ring.h"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/reuse.h"
-#include "kernels/attn/spark/reblock.h"
 #include "plan/cache.h"
 
 #include <algorithm>
@@ -50,18 +49,18 @@ namespace {
 using parse::fail;
 using parse::number;
 
-constexpr int k_spark_min_sparse_rows = 17 * attn::tile;
-constexpr int k_spark_max_sparse_rows = attn::spark_max_sparse_rows;
 constexpr double k_ref_cache_auto_ratio = 0.35;
 
 bool spark_rows_in_range(const plan::Layout& layout) {
-  const int sparse = spark::sparse_rows(layout);
-  return sparse >= k_spark_min_sparse_rows && sparse <= k_spark_max_sparse_rows;
+  return spark::sparse_rows(layout) >= attn::k_spark_min_sparse_rows &&
+         layout.rows <= attn::k_spark_max_rows;
 }
 
 void log_spark_fallback(const plan::Layout& layout) {
   log("plan", "spark_fallback=dense sparse_rows=" + std::to_string(spark::sparse_rows(layout)) +
-                  " valid=[" + std::to_string(k_spark_min_sparse_rows) + "," + std::to_string(k_spark_max_sparse_rows) + "]");
+                  " rows=" + std::to_string(layout.rows) +
+                  " valid_sparse>=" + std::to_string(attn::k_spark_min_sparse_rows) +
+                  " max_rows=" + std::to_string(attn::k_spark_max_rows));
 }
 
 int cached_reuse_blocks(const ReuseCache* cache, int reusable, int max_blocks) {
@@ -413,6 +412,14 @@ void finish(const Settings&, const Position&, const attn::Plan&, Resources& reso
   if (resources.reblock_cache) resources.reblock_cache->wait_d2h(stream);
 }
 
+CudaGraph parse_cuda_graph(std::string_view key, std::string_view value) {
+  const std::string v = parse::ascii_lower(value);
+  if (v.empty() || v == "on" || v == "1" || v == "true") return CudaGraph::on;
+  if (v == "off" || v == "0" || v == "false") return CudaGraph::off;
+  if (v == "auto") return CudaGraph::auto_;
+  fail(key, value, "off, on, or auto");
+}
+
 bool set(Settings& settings, std::string_view key, std::string_view value, int max_blocks) {
   std::string k(key);
   std::replace(k.begin(), k.end(), '_', '-');
@@ -473,6 +480,8 @@ bool set(Settings& settings, std::string_view key, std::string_view value, int m
       if (n < 64 || (n % 64) != 0) fail(key, value, "must be auto, off, or a positive multiple of 64");
       settings.qkv_chunk = n;
     }
+  } else if (k == "swiglu-quant") {
+    settings.swiglu_quant = parse_on_off(key, value);
   } else if (k == "reuse-schedule") {
     if (value != "adaptive" && value != "flat") fail(key, value, "adaptive or flat");
     const bool adaptive = (value == "adaptive");
@@ -500,12 +509,6 @@ bool set(Settings& settings, std::string_view key, std::string_view value, int m
     const int n = number<int>(key, value, value);
     if (n < 0) fail(key, value, "must be 0 or more");
     settings.reuse_anchor = n;
-  } else if (k == "cuda-graph") {
-    const std::string v = parse::ascii_lower(value);
-    if (v.empty() || v == "on" || v == "1" || v == "true") settings.cuda_graph = CudaGraph::on;
-    else if (v == "off" || v == "0" || v == "false") settings.cuda_graph = CudaGraph::off;
-    else if (v == "auto") settings.cuda_graph = CudaGraph::auto_;
-    else fail(key, value, "off, on, or auto");
   } else if (k == "ref-cache") {
     parse_ref_cache(settings, key, value);
   } else {

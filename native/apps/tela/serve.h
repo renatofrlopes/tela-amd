@@ -72,6 +72,7 @@ struct RenderBackend {
   std::function<RenderResult(const RenderSpec&, const ProgressFn&)> render;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> free_vram;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> vram_mb;
+  std::function<engine::ResidencyStatus()> residency_status;
   std::function<void()> cancel;
   std::function<nlohmann::json()> list_models;
   std::function<std::optional<engine::ModelSpec>(std::string_view)> resolve_spec;
@@ -102,6 +103,7 @@ struct RenderBackend {
 
 bool has_header_crlf(std::string_view value) noexcept;
 std::pair<std::string, int> parse_listen_addr(std::string_view addr);
+ServeConfig parse_serve_args(const std::vector<std::string>& args, bool is_studio_cmd = false);  // tela-amd: is_studio_cmd
 
 class HttpServer {
  public:

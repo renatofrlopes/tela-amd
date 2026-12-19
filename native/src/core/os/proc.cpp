@@ -1,6 +1,7 @@
 #include "core/os.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -12,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -28,6 +30,7 @@
 #  include <csignal>
 #  include <dlfcn.h>
 #  include <fcntl.h>
+#  include <poll.h>
 #  include <spawn.h>
 #  include <sys/wait.h>
 #  include <unistd.h>
@@ -56,7 +59,7 @@ void ignore_sigpipe_once() noexcept {
   std::call_once(once, [] { std::signal(SIGPIPE, SIG_IGN); });
 }
 #else
-std::wstring utf8_to_wide(const std::string& s) {
+std::wstring utf8_to_wide(std::string_view s) {
   if (s.empty()) return {};
   const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
   if (n <= 0) throw std::runtime_error("os: MultiByteToWideChar failed");
@@ -72,6 +75,21 @@ std::string wide_to_utf8(std::wstring_view s) {
   std::string out(static_cast<std::size_t>(n), '\0');
   WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n, nullptr, nullptr);
   return out;
+}
+
+std::wstring win_env_wide(const wchar_t* name) {
+  DWORD cap = GetEnvironmentVariableW(name, nullptr, 0);
+  while (cap > 0) {
+    std::wstring out(static_cast<std::size_t>(cap), L'\0');
+    const DWORD got = GetEnvironmentVariableW(name, out.data(), cap);
+    if (got == 0) return {};
+    if (got < cap) {
+      out.resize(got);
+      return out;
+    }
+    cap = got;
+  }
+  return {};
 }
 
 std::wstring quote_win_arg(const std::wstring& arg) {
@@ -237,14 +255,52 @@ void Process::write_all(const void* data, std::size_t bytes) const {
 #endif
 }
 
-std::vector<std::uint8_t> Process::read_all() const {
+std::vector<std::uint8_t> Process::read_all(int timeout_ms) const {
+  if (timeout_ms < 0) throw std::invalid_argument(name_ + ": negative read timeout");
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  const auto remaining_ms = [&] {
+    if (timeout_ms == 0) return -1;
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          deadline - std::chrono::steady_clock::now())
+                          .count();
+    if (left > 0) return static_cast<int>(left);
+#ifdef _WIN32
+    if (process_ && !TerminateProcess(static_cast<HANDLE>(process_), 1) &&
+        WaitForSingleObject(static_cast<HANDLE>(process_), 0) != WAIT_OBJECT_0)
+      throw std::runtime_error(name_ + ": timed out; TerminateProcess failed");
+#else
+    if (pid_ > 0 && ::kill(static_cast<pid_t>(pid_), SIGKILL) != 0 && errno != ESRCH)
+      throw std::runtime_error(name_ + ": timed out; kill failed");
+#endif
+    throw std::runtime_error(name_ + ": stdout read timed out after " + std::to_string(timeout_ms) + " ms");
+  };
   std::vector<std::uint8_t> out;
   std::uint8_t chunk[1 << 16];
 #ifdef _WIN32
   if (!out_) throw std::logic_error(name_ + ": stdout pipe is not open");
   for (;;) {
+    DWORD available = static_cast<DWORD>(sizeof(chunk));
+    if (timeout_ms > 0) {
+      const int left_ms = remaining_ms();
+      if (!PeekNamedPipe(static_cast<HANDLE>(out_), nullptr, 0, nullptr, &available, nullptr)) {
+        if (GetLastError() == ERROR_BROKEN_PIPE) break;
+        throw std::runtime_error(name_ + ": PeekNamedPipe failed");
+      }
+      if (available == 0) {
+        const DWORD wait_ms = static_cast<DWORD>(std::min(left_ms, 10));
+        if (WaitForSingleObject(static_cast<HANDLE>(process_), wait_ms) == WAIT_OBJECT_0) {
+          if (!PeekNamedPipe(static_cast<HANDLE>(out_), nullptr, 0, nullptr, &available, nullptr)) {
+            if (GetLastError() == ERROR_BROKEN_PIPE) break;
+            throw std::runtime_error(name_ + ": PeekNamedPipe failed");
+          }
+          if (available == 0) Sleep(wait_ms);
+        }
+        continue;
+      }
+    }
     DWORD got = 0;
-    const BOOL ok = ReadFile(static_cast<HANDLE>(out_), chunk, sizeof(chunk), &got, nullptr);
+    const DWORD to_read = std::min<DWORD>(available, static_cast<DWORD>(sizeof(chunk)));
+    const BOOL ok = ReadFile(static_cast<HANDLE>(out_), chunk, to_read, &got, nullptr);
     if (got > 0) out.insert(out.end(), chunk, chunk + got);
     if (!ok) {
       const DWORD err = GetLastError();
@@ -256,6 +312,12 @@ std::vector<std::uint8_t> Process::read_all() const {
 #else
   if (out_ < 0) throw std::logic_error(name_ + ": stdout pipe is not open");
   for (;;) {
+    if (timeout_ms > 0) {
+      pollfd fd{out_, POLLIN, 0};
+      const int rc = ::poll(&fd, 1, remaining_ms());
+      if (rc == 0 || (rc < 0 && errno == EINTR)) continue;
+      if (rc < 0) throw std::runtime_error(name_ + ": poll failed");
+    }
     const ssize_t n = ::read(out_, chunk, sizeof(chunk));
     if (n == 0) break;
     if (n < 0) {
@@ -268,27 +330,60 @@ std::vector<std::uint8_t> Process::read_all() const {
   return out;
 }
 
-int Process::finish() {
+int Process::finish(int timeout_ms) {
+  if (timeout_ms < 0) throw std::invalid_argument(name_ + ": negative finish timeout");
 #ifdef _WIN32
   if (in_) CloseHandle(static_cast<HANDLE>(in_)), in_ = nullptr;
   if (!process_) return -1;
-  WaitForSingleObject(static_cast<HANDLE>(process_), INFINITE);
+  const DWORD wait = WaitForSingleObject(static_cast<HANDLE>(process_),
+                                         timeout_ms > 0 ? static_cast<DWORD>(timeout_ms) : INFINITE);
+  const bool timed_out = wait == WAIT_TIMEOUT;
+  bool term_failed = false;
+  if (wait != WAIT_OBJECT_0) {
+    if (!TerminateProcess(static_cast<HANDLE>(process_), 1) &&
+        WaitForSingleObject(static_cast<HANDLE>(process_), 0) != WAIT_OBJECT_0) {
+      term_failed = true;
+    } else {
+      WaitForSingleObject(static_cast<HANDLE>(process_), INFINITE);
+    }
+  }
   DWORD code = 1;
-  GetExitCodeProcess(static_cast<HANDLE>(process_), &code);
+  if (!term_failed) GetExitCodeProcess(static_cast<HANDLE>(process_), &code);
   CloseHandle(static_cast<HANDLE>(process_));
   process_ = nullptr;
   if (out_) CloseHandle(static_cast<HANDLE>(out_)), out_ = nullptr;
+  if (term_failed) throw std::runtime_error(name_ + ": TerminateProcess failed while waiting for exit");
+  if (wait == WAIT_FAILED) throw std::runtime_error(name_ + ": waiting for exit failed");
+  if (timed_out) throw std::runtime_error(name_ + ": exit timed out after " + std::to_string(timeout_ms) + " ms");
   return static_cast<int>(code);
 #else
   if (in_ >= 0) ::close(in_), in_ = -1;
   if (pid_ <= 0) return -1;
   int status = 0;
   pid_t rc = -1;
-  do {
-    rc = ::waitpid(static_cast<pid_t>(pid_), &status, 0);
-  } while (rc < 0 && errno == EINTR);
+  bool timed_out = false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  for (;;) {
+    rc = ::waitpid(static_cast<pid_t>(pid_), &status, timeout_ms > 0 ? WNOHANG : 0);
+    if (rc < 0 && errno == EINTR) continue;
+    if (rc != 0) break;
+    if (std::chrono::steady_clock::now() >= deadline) {
+      timed_out = true;
+      if (::kill(static_cast<pid_t>(pid_), SIGKILL) != 0 && errno != ESRCH) {
+        pid_ = 0;
+        if (out_ >= 0) ::close(out_), out_ = -1;
+        throw std::runtime_error(name_ + ": kill failed while waiting for exit");
+      }
+      do {
+        rc = ::waitpid(static_cast<pid_t>(pid_), &status, 0);
+      } while (rc < 0 && errno == EINTR);
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
   pid_ = 0;
   if (out_ >= 0) ::close(out_), out_ = -1;
+  if (timed_out) throw std::runtime_error(name_ + ": exit timed out after " + std::to_string(timeout_ms) + " ms");
   if (rc < 0) return -1;
   return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 #endif
@@ -308,14 +403,14 @@ const char* cuda_driver_library_name() noexcept {
 
 void* load_nvml_library() noexcept {
 #ifdef _WIN32
-  if (void* lib = load_library("nvml.dll")) return lib;
-  char pf[384] = {};
-  const DWORD pf_len = GetEnvironmentVariableA("ProgramFiles", pf, DWORD(sizeof(pf)));
-  if (pf_len > 0 && pf_len < sizeof(pf)) {
-    char path[512] = {};
-    const int n = std::snprintf(path, sizeof(path), "%s\\NVIDIA Corporation\\NVSMI\\nvml.dll", pf);
-    if (n > 0 && std::size_t(n) < sizeof(path)) return load_library(path);
-  }
+  if (HMODULE lib = LoadLibraryW(L"nvml.dll")) return static_cast<void*>(lib);
+  try {
+    const std::wstring pf = win_env_wide(L"ProgramFiles");
+    if (!pf.empty()) {
+      const std::wstring path = pf + L"\\NVIDIA Corporation\\NVSMI\\nvml.dll";
+      return static_cast<void*>(LoadLibraryW(path.c_str()));
+    }
+  } catch (...) {}
 #endif
   return nullptr;
 }
@@ -323,7 +418,11 @@ void* load_nvml_library() noexcept {
 void* load_library(const char* name) noexcept {
   if (!name || !*name) return nullptr;
 #ifdef _WIN32
-  return static_cast<void*>(LoadLibraryA(name));
+  try {
+    return static_cast<void*>(LoadLibraryW(utf8_to_wide(name).c_str()));
+  } catch (...) {
+    return nullptr;
+  }
 #else
   return ::dlopen(name, RTLD_LAZY | RTLD_LOCAL);
 #endif
@@ -335,6 +434,40 @@ void* load_symbol(void* lib, const char* name) noexcept {
   return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(lib), name));
 #else
   return ::dlsym(lib, name);
+#endif
+}
+
+std::string system_acp_to_utf8(std::string_view raw) noexcept {
+#ifdef _WIN32
+  if (raw.empty() || raw.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) return {};
+  try {
+    // Win32 UTF-8 manifest overrides GetACP()/CP_ACP to 65001; query the OS system default ACP directly.
+    DWORD acp = 0;
+    if (GetLocaleInfoEx(LOCALE_NAME_SYSTEM_DEFAULT, LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER,
+                        reinterpret_cast<LPWSTR>(&acp), static_cast<int>(sizeof(acp) / sizeof(wchar_t))) == 0 ||
+        acp == 0 || acp == CP_UTF8) {
+      return {};
+    }
+    const UINT cp = static_cast<UINT>(acp);
+    const int wn =
+        MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
+    if (wn <= 0) return {};
+    std::wstring wide(static_cast<std::size_t>(wn), L'\0');
+    if (MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, raw.data(), static_cast<int>(raw.size()), wide.data(), wn) <= 0)
+      return {};
+    const int un =
+        WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), wn, nullptr, 0, nullptr, nullptr);
+    if (un <= 0) return {};
+    std::string out(static_cast<std::size_t>(un), '\0');
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide.data(), wn, out.data(), un, nullptr, nullptr) <= 0)
+      return {};
+    return out;
+  } catch (...) {
+    return {};
+  }
+#else
+  (void)raw;
+  return {};
 #endif
 }
 
@@ -386,8 +519,9 @@ fs::path executable_dir() {
 
 fs::path home_dir() {
 #ifdef _WIN32
-  if (const std::string p = env_var("USERPROFILE"); !p.empty()) return fs::path(p);
-  const std::string drive = env_var("HOMEDRIVE"), path = env_var("HOMEPATH");
+  if (const std::wstring p = win_env_wide(L"USERPROFILE"); !p.empty()) return fs::path(p);
+  const std::wstring drive = win_env_wide(L"HOMEDRIVE");
+  const std::wstring path = win_env_wide(L"HOMEPATH");
   if (!drive.empty() && !path.empty()) return fs::path(drive + path);
   return {};
 #else
@@ -399,12 +533,15 @@ fs::path home_dir() {
 std::string env_var(const char* name) {
   if (!name || !*name) return {};
 #ifdef _WIN32
-  char* buf = nullptr;
+  const std::wstring wname = utf8_to_wide(name);
+  wchar_t* buf = nullptr;
   std::size_t len = 0;
-  if (_dupenv_s(&buf, &len, name) != 0 || !buf) return {};
-  std::string out(buf);
-  std::free(buf);
-  return out;
+  if (_wdupenv_s(&buf, &len, wname.c_str()) != 0 || !buf) return {};
+  struct FreeGuard {
+    wchar_t* ptr = nullptr;
+    ~FreeGuard() noexcept { std::free(ptr); }
+  } guard{buf};
+  return wide_to_utf8(guard.ptr);
 #else
   const char* val = std::getenv(name);
   return val ? std::string(val) : std::string{};
@@ -414,7 +551,9 @@ std::string env_var(const char* name) {
 void set_env(const char* name, const char* value) {
   if (!name || !*name) return;
 #ifdef _WIN32
-  _putenv_s(name, value ? value : "");
+  const std::wstring wname = utf8_to_wide(name);
+  const std::wstring wval = value ? utf8_to_wide(value) : std::wstring{};
+  _wputenv_s(wname.c_str(), wval.c_str());
 #else
   if (value) ::setenv(name, value, 1);
   else ::unsetenv(name);
@@ -424,7 +563,8 @@ void set_env(const char* name, const char* value) {
 void unset_env(const char* name) {
   if (!name || !*name) return;
 #ifdef _WIN32
-  _putenv_s(name, "");
+  const std::wstring wname = utf8_to_wide(name);
+  _wputenv_s(wname.c_str(), L"");
 #else
   ::unsetenv(name);
 #endif

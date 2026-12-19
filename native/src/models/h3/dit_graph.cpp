@@ -1,4 +1,5 @@
 #include "models/h3/dit_graph.h"
+#include "models/h3/controlnet.h"
 
 #include "core/check.h"
 #include "core/duty.h"
@@ -24,6 +25,17 @@ std::uint64_t hash_weights(const Model& model) {
   mix(static_cast<std::uint64_t>(model.heap.mapped()));
   mix(static_cast<std::uint64_t>(model.branch_heap.base_address()));
   mix(static_cast<std::uint64_t>(model.branch_heap.mapped()));
+  mix(model.weights.branch_generation);
+  mix_ptr(model.weights.io.video_patch);
+  mix_ptr(model.weights.io.audio_patch);
+  mix_ptr(model.weights.io.head_adaln);
+  mix_ptr(model.weights.io.video_patch_bias);
+  mix_ptr(model.weights.io.audio_patch_bias);
+  mix_ptr(model.weights.io.head_adaln_bias);
+  mix_ptr(model.weights.head.video_w);
+  mix_ptr(model.weights.head.audio_w);
+  mix_ptr(model.weights.head.video_b);
+  mix_ptr(model.weights.head.audio_b);
 
   for (const Block& blk : model.weights.blocks) {
     mix_ptr(blk.qkv.codes);
@@ -43,21 +55,7 @@ std::uint64_t hash_weights(const Model& model) {
     for (int j = 0; j < 4; ++j) {
       mix_ptr(blk.branch[j].data());
       mix(static_cast<std::uint64_t>(blk.branch[j].size()));
-      for (const lora::Factors& f : blk.branch[j]) {
-        mix_ptr(f.a);
-        mix_ptr(f.b);
-        mix(std::uint64_t(f.rank));
-        mix(std::uint64_t(f.row_offset));
-        mix(std::uint64_t(f.out_rows));
-        mix(std::uint64_t(std::bit_cast<std::uint32_t>(f.scale)));
-        if (f.w1) {
-          mix_ptr(f.w1);
-          mix_ptr(f.w2);
-          mix((std::uint64_t(f.r1) << 32) | std::uint64_t(f.c1));
-          mix((std::uint64_t(f.r2) << 32) | std::uint64_t(f.c2));
-          mix(std::uint64_t(f.swap_kron_halves));
-        }
-      }
+      for (const lora::Factors& f : blk.branch[j]) mix(lora::hash(f));
     }
   }
   return h;
@@ -74,7 +72,7 @@ WarmShapeKey make_warm_shape_key(const Model& model, int rows) {
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
   return {current_graph_device(model), rows, b.qkv_chunk, b.head_groups, b.swiglu_chunk,
-          p.weights, p.linear, p.dense, p.sparse};
+          b.swiglu_quant, p.weights, p.linear, p.dense, p.sparse};
 }
 
 GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool has_lagged, cudaStream_t stream) {
@@ -86,6 +84,7 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .qkv_chunk = b.qkv_chunk,
       .head_groups = b.head_groups,
       .swiglu_chunk = b.swiglu_chunk,
+      .swiglu_quant = b.swiglu_quant,
       .timesteps = b.timesteps,
       .range_count = b.range_count,
       .cfg_branch = b.qkv_cfg_branch,
@@ -177,7 +176,7 @@ void DitGraphCache::evict_branch(int cfg_branch) noexcept {
   evict_if([&](const GraphEntry& e) { return e.key.cfg_branch == cfg_branch; });
 }
 
-GraphGate check_graph_gate(const Model& model, const Request& request, int step, int steps,
+GraphGate check_graph_gate(const Model& model, const Request& request, int step, int steps, float sigma,
                            const plan::Settings& attention, cudaStream_t stream) {
   if (attention.cuda_graph == plan::CudaGraph::off) return {false, "disabled"};
   if (gpu::is_paced()) return {false, "gpu_limit"};
@@ -186,6 +185,7 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   if (model.resident_blocks < block_count) return {false, "streamed_blocks"};
   if (model.buffers.branch_streamed) return {false, "streamed_branch"};
   if (request.layout_no_kf.rows > 0) return {false, "dynamic_layout"};
+  if (controlnet::is_on(request, sigma)) return {false, "controlnet"};
 
   const layout::Layout& layout = request.layout;
   if (((plan::reuse_max_blocks(attention, block_count) > 0 && step >= attention.reuse_anchor) ||
@@ -213,9 +213,9 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
   return {true, nullptr};
 }
 
-void dispatch_dit_blocks(Model& model, const Request& request, int step, int steps, const plan::Settings& attention,
-                         cudaStream_t stream, EagerBlocksFn run_eager, void* ctx) {
-  const GraphGate gate = check_graph_gate(model, request, step, steps, attention, stream);
+void dispatch_dit_blocks(Model& model, const Request& request, int step, int steps, float sigma,
+                         const plan::Settings& attention, cudaStream_t stream, EagerBlocksFn run_eager, void* ctx) {
+  const GraphGate gate = check_graph_gate(model, request, step, steps, sigma, attention, stream);
   if (!gate.eligible) {
     perf::state().cuda_graph.record_off(gate.reason);
     run_eager(ctx, true);

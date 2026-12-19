@@ -214,6 +214,17 @@ void Heap::clear_allocations() noexcept {
 }
 
 void Heap::release() noexcept {
+  reset_nothrow();
+  if (base_ != 0) {
+    (void)driver().mem_address_free(CUdeviceptr(base_), reserved_);
+    base_ = 0;
+    reserved_ = 0;
+    granularity_ = 0;
+  }
+  device_ = -1;
+}
+
+void Heap::reset_nothrow() noexcept {
   if (!handles_.empty()) {
     int prev_device = -1;
     const bool switched = (device_ >= 0 && cudaGetDevice(&prev_device) == cudaSuccess && prev_device != device_);
@@ -223,13 +234,6 @@ void Heap::release() noexcept {
     (void)cudaGetLastError();
   }
   clear_allocations();
-  if (base_ != 0) {
-    (void)driver().mem_address_free(CUdeviceptr(base_), reserved_);
-    base_ = 0;
-    reserved_ = 0;
-    granularity_ = 0;
-  }
-  device_ = -1;
 }
 
 void Heap::unmap_from(std::size_t keep_chunks, bool is_nothrow) {
@@ -546,7 +550,7 @@ SpillSession& Heap::ensure_spill_session(std::size_t min_free_bytes) {
 }
 
 void Heap::insert_borrowed(std::size_t offset, std::size_t bytes, std::shared_ptr<const os::MappedFile> file,
-                           std::size_t file_offset) {
+                           std::size_t file_offset, bool is_spill) {
   const auto it = std::lower_bound(borrowed_.begin(), borrowed_.end(), offset,
                                    [](const Borrowed& span, std::size_t off) { return span.offset < off; });
   if (it != borrowed_.begin()) {
@@ -560,13 +564,13 @@ void Heap::insert_borrowed(std::size_t offset, std::size_t bytes, std::shared_pt
   const std::ptrdiff_t pos = it - borrowed_.begin();
   if (pos > 0) {
     Borrowed& prev = borrowed_[static_cast<std::size_t>(pos - 1)];
-    if (prev.file.get() == file.get() && prev.offset + prev.bytes == offset &&
+    if (prev.is_spill == is_spill && prev.file.get() == file.get() && prev.offset + prev.bytes == offset &&
         prev.file_offset + prev.bytes == file_offset) {
       prev.bytes += bytes;
       if (static_cast<std::size_t>(pos) < borrowed_.size()) {
         const Borrowed& next = borrowed_[static_cast<std::size_t>(pos)];
-        if (next.file.get() == prev.file.get() && prev.offset + prev.bytes == next.offset &&
-            prev.file_offset + prev.bytes == next.file_offset) {
+        if (next.is_spill == prev.is_spill && next.file.get() == prev.file.get() &&
+            prev.offset + prev.bytes == next.offset && prev.file_offset + prev.bytes == next.file_offset) {
           prev.bytes += next.bytes;
           borrowed_.erase(borrowed_.begin() + pos);
         }
@@ -576,7 +580,7 @@ void Heap::insert_borrowed(std::size_t offset, std::size_t bytes, std::shared_pt
   }
   if (static_cast<std::size_t>(pos) < borrowed_.size()) {
     Borrowed& next = borrowed_[static_cast<std::size_t>(pos)];
-    if (next.file.get() == file.get() && offset + bytes == next.offset &&
+    if (next.is_spill == is_spill && next.file.get() == file.get() && offset + bytes == next.offset &&
         file_offset + bytes == next.file_offset) {
       next.offset = offset;
       next.file_offset = file_offset;
@@ -585,7 +589,7 @@ void Heap::insert_borrowed(std::size_t offset, std::size_t bytes, std::shared_pt
     }
   }
   borrowed_.reserve(borrowed_.size() + 1);
-  borrowed_.insert(borrowed_.begin() + pos, {offset, bytes, std::move(file), file_offset});
+  borrowed_.insert(borrowed_.begin() + pos, {offset, bytes, std::move(file), file_offset, is_spill});
 }
 
 void Heap::borrow_range(std::size_t offset, std::size_t bytes, std::shared_ptr<const os::MappedFile> file,
@@ -628,7 +632,7 @@ void Heap::spill_device_range(std::size_t offset, std::size_t bytes, const void*
   }
   borrowed_.reserve(borrowed_.size() + staged.size());
   for (StagedSpan& s : staged) {
-    insert_borrowed(s.abs_off, s.range.bytes, std::move(s.range.file), s.range.file_offset);
+    insert_borrowed(s.abs_off, s.range.bytes, std::move(s.range.file), s.range.file_offset, true);
   }
   if (!staged.empty()) unpin_shadow();
   if (host_) host_->decommit(offset, bytes);
@@ -638,6 +642,26 @@ std::size_t Heap::borrowed_bytes() const noexcept {
   std::size_t bytes = 0;
   for (const Borrowed& span : borrowed_) bytes += span.bytes;
   return bytes;
+}
+
+std::size_t Heap::spill_bytes() const noexcept {
+  std::size_t bytes = 0;
+  for (const Borrowed& span : borrowed_)
+    if (span.is_spill) bytes += span.bytes;
+  return bytes;
+}
+
+std::size_t Heap::host_shadow_bytes() const noexcept {
+  if (!host_ || host_valid_from_ >= used_) return 0;
+  const std::size_t span_bytes = used_ - host_valid_from_;
+  std::size_t borrowed_overlap = 0;
+  for (const Borrowed& span : borrowed_) {
+    if (span.offset >= used_) break;
+    const std::size_t lo = std::max(host_valid_from_, span.offset);
+    const std::size_t hi = std::min(used_, span.offset + span.bytes);
+    if (hi > lo) borrowed_overlap += (hi - lo);
+  }
+  return span_bytes > borrowed_overlap ? (span_bytes - borrowed_overlap) : 0;
 }
 
 std::vector<Copy> Heap::sources(std::size_t offset, std::size_t bytes) const {

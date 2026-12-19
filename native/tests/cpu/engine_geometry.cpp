@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -209,6 +210,37 @@ int main() {
                          rg_rm.width == 832 && rg_rm.height == 480 && rg_rm.guides[0].frames == 90,
                      "remake accepts guide + visual refmod with 0 raw PNG sheets");
       std::printf("remake geometry: 0.38mp canvas, sheet scaling, silent audio, refmod, and pin guards ok\n");
+    }
+
+    {
+      // Image refs: no suffix = canvas area (ComfyUI match), :max = 2048 short-edge cap (ComfyUI max).
+      const std::uint8_t dummy[12]{};
+      engine::PackSettings s;
+      const auto sheet = [&](int w, int h, double mp) {
+        const h3_picture pic[1] = {{dummy, w, h, mp, 0ull}};
+        h3_inputs in{};
+        in.width = 1344, in.height = 768, in.sheets = pic, in.sheet_count = 1;
+        const engine::Geometry g = engine::geometry(in, s);
+        return pair(g.sheets[0].width, g.sheets[0].height);
+      };
+      const auto want_sheet = [&](int w, int h, double mp, const char* want, const char* what) {
+        const std::string got = sheet(w, h, mp);
+        check::require(got == want, std::string(what) + ": got " + got + ", want " + want);
+      };
+      want_sheet(2048, 1152, 0.0, "1344x768", "a ref sheet without a size suffix fits the 1344x768 canvas");
+      want_sheet(4096, 2304, 4.0, "2720x1536", "a ref area suffix sets the sheet pixel area");
+
+      const auto cap = [](int w, int h, int short_edge) { return engine::ref_short_edge_megapixels(w, h, short_edge); };
+      check::require(cap(2048, 1152, 2048) == 2.25, "ref_short_edge_megapixels leaves a ref at the cap untouched");
+      check::require(cap(1024, 1024, 2048) == 1.0, "ref_short_edge_megapixels never upscales past the source area");
+      check::require(cap(2048, 1152, 0) == 0.0, "ref_short_edge_megapixels treats a zero cap as unset");
+      check::require(std::abs(cap(4096, 2304, 2048) - 4096.0 * 2048.0 / 2304.0 * 2048.0 / (1024.0 * 1024.0)) < 1e-9,
+                     "ref_short_edge_megapixels maps a larger ref onto the capped short edge");
+
+      want_sheet(2048, 1152, cap(2048, 1152, 2048), "2048x1152", "ref :max keeps a 2048 short edge");
+      want_sheet(4096, 2304, cap(4096, 2304, 2048), "3648x2048", "ref :max caps a larger short edge at 2048");
+      want_sheet(1024, 1024, cap(1024, 1024, 2048), "1024x1024", "ref :max never upscales");
+      std::printf("ref sizing: canvas-area default, :max short-edge cap, and no-upscale guards ok\n");
     }
 
     {

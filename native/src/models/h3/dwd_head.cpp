@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/log.h"
 #include "core/safetensors.h"
+#include "models/common/quantize.h"
 #include "models/h3/kernels/dwd_kernels.h"
 #include "nn/ctx.h"
 #include "nn/linear.h"
@@ -27,9 +28,6 @@ namespace h3::model {
 namespace {
 
 using namespace dwd;
-
-constexpr std::string_view k_convrot_quant =
-    R"({"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256})";
 
 struct ShiftSchedule {
   int shift_s = 0;
@@ -152,10 +150,10 @@ DwdGeometry build_geometry(int t_dim, int h_dim, int w_dim) {
 
 bool is_int8_linear(const Safetensors& st, const std::string& prefix) {
   if (!st.has(prefix + ".comfy_quant")) return false;
-  if (st.at(prefix + ".weight").dtype != Dtype::i8) return false;
-  const TensorView& cq = st.at(prefix + ".comfy_quant");
-  if (std::string_view(reinterpret_cast<const char*>(cq.data), cq.bytes) != k_convrot_quant)
-    throw std::runtime_error("dwd_head: " + prefix + ".comfy_quant is not ConvRot-256 int8_tensorwise");
+  const TensorView& w = st.at(prefix + ".weight");
+  if (w.dtype != Dtype::i8) return false;
+  const int cols = (w.shape.size() >= 2) ? static_cast<int>(w.shape[1]) : 0;
+  quant::verify_convrot_256(st, prefix, cols);
   return true;
 }
 
@@ -464,6 +462,26 @@ int SolH3DWDHead::output_frames(int video_t) {
 int SolH3DWDHead::validate(const std::filesystem::path& path) {
   const Safetensors st(path);
   return validate_dwd_header(st, path);
+}
+
+std::size_t SolH3DWDHead::working_set_bytes(const std::filesystem::path& path, int video_t, int video_h_lat,
+                                            int video_w_lat) {
+  const Safetensors st(path);
+  const int num_layers = validate_dwd_header(st, path);
+  Impl dry;
+  dry.blocks.resize(num_layers);
+  Bump m = Bump::measure();
+  dry.place_weights(m, st, num_layers, nullptr);
+  std::size_t total = m.bytes();
+  if (video_t > 0 && video_h_lat > 0 && video_w_lat > 0 && (video_h_lat % 2) == 0 && (video_w_lat % 2) == 0) {
+    const int ph = video_h_lat / 2, pw = video_w_lat / 2;
+    const DwdGeometry geo = build_geometry(video_t, video_h_lat, video_w_lat);
+    const nn::Tensor<const __nv_bfloat16> video_view{nullptr, video_t * ph * pw, k_dit_hidden};
+    nn::Ctx measure_ctx = nn::Ctx::measure();
+    dry.run_decode(measure_ctx, geo, video_view, nullptr, ph, pw, nullptr);
+    total += measure_ctx.total_bytes();
+  }
+  return total;
 }
 
 std::unique_ptr<SolH3DWDHead> SolH3DWDHead::load(const std::filesystem::path& path, cudaStream_t stream) {

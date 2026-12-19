@@ -1,5 +1,6 @@
 #include "render_spec.h"
 
+#include "core/base64.h"
 #include "core/safetensors.h"
 #include "output_name.h"
 
@@ -38,7 +39,7 @@ std::string pick_upload_ext(std::string_view filename, std::string_view content_
   if (allow_latent && (low == "application/x-safetensors" || low == "application/vnd.safetensors"))
     return ".safetensors";
   if (!filename.empty()) {
-    const std::string ext = ascii_lower(fs::path(filename).extension().string());
+    const std::string ext = ascii_lower(parse::utf8_from_path(parse::path_from_utf8(filename).extension()));
     if (allow_latent && ext == ".safetensors") return ext;
     if (std::find(std::begin(k_exts), std::end(k_exts), ext) != std::end(k_exts)) return ext;
   }
@@ -106,11 +107,29 @@ std::string json_scalar_to_string(std::string_view param, const nlohmann::json& 
 }
 
 bool is_bare_asset_spec(std::string_view value, bool allow_colon_suffix) noexcept {
-  if (value.find("..") != std::string_view::npos || value.find('/') != std::string_view::npos ||
-      value.find('\\') != std::string_view::npos)
+  if (parse::has_drive_prefix(value) || value.find("..") != std::string_view::npos ||
+      value.find('/') != std::string_view::npos || value.find('\\') != std::string_view::npos)
     return false;
-  const std::string_view base = allow_colon_suffix ? value.substr(0, value.find(':')) : value;
-  return !base.empty() && parse::is_bare_filename(fs::path(base));
+  const std::size_t first_colon = value.find(':');
+  const std::string_view base = allow_colon_suffix ? value.substr(0, first_colon) : value;
+  if (base.empty() || !parse::is_bare_filename(parse::path_from_utf8(base))) return false;
+  if (allow_colon_suffix && first_colon != std::string_view::npos) {
+    std::size_t pos = first_colon + 1;
+    while (pos <= value.size()) {
+      const std::size_t next = value.find(':', pos);
+      const std::string_view tok = value.substr(pos, next == std::string_view::npos ? next : next - pos);
+      if (const std::size_t eq = tok.find('='); eq != std::string_view::npos) {
+        const std::string_view mv = tok.substr(eq + 1);
+        if (parse::has_drive_prefix(mv) || mv.find(':') != std::string_view::npos) return false;
+        if (next != std::string_view::npos && mv.size() == 1 &&
+            std::isalpha(static_cast<unsigned char>(mv[0])) != 0)
+          return false;
+      }
+      if (next == std::string_view::npos) break;
+      pos = next + 1;
+    }
+  }
+  return true;
 }
 
 fs::path extract_media_option_path(std::string_view value) {
@@ -125,46 +144,37 @@ fs::path extract_media_option_path(std::string_view value) {
     if (sfx == "invert" || sfx.starts_with("grow=") || sfx.starts_with("feather=")) path_str.erase(colon);
     else break;
   }
-  return fs::path(path_str);
+  return parse::path_from_utf8(path_str);
 }
 
 std::optional<engine::ProbedModel> probe_in_roots(std::string_view model, std::span<const parse::ModelRoot> roots) {
   if (model.empty()) return std::nullopt;
   std::error_code ec;
+  const fs::path model_name = parse::path_from_utf8(model);
+  const fs::path model_st = parse::path_from_utf8(std::string(model) + ".safetensors");
   for (const parse::ModelRoot& rt : roots) {
     if (rt.dir.empty()) continue;
-    for (const fs::path& cand : {rt.dir / "diffusion_models" / model,
-                                 rt.dir / "diffusion_models" / (std::string(model) + ".safetensors")}) {
-      if (fs::exists(cand, ec))
-        if (auto p = probe_cached(cand)) return p;
+    for (const char* folder : {"diffusion_models", "upscale_models"}) {
+      for (const fs::path& cand : {rt.dir / folder / model_name, rt.dir / folder / model_st}) {
+        if (fs::exists(cand, ec))
+          if (auto p = probe_cached(cand)) return p;
+      }
     }
   }
-  return std::nullopt;
-}
-
-bool is_valid_utf8(std::string_view s) noexcept {
-  const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
-  for (std::size_t i = 0, n = s.size(); i < n;) {
-    const std::uint8_t b0 = p[i];
-    if (b0 < 0x80u) { ++i; continue; }
-    const std::size_t len = (b0 >= 0xC2u && b0 <= 0xDFu) ? 2 : (b0 >= 0xE0u && b0 <= 0xEFu) ? 3
-                                                             : (b0 >= 0xF0u && b0 <= 0xF4u) ? 4 : 0;
-    if (len == 0 || i + len > n) return false;
-    for (std::size_t k = 1; k < len; ++k) if ((p[i + k] & 0xC0u) != 0x80u) return false;
-    if ((b0 == 0xE0u && p[i + 1] < 0xA0u) || (b0 == 0xEDu && p[i + 1] >= 0xA0u) ||
-        (b0 == 0xF0u && p[i + 1] < 0x90u) || (b0 == 0xF4u && p[i + 1] >= 0x90u))
-      return false;
-    i += len;
+  for (const engine::Family& f : engine::families()) {
+    if (!f.resolve_alias) continue;
+    if (const fs::path hit = f.resolve_alias(model, roots); !hit.empty())
+      if (auto p = probe_cached(hit)) return p;
   }
-  return true;
+  return std::nullopt;
 }
 
 void normalize_prompt_file_bytes(std::string& text, const fs::path& file) {
   if (text.starts_with("\xEF\xBB\xBF")) text.erase(0, 3);
   else if (text.starts_with("\xFF\xFE") || text.starts_with("\xFE\xFF"))
-    throw std::runtime_error("prompt file is UTF-16; save as UTF-8: " + file.string());
-  if (!is_valid_utf8(text) || text.find('\0') != std::string::npos)
-    throw std::runtime_error("prompt file is not valid UTF-8; save as UTF-8: " + file.string());
+    throw std::runtime_error("prompt file is UTF-16; save as UTF-8: " + parse::utf8_from_path(file));
+  if (!parse::is_valid_utf8(text) || text.find('\0') != std::string::npos)
+    throw std::runtime_error("prompt file is not valid UTF-8; save as UTF-8: " + parse::utf8_from_path(file));
   for (std::size_t r = 0, w = 0;;) {
     if (r == text.size()) { text.resize(w); break; }
     if (text[r] == '\r') { if (r + 1 < text.size() && text[r + 1] == '\n') ++r; text[w++] = '\n'; }
@@ -179,49 +189,14 @@ void normalize_prompt_file_bytes(std::string& text, const fs::path& file) {
 
 namespace base64 {
 
-std::string encode(std::string_view input) {
-  static constexpr char k_tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  std::string out;
-  out.reserve(((input.size() + 2) / 3) * 4);
-  for (std::size_t i = 0; i < input.size(); i += 3) {
-    const std::uint32_t b0 = static_cast<unsigned char>(input[i]);
-    const std::uint32_t b1 = (i + 1 < input.size()) ? static_cast<unsigned char>(input[i + 1]) : 0u;
-    const std::uint32_t b2 = (i + 2 < input.size()) ? static_cast<unsigned char>(input[i + 2]) : 0u;
-    const std::uint32_t n = (b0 << 16) | (b1 << 8) | b2;
-    out.push_back(k_tbl[(n >> 18) & 63u]);
-    out.push_back(k_tbl[(n >> 12) & 63u]);
-    out.push_back(i + 1 < input.size() ? k_tbl[(n >> 6) & 63u] : '=');
-    out.push_back(i + 2 < input.size() ? k_tbl[n & 63u] : '=');
-  }
-  return out;
-}
+std::string encode(std::string_view input) { return h3::base64::encode(input); }
 
 std::string decode(std::string_view input) {
-  static constexpr std::array<std::int8_t, 256> k_lut = [] {
-    std::array<std::int8_t, 256> t{};
-    t.fill(-1);
-    for (int i = 0; i < 26; ++i) t[std::size_t('A' + i)] = std::int8_t(i), t[std::size_t('a' + i)] = std::int8_t(26 + i);
-    for (int i = 0; i < 10; ++i) t[std::size_t('0' + i)] = std::int8_t(52 + i);
-    t[std::size_t('+')] = 62, t[std::size_t('/')] = 63;
-    return t;
-  }();
-  std::string out;
-  out.reserve((input.size() * 3) / 4);
-  std::uint32_t acc = 0;
-  int bits = 0;
-  bool seen_pad = false;
-  for (char ch : input) {
-    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
-    if (ch == '=') { seen_pad = true; continue; }
-    if (seen_pad) throw BadRequest("invalid base64 padding");
-    const std::int8_t v = k_lut[static_cast<unsigned char>(ch)];
-    if (v < 0) throw BadRequest("invalid base64 character");
-    acc = (acc << 6) | static_cast<std::uint32_t>(v);
-    bits += 6;
-    if (bits >= 8) { bits -= 8; out.push_back(static_cast<char>((acc >> bits) & 0xFFu)); }
+  try {
+    return h3::base64::decode_string(input);
+  } catch (const std::runtime_error& e) {
+    throw BadRequest(e.what());
   }
-  if (bits >= 6) throw BadRequest("truncated base64 input");
-  return out;
 }
 
 }
@@ -231,10 +206,22 @@ void ScopedTempFiles::clear() noexcept {
   paths.clear();
 }
 
-std::string MediaResolver::resolve_prompt(std::string_view param, std::string_view value) const {
-  if (policy == SpecPolicy::local_fs) return resolve_prompt_text(std::string(value));
-  if (!value.empty() && value.front() == '@' &&
-      (value.size() == 1 || value[1] == '/' || value[1] == '\\' || value[1] == '.' || value[1] == '~'))
+std::string MediaResolver::resolve_prompt(std::string_view param, std::string_view value, bool strict_at_reject) const {
+  if (policy == SpecPolicy::local_fs) {
+    try {
+      return resolve_prompt_text(std::string(value), param);
+    } catch (const BadRequest&) {
+      throw;
+    } catch (const std::exception& e) {
+      throw BadRequest(e.what(), std::string(param), 400, "invalid_value");
+    }
+  }
+  if (value.size() > k_max_prompt_bytes)
+    throw BadRequest("'" + std::string(param) + "' exceeds 1 MiB limit", std::string(param), 400, "invalid_value");
+  const std::string_view trimmed = parse::trim(value);
+  if (!trimmed.empty() && trimmed.front() == '@' &&
+      (strict_at_reject || trimmed.size() == 1 || trimmed[1] == '/' || trimmed[1] == '\\' || trimmed[1] == '.' ||
+       trimmed[1] == '~'))
     throw BadRequest("@file prompts are not allowed over HTTP", std::string(param), 400, "invalid_value");
   return std::string(value);
 }
@@ -281,6 +268,45 @@ bool is_audio_mode_word(std::string_view value) {
   return l == "forced" || l == "generate" || l == "none";
 }
 
+AudioSpec parse_audio_spec(std::string_view raw) {
+  const std::string_view trimmed = parse::trim(raw);
+  if (trimmed.empty()) parse::fail("audio", raw, "is empty");
+  const std::string low = ascii_lower(trimmed);
+  if (is_audio_mode_word(low)) return {true, {}, low};
+  const std::size_t first_colon = trimmed.find(':');
+  if (first_colon != std::string_view::npos && is_audio_mode_word(trimmed.substr(0, first_colon))) {
+    const std::string mode = ascii_lower(trimmed.substr(0, first_colon));
+    if (mode != "forced")
+      parse::fail("audio", raw, "audio window is only valid with forced audio (use forced:START-END or <path>:START-END)");
+    const std::string_view range = trimmed.substr(first_colon + 1);
+    (void)parse::time_window_ms("audio", raw, range);
+    return {true, {}, "forced:" + std::string(range)};
+  }
+  const std::size_t sep = trimmed.find_last_of("/\\");
+  const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;
+  const std::size_t last_colon = trimmed.rfind(':');
+  const bool has_suffix_colon =
+      last_colon != std::string_view::npos && last_colon >= base_start &&
+      !(sep == std::string_view::npos && last_colon == 1 &&
+        std::isalpha(static_cast<unsigned char>(trimmed[0])) != 0);
+  if (has_suffix_colon) {
+    const std::string_view path_part = trimmed.substr(0, last_colon);
+    const std::string_view tail = trimmed.substr(last_colon + 1);
+    parse::TimeWindowMs win{};
+    if (parse::try_time_window_ms(tail, win)) {
+      if (path_part.empty())
+        parse::fail("audio", raw, "missing audio path or 'forced' before :" + std::string(tail));
+      return {false, std::string(path_part), "forced:" + std::string(tail)};
+    }
+    if (parse::looks_like_time_window(tail)) {
+      if (path_part.empty())
+        parse::fail("audio", raw, "missing audio path or 'forced' before :" + std::string(tail));
+      (void)parse::time_window_ms("audio", raw, tail);
+    }
+  }
+  return {false, std::string(trimmed), {}};
+}
+
 std::optional<SizeSpec> parse_size(std::string_view text) {
   if (text.size() > 2 && ascii_lower(text.substr(text.size() - 2)) == "mp") {
     const std::string_view num = text.substr(0, text.size() - 2);
@@ -319,14 +345,22 @@ ParsedRef parse_ref_spec(const std::string& spec) {
   std::string path_str = spec;
   std::optional<SizeSpec> size;
   std::uint64_t window_mask = 0;
+  std::optional<int> short_edge;
   const std::size_t sep = spec.find_last_of("/\\");
   while (true) {
     const std::size_t colon = path_str.rfind(':');
     if (colon == std::string::npos || (sep != std::string::npos && colon <= sep)) break;
     const std::string_view suffix = std::string_view(path_str).substr(colon + 1);
     if (const std::optional<SizeSpec> parsed_sz = parse_size(suffix)) {
-      if (size) throw BadRequest("--ref specifies duplicate size suffix in '" + spec + "'", "refs");
+      if (size || short_edge) throw BadRequest("--ref specifies duplicate size suffix in '" + spec + "'", "refs");
       size = *parsed_sz;
+      path_str.erase(colon);
+      continue;
+    }
+    const std::string suffix_low = ascii_lower(suffix);
+    if (suffix_low == "match" || suffix_low == "max") {
+      if (size || short_edge) throw BadRequest("--ref specifies duplicate size suffix in '" + spec + "'", "refs");
+      short_edge = suffix_low == "max" ? k_ref_max_short_edge : 0;
       path_str.erase(colon);
       continue;
     }
@@ -338,8 +372,8 @@ ParsedRef parse_ref_spec(const std::string& spec) {
     }
     break;
   }
-  const fs::path p(path_str);
-  const std::string ext = ascii_lower(p.extension().string());
+  const fs::path p = parse::path_from_utf8(path_str);
+  const std::string ext = ascii_lower(parse::utf8_from_path(p.extension()));
   const std::optional<RefKind> kind = classify_media_ext(ext);
   if (!kind)
     throw BadRequest("unsupported --ref extension '" + ext + "' in '" + spec +
@@ -358,15 +392,17 @@ ParsedRef parse_ref_spec(const std::string& spec) {
       mp = size->mp;
     }
   }
+  if (short_edge && *kind != RefKind::image)
+    throw BadRequest("--ref '" + spec + "': the :match and :max size suffixes apply to image refs only", "refs");
   if (window_mask != 0 && *kind == RefKind::audio)
     throw BadRequest("--ref '" + spec + "': audio refs do not take a window scope", "refs");
-  return ParsedRef{*kind, p, mp, window_mask};
+  return ParsedRef{*kind, p, mp, window_mask, short_edge.value_or(0)};
 }
 
 void RefBundle::add(const std::string& spec) {
   const ParsedRef r = parse_ref_spec(spec);
   if (r.kind == RefKind::video) guides.push_back({r.path, r.mp, r.window_mask});
-  else if (r.kind == RefKind::image) sheets.push_back({r.path, r.mp, r.window_mask});
+  else if (r.kind == RefKind::image) sheets.push_back({r.path, r.mp, r.window_mask, r.short_edge});
   else audios.push_back(r.path);
 }
 
@@ -383,26 +419,30 @@ void apply_size_spec(const std::string& value, int& width, int& height, std::vec
   }
 }
 
-std::string resolve_prompt_text(const std::string& value) {
+std::string resolve_prompt_text(const std::string& value, std::string_view param) {
   auto read_file = [&](const fs::path& file) {
     std::error_code ec;
-    if (!fs::is_regular_file(file, ec)) throw std::runtime_error("cannot read " + file.string() + " (not a regular file)");
+    if (!fs::is_regular_file(file, ec))
+      throw std::runtime_error(std::string(param) + ": cannot read " + file.string() + " (not a regular file)");
     if (const auto sz = fs::file_size(file, ec); !ec && sz > k_max_prompt_bytes)
-      throw std::runtime_error("prompt file exceeds 1 MiB limit: " + file.string());
+      throw std::runtime_error(std::string(param) + ": file exceeds 1 MiB limit: " + file.string());
     std::ifstream in(file, std::ios::binary);
-    if (!in) throw std::runtime_error("cannot read " + file.string());
+    if (!in) throw std::runtime_error(std::string(param) + ": cannot read " + file.string());
     std::string text(k_max_prompt_bytes + 1, '\0');
     in.read(text.data(), static_cast<std::streamsize>(text.size()));
     const auto got = static_cast<std::size_t>(in.gcount());
-    if (got > k_max_prompt_bytes) throw std::runtime_error("prompt file exceeds 1 MiB limit: " + file.string());
+    if (got > k_max_prompt_bytes)
+      throw std::runtime_error(std::string(param) + ": file exceeds 1 MiB limit: " + file.string());
     text.resize(got);
     normalize_prompt_file_bytes(text, file);
     return text;
   };
   if (!value.empty() && value.front() == '@') {
-    if (value.size() == 1) throw std::runtime_error("--prompt '@' is missing a file path");
+    if (value.size() == 1) throw std::runtime_error("--" + std::string(param) + " '@' is missing a file path");
     return read_file(path_from_utf8(std::string_view(value).substr(1)));
   }
+  if (value.size() > k_max_prompt_bytes)
+    throw std::runtime_error(std::string(param) + " exceeds 1 MiB limit");
   if (value.find('\n') != std::string::npos || value.find('\r') != std::string::npos ||
       value.find('\0') != std::string::npos)
     return value;
@@ -429,9 +469,13 @@ void write_output_media(const h3_outputs& outputs, const fs::path& path, const e
 std::vector<h3_picture> make_sheet_views(const std::vector<engine::Picture>& sheets, const std::vector<SheetRef>& refs) {
   std::vector<h3_picture> views;
   views.reserve(sheets.size());
-  for (std::size_t i = 0; i < sheets.size(); ++i)
-    views.push_back({sheets[i].rgb.data(), sheets[i].width, sheets[i].height, i < refs.size() ? refs[i].mp : 0.0,
+  for (std::size_t i = 0; i < sheets.size(); ++i) {
+    const double mp = i < refs.size() && refs[i].short_edge > 0
+                          ? engine::ref_short_edge_megapixels(sheets[i].width, sheets[i].height, refs[i].short_edge)
+                          : (i < refs.size() ? refs[i].mp : 0.0);
+    views.push_back({sheets[i].rgb.data(), sheets[i].width, sheets[i].height, mp,
                      i < refs.size() ? refs[i].window_mask : 0ull});
+  }
   return views;
 }
 
@@ -487,16 +531,19 @@ RefBundle parse_refs(const std::vector<std::string>& refs) {
   return out;
 }
 
-LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames) {
+LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_target_fps) {
   LoadedRefs out;
   for (const SheetRef& s : refs.sheets) out.sheets.push_back(engine::read_picture(s.path));
   out.sheet_views = make_sheet_views(out.sheets, refs.sheets);
   if (refs.guides.size() <= 1) {
-    for (const GuideRef& g : refs.guides) out.clips.push_back(engine::read_clip(g.path, max_clip_frames));
+    for (const GuideRef& g : refs.guides)
+      out.clips.push_back(engine::read_clip(g.path, max_clip_frames, clip_target_fps));
   } else {
     std::vector<std::future<engine::Clip>> futs;
     for (const GuideRef& g : refs.guides)
-      futs.push_back(std::async(std::launch::async, [p = g.path, max_clip_frames] { return engine::read_clip(p, max_clip_frames); }));
+      futs.push_back(std::async(std::launch::async, [p = g.path, max_clip_frames, clip_target_fps] {
+        return engine::read_clip(p, max_clip_frames, clip_target_fps);
+      }));
     for (auto& f : futs) out.clips.push_back(f.get());
   }
   out.guide_views = make_guide_views(out.clips, refs.guides);
@@ -505,8 +552,8 @@ LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames) {
   return out;
 }
 
-LoadedRefs load_render_refs(const RefBundle& refs, int frames) {
-  try { return load_refs(refs, frames > 0 ? frames + 32 : 0); }
+LoadedRefs load_render_refs(const RefBundle& refs, int frames, double clip_target_fps) {
+  try { return load_refs(refs, frames > 0 ? frames + 32 : 0, clip_target_fps); }
   catch (const BadRequest&) { throw; }
   catch (const std::exception& e) { throw BadRequest(e.what(), "refs"); }
 }
@@ -516,7 +563,10 @@ void check_audio_ref_mode(std::size_t audio_ref_count, std::span<const std::stri
   bool is_forced = false;
   for (const std::string& o : opts) {
     const auto [k, v, has_eq] = parse::split_pair(o, true);
-    if (has_eq && k == "audio" && is_audio_mode_word(v)) is_forced = ascii_lower(v) == "forced";
+    if (!has_eq || k != "audio") continue;
+    const std::string low = ascii_lower(v);
+    if (low == "forced" || low.starts_with("forced:")) is_forced = true;
+    else if (low == "generate" || low == "none") is_forced = false;
   }
   if (is_forced)
     throw std::runtime_error("forced audio takes a single soundtrack, got " + std::to_string(audio_ref_count) +
@@ -546,6 +596,16 @@ const engine::OptionDef* find_known_role(engine::OptionRole role, const engine::
   for (const engine::Family& f : engine::families())
     if (const engine::OptionDef* def = engine::find_option_by_role(role, &f)) return def;
   return nullptr;
+}
+
+bool has_prompt_source(std::span<const std::string> opts, const engine::Family* family) noexcept {
+  for (const std::string& o : opts) {
+    const auto [k, v, has_eq] = parse::split_pair(o, true);
+    if (!has_eq || parse::trim(v).empty()) continue;
+    const engine::OptionDef* def = find_known_option(k, family);
+    if (def && def->role == engine::OptionRole::prompt_source) return true;
+  }
+  return false;
 }
 
 bool has_option_key(std::span<const std::string> opts, std::string_view key) {
@@ -646,7 +706,7 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
     if (def->http == engine::HttpPolicy::deny)
       throw BadRequest("option '" + key + "' is not allowed over HTTP", param, 400, "invalid_value");
     if (def->http == engine::HttpPolicy::bare_model_id && low != "none" && low != "off" &&
-        !is_bare_asset_spec(value, def->repeatable))
+        !is_bare_asset_spec(value, def->repeatable || def->allow_colon_suffix))
       throw BadRequest("'" + param + "' must be a bare model identifier without path separators", param, 400, "invalid_value");
     if (def->http == engine::HttpPolicy::upload_only && !trusted_upload_path && low != "off" && low != "none" &&
         !(res.allow_local_paths && !value.starts_with("data:"))) {
@@ -659,21 +719,45 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
       }
       return;
     }
+    if (def->allow_at_file) {
+      spec.options.push_back(key + "=" + res.resolve_prompt(param, value, true));
+      return;
+    }
     spec.options.push_back(key + "=" + std::string(value));
     return;
   }
-  if (key == "audio" && !is_audio_mode_word(value)) { spec.refs.emplace_back(value); return; }
+  if (key == "audio") {
+    try {
+      const AudioSpec parsed = parse_audio_spec(value);
+      if (parsed.is_mode) {
+        spec.options.push_back("audio=" + parsed.option_value);
+        return;
+      }
+      spec.refs.push_back(parsed.path);
+      if (!parsed.option_value.empty()) spec.options.push_back("audio=" + parsed.option_value);
+      return;
+    } catch (const parse::ValidationError& e) {
+      throw BadRequest(e.what(), param, 400, "invalid_value");
+    }
+  }
+  if (def->allow_at_file) {
+    spec.options.push_back(key + "=" + res.resolve_prompt(param, value, true));
+    return;
+  }
   spec.options.push_back(key + "=" + std::string(value));
 }
 
 void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy policy, const engine::Family* family,
                      const MediaResolver* resolver, bool require_prompt) {
   if (!j.is_object()) throw BadRequest("JSON body must be an object");
-  if (require_prompt && (!j.contains("prompt") || !j["prompt"].is_string()))
-    throw BadRequest("missing required string field 'prompt'", "prompt");
+  bool has_prompt = false;
   for (const auto& [raw_key, val] : j.items()) {
     if (val.is_null()) continue;
     const std::string norm = normalize_key(raw_key);
+    if (norm == "prompt") {
+      if (!val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);
+      has_prompt = true;
+    }
     if (norm == "refs" || norm == "ref") {
       if (val.is_string()) apply_spec_field(spec, "refs", val.get<std::string>(), policy, family, resolver);
       else if (val.is_array()) {
@@ -711,6 +795,8 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
     apply_spec_field(spec, raw_key, must_be_string ? val.get<std::string>() : json_scalar_to_string(raw_key, val),
                      policy, family, resolver);
   }
+  if (require_prompt && !has_prompt && !has_prompt_source(spec.options, family))
+    throw BadRequest("missing required string field 'prompt'", "prompt");
 }
 
 void validate_spec_geometry(const RenderSpec& spec) {
@@ -735,13 +821,35 @@ void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* f
   }
 }
 
-void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family) {
+void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family,
+                                const engine::ModelSpec* spec) {
   std::vector<std::string_view> views(opts.begin(), opts.end());
   try {
     const engine::Options parsed = engine::parse(views);
-    if (family && family->validate) { family->validate(parsed); return; }
-    for (const engine::Family& f : engine::families())
-      if (f.validate) { f.validate(parsed); return; }
+    const engine::Family* target = family;
+    std::optional<engine::ModelSpec> probed_spec;
+    if (!target && !parsed.checkpoint.empty()) {
+      if (const auto probed = probe_cached(parsed.checkpoint); probed && probed->family) {
+        target = probed->family;
+        probed_spec = probed->spec;
+      }
+    }
+    const engine::ModelSpec* eff_spec = spec ? spec : (probed_spec ? &*probed_spec : nullptr);
+    if (eff_spec) engine::validate_control(parsed, *eff_spec, true);
+    if (target && target->validate) { target->validate(parsed); return; }
+    std::exception_ptr first_err;
+    bool ran_any = false;
+    for (const engine::Family& f : engine::families()) {
+      if (!f.validate) continue;
+      ran_any = true;
+      try {
+        f.validate(parsed);
+        return;
+      } catch (...) {
+        if (!first_err) first_err = std::current_exception();
+      }
+    }
+    if (ran_any && first_err) std::rethrow_exception(first_err);
   } catch (const engine::ValidationError& e) {
     throw BadRequest(e.what(), e.param.empty() ? std::nullopt : std::optional<std::string>(e.param), 400, "invalid_value");
   }
@@ -757,12 +865,17 @@ void partition_startup_options(std::span<const std::string> engine_options, Serv
   for (std::size_t i = 0; i < engine_options.size(); ++i)
     if (parse::split_pair(engine_options[i], true).key == "reset") scan_from = i + 1;
   bool has_preset_or_ckpt = false;
+  bool has_active_upscaler = false;
   for (std::size_t i = scan_from; i < engine_options.size(); ++i) {
-    const std::string k = parse::split_pair(engine_options[i], true).key;
-    if (k == "preset" || k == "checkpoint") { has_preset_or_ckpt = true; break; }
+    const auto [k, v, has_eq] = parse::split_pair(engine_options[i], true);
+    if (k == "preset" || k == "checkpoint") has_preset_or_ckpt = true;
+    if (k == "upscaler" && has_eq) {
+      const std::string low = ascii_lower(v);
+      has_active_upscaler = (low != "off" && low != "none" && !low.empty());
+    }
   }
 
-  if (!has_preset_or_ckpt) {
+  if (!has_preset_or_ckpt && !has_active_upscaler) {
     std::error_code ec;
     const fs::path preset_path =
         !default_preset.empty()
@@ -779,17 +892,7 @@ void partition_startup_options(std::span<const std::string> engine_options, Serv
 
   const std::vector<std::string_view> views(engine_options.begin(), engine_options.end());
   const engine::Options parsed = engine::parse(views);
-  for (const std::string& ex : parsed.extra) {
-    const auto [k, v, has_eq] = parse::split_pair(ex, true);
-    if (k == "lora" && has_eq && (ascii_lower(v) == "none" || ascii_lower(v) == "off")) {
-      policy.startup_family_options.erase(
-          std::remove_if(policy.startup_family_options.begin(), policy.startup_family_options.end(),
-                         [](const std::string& prev) { return parse::split_pair(prev, true).key == "lora"; }),
-          policy.startup_family_options.end());
-      continue;
-    }
-    policy.startup_family_options.push_back(ex);
-  }
+  for (const std::string& ex : parsed.extra) policy.startup_family_options.push_back(ex);
   for (const engine::OptionEvent& ev : parsed.history) {
     if (ev.kind != engine::OptionEvent::Kind::pair) continue;
     const auto [k, v, has_eq] = parse::split_pair(ev.text, true);
@@ -810,20 +913,24 @@ std::vector<std::string> build_effective_options(const ServeOptionPolicy& policy
   if (!policy.startup_checkpoint.empty() && (resolved_ckpt.empty() || resolved_ckpt == policy.startup_checkpoint))
     eff.insert(eff.end(), policy.default_preset_options.begin(), policy.default_preset_options.end());
   eff.insert(eff.end(), policy.global_options.begin(), policy.global_options.end());
+  const bool suppress_startup_ckpt =
+      policy.startup_is_upscaler && !resolved_ckpt.empty() && resolved_ckpt == policy.startup_checkpoint;
   const bool has_job_ckpt = has_option_key(job_opts, "checkpoint");
-  if (!resolved_ckpt.empty() && !has_job_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
+  if (!resolved_ckpt.empty() && !has_job_ckpt && !suppress_startup_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
   if (!target_family.empty() && target_family == policy.startup_family)
     eff.insert(eff.end(), policy.startup_family_options.begin(), policy.startup_family_options.end());
   for (const std::string& o : job_opts)
     if (parse::split_pair(o, true).key != "checkpoint") eff.push_back(o);
-  if (!resolved_ckpt.empty() && has_job_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
+  if (!resolved_ckpt.empty() && has_job_ckpt && !suppress_startup_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
   return eff;
 }
 
 std::string checkpoint_format_label(std::string_view name) {
   const std::string low = ascii_lower(name);
   if (low.find("nvfp4") != std::string::npos) return "NVFP4";
+  if (low.find("w4a8") != std::string::npos) return "W4A8";
   if (low.find("w4a4") != std::string::npos) return "W4A4";
+  if (low.find("w8a8") != std::string::npos) return "W8A8";
   if (low.find("int4") != std::string::npos) return "INT4";
   if (low.find("int8") != std::string::npos) return "INT8";
   if (low.find("bf16") != std::string::npos) return "BF16";
@@ -832,12 +939,7 @@ std::string checkpoint_format_label(std::string_view name) {
 }
 
 bool is_probeable_model_entry(const fs::path& p) {
-  std::error_code ec;
-  if (fs::is_regular_file(p, ec)) return ascii_lower(p.extension().string()) == ".safetensors";
-  if (!fs::is_directory(p, ec)) return false;
-  for (const char* index : {"model.safetensors.index.json", "diffusion_pytorch_model.safetensors.index.json"})
-    if (fs::is_regular_file(p / index, ec)) return true;
-  return false;
+  return Safetensors::try_resolve_checkpoint_path(p).has_value();
 }
 
 std::optional<engine::ProbedModel> probe_cached(const fs::path& p) {
@@ -846,10 +948,7 @@ std::optional<engine::ProbedModel> probe_cached(const fs::path& p) {
   static std::map<std::string, CacheEntry> cache;
 
   std::error_code ec;
-  fs::path stat_target = p;
-  if (fs::is_directory(p, ec))
-    for (const char* index : {"model.safetensors.index.json", "diffusion_pytorch_model.safetensors.index.json"})
-      if (fs::is_regular_file(p / index, ec)) { stat_target = p / index; break; }
+  const fs::path stat_target = Safetensors::try_resolve_checkpoint_path(p).value_or(p);
   const std::uint64_t sz = fs::file_size(stat_target, ec);
   if (ec) return std::nullopt;
   const fs::file_time_type mtime = fs::last_write_time(stat_target, ec);
@@ -889,25 +988,28 @@ nlohmann::json scan_diffusion_models(std::span<const parse::ModelRoot> roots, st
   std::map<std::string, Entry> by_id;
   for (const parse::ModelRoot& rt : roots) {
     if (rt.dir.empty()) continue;
-    std::error_code ec;
-    const fs::path diff_dir = rt.dir / "diffusion_models";
-    if (!fs::is_directory(diff_dir, ec)) continue;
-    for (const auto& de : fs::directory_iterator(diff_dir, ec)) {
-      if (!is_probeable_model_entry(de.path())) continue;
-      const std::string name = de.path().filename().string();
-      if (by_id.contains(name)) continue;
-      const auto probed = probe_cached(de.path());
-      if (!probed || !probed->family) continue;
-      const std::string fam = probed->spec.family ? std::string(probed->spec.family) : std::string(probed->family->name);
-      std::error_code m_ec;
-      const fs::file_time_type ft = fs::last_write_time(de.path(), m_ec);
-      const std::int64_t created = m_ec ? k_fallback_model_created
-                                        : std::chrono::time_point_cast<std::chrono::seconds>(
-                                              ft - fs::file_time_type::clock::now() + std::chrono::system_clock::now())
-                                              .time_since_epoch()
-                                              .count();
-      by_id.emplace(name, Entry{name, fam, checkpoint_format_label(name), rt.source ? rt.source : "",
-                                probed->total_bytes, created, probed->spec});
+    for (const char* folder : {"diffusion_models", "upscale_models"}) {
+      std::error_code ec;
+      const fs::path diff_dir = rt.dir / folder;
+      if (!fs::is_directory(diff_dir, ec)) continue;
+      for (const auto& de : fs::directory_iterator(diff_dir, ec)) {
+        if (!is_probeable_model_entry(de.path())) continue;
+        const std::string name = de.path().filename().string();
+        if (by_id.contains(name)) continue;
+        const auto probed = probe_cached(de.path());
+        if (!probed || !probed->family) continue;
+        const std::string fam =
+            probed->spec.family ? std::string(probed->spec.family) : std::string(probed->family->name);
+        std::error_code m_ec;
+        const fs::file_time_type ft = fs::last_write_time(de.path(), m_ec);
+        const std::int64_t created = m_ec ? k_fallback_model_created
+                                          : std::chrono::time_point_cast<std::chrono::seconds>(
+                                                ft - fs::file_time_type::clock::now() + std::chrono::system_clock::now())
+                                                .time_since_epoch()
+                                                .count();
+        by_id.emplace(name, Entry{name, fam, checkpoint_format_label(name), rt.source ? rt.source : "",
+                                  probed->total_bytes, created, probed->spec});
+      }
     }
   }
   if (!active_model.empty() && !by_id.contains(std::string(active_model)))
@@ -917,7 +1019,12 @@ nlohmann::json scan_diffusion_models(std::span<const parse::ModelRoot> roots, st
   for (const auto& [_, e] : by_id) {
     data.push_back({{"id", e.id}, {"object", "model"}, {"created", e.created}, {"owned_by", "tela"},
                     {"family", e.family}, {"format", e.format}, {"bytes", e.bytes}, {"source", e.source},
-                    {"capabilities", {{"image", true}, {"video", e.spec.supports_video}, {"audio", e.spec.supports_audio}}},
+                    {"upscaler", e.spec.is_upscaler},
+                    {"capabilities",
+                     {{"image", e.spec.supports_image},
+                      {"video", e.spec.supports_video},
+                      {"audio", e.spec.supports_audio},
+                      {"controlnet", e.spec.supports_controlnet}}},
                     {"default_fps", e.spec.default_fps}});
   }
   return {{"object", "list"}, {"data", std::move(data)}};

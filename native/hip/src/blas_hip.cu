@@ -53,7 +53,7 @@ struct PrefGuard {
 
 struct AlgoKey {
   int device, m, n, k, batches;
-  std::int64_t ldw, ldx, ldy, stride_x, stride_y;
+  std::int64_t ldw, ldx, ldy, stride_w, stride_x, stride_y;
   int ab_type, cd_type, compute;
   std::size_t ws_bytes;
   bool trans_w, trans_x, has_bias, has_beta;
@@ -70,6 +70,7 @@ struct AlgoKeyHash {
     mix(std::uint64_t(a.ldw));
     mix(std::uint64_t(a.ldx));
     mix(std::uint64_t(a.ldy));
+    mix(std::uint64_t(a.stride_w));
     mix(std::uint64_t(a.stride_x));
     mix(std::uint64_t(a.stride_y));
     mix((std::uint64_t(a.ab_type) << 16) | (std::uint64_t(a.cd_type) << 8) | std::uint64_t(a.compute));
@@ -168,7 +169,7 @@ bool build_lt(const DenseGemm& g, int w_rows, int w_cols, int x_rows, int x_cols
                "BATCH_OFFSET");
     }
   };
-  make_layout(&d.w, g.ab_type, w_rows, w_cols, ldw, 0);
+  make_layout(&d.w, g.ab_type, w_rows, w_cols, ldw, g.stride_w);
   make_layout(&d.x, g.ab_type, x_rows, x_cols, ldx, g.stride_x);
   make_layout(&d.y, g.cd_type, g.n, g.m, ldy, g.stride_y);
   return select_algo(lt_handle(), d, ws_bytes, e.algo);
@@ -215,7 +216,7 @@ bool run_blas(const DenseGemm& g, std::int64_t ldw, std::int64_t ldx, std::int64
   const void* beta = compute == HIPBLAS_COMPUTE_16F ? static_cast<const void*>(&beta_h) : &g.beta;
   const hipblasStatus_t st = hipblasGemmStridedBatchedEx(
       h, g.trans_w ? HIPBLAS_OP_T : HIPBLAS_OP_N, g.trans_x ? HIPBLAS_OP_T : HIPBLAS_OP_N, g.n, g.m, g.k, alpha, g.w,
-      g.ab_type, int(ldw), 0, g.x, g.ab_type, int(ldx), g.stride_x, beta, g.y, g.cd_type, int(ldy), g.stride_y,
+      g.ab_type, int(ldw), g.stride_w, g.x, g.ab_type, int(ldx), g.stride_x, beta, g.y, g.cd_type, int(ldy), g.stride_y,
       g.batches, compute, HIPBLAS_GEMM_DEFAULT);
   if (st != HIPBLAS_STATUS_SUCCESS) return false;
   if (g.bias != nullptr) add_bias(g, ldy, stream);
@@ -256,7 +257,7 @@ bool try_dense_gemm(const DenseGemm& g, hipStream_t stream) {
   CUDA_CHECK(hipGetDevice(&device));
   const std::size_t ws_bytes = g.workspace != nullptr ? g.workspace_bytes : 0;
   const AlgoKey key{device,         g.m,       g.n,       g.k,      g.batches,        ldw,
-                    ldx,            ldy,       g.stride_x, g.stride_y, int(g.ab_type), int(g.cd_type),
+                    ldx,            ldy,       g.stride_w, g.stride_x, g.stride_y, int(g.ab_type), int(g.cd_type),
                     int(g.compute), ws_bytes,  g.trans_w, g.trans_x, g.bias != nullptr, g.beta != 0.f};
 
   thread_local std::unordered_map<AlgoKey, std::unique_ptr<CachedEntry>, AlgoKeyHash> algo_cache;

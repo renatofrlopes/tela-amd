@@ -105,9 +105,11 @@ struct RenderCompat {
   RefTokensMode ref_tokens_mode = RefTokensMode::full;
   bool has_ref_mask = false;
   AudioMode audio_mode = AudioMode::forced;
+  AudioWindow audio_window{};
   model::Sampler sampler = model::Sampler::lcm;
   WindowBlend window_blend{};
   int steps = 0;
+  int stop_after_step = 0;
 };
 
 void check_render_compat(const Geometry& g, const WindowPlan& wplan, const RenderCompat& c);

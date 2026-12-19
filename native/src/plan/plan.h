@@ -50,6 +50,7 @@ struct Settings {
   float tea_threshold = 0.22f;
   float taylor_alpha = -0.15f;
   int qkv_chunk = -1;
+  bool swiglu_quant = true;
   CudaGraph cuda_graph = CudaGraph::off;
   RefCache ref_cache = RefCache::off;
   std::uint64_t ref_cache_mask = 0;
@@ -129,6 +130,7 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
 void finish(const Settings& settings, const Position& at, const attn::Plan& plan, Resources& resources, void* state,
             __nv_bfloat16* out, cudaStream_t stream);
 
+CudaGraph parse_cuda_graph(std::string_view key, std::string_view value);
 bool set(Settings& settings, std::string_view key, std::string_view value, int max_blocks);
 
 int warmup_steps(const Settings& settings, int steps);

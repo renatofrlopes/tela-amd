@@ -14,7 +14,7 @@ namespace h3::cli {
 namespace {
 
 constexpr const char* k_refmod_usage =
-    "usage: tela refmod --ref <path>[:<size>] ... -o <name|path>\n"
+    "usage: tela refmod --ref <path>[:<size>|:match|:max] ... -o <name|path>\n"
     "                   [--name <label>] [--mask <path>] [--concept <type>] [--description <text>]\n"
     "                   [--retention <0..1|preset>] [--max-seconds <sec>] [--frames <n>]\n"
     "                   [--size <float>mp|WxH] [--dtype f32|f16|bf16] [--models <dir>] [--device <n>]\n";
@@ -37,7 +37,7 @@ engine::RefModSource parse_source(const std::string& spec) {
   const engine::RefModKind kind = ref.kind == RefKind::video ? engine::RefModKind::video
                                                              : (ref.kind == RefKind::audio ? engine::RefModKind::audio
                                                                                            : engine::RefModKind::image);
-  return {kind, ref.path, ref.mp};
+  return {kind, ref.path, ref.mp, ref.short_edge};
 }
 
 }

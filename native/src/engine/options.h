@@ -1,9 +1,12 @@
 #pragma once
 
+#include "core/parse.h"
 #include "engine/pipeline.h"
 #include "gpu/profile.h"
 #include "lora/lora.h"
+#include "plan/plan.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -17,8 +20,39 @@ namespace h3::engine {
 
 enum class PreviewMode : std::uint8_t { auto_, on, off };
 
+struct UpscalerSpec {
+  std::filesystem::path checkpoint;
+  std::filesystem::path vae;
+  std::optional<float> scale;
+  std::vector<std::pair<std::string, std::string>> params;
+  bool operator==(const UpscalerSpec&) const = default;
+};
+
+struct ControlSchedule {
+  float strength = 1.f;
+  float start = 0.f;
+  float end = 1.f;
+  bool operator==(const ControlSchedule&) const = default;
+};
+
+struct ControlSpec {
+  std::filesystem::path path;
+  ControlSchedule schedule;
+  bool empty() const noexcept { return path.empty(); }
+  bool operator==(const ControlSpec&) const = default;
+};
+
+inline void validate_control_schedule(const ControlSchedule& s) {
+  if (!(std::isfinite(s.strength) && s.strength >= 0.f))
+    throw parse::ValidationError("controlnet: strength must be finite and 0 or more", "controlnet");
+  if (!(s.start >= 0.f && s.start <= s.end && s.end <= 1.f))
+    throw parse::ValidationError("controlnet: wanted 0 <= start <= end <= 1, got start=" + std::to_string(s.start) +
+                                     " end=" + std::to_string(s.end),
+                                 "controlnet");
+}
+
 struct OptionEvent {
-  enum class Kind : std::uint8_t { pair, call_break, preset_begin, preset_end };
+  enum class Kind : std::uint8_t { pair, call_break, preset_begin, preset_end, auto_preset_begin, auto_preset_end };
   Kind kind = Kind::pair;
   std::string text;
 };
@@ -41,6 +75,7 @@ struct Options {
   bool is_cache = true;
   bool is_preload_codecs = false;
   bool is_oneshot = false;
+  bool is_decode = true;
   int steps = 0;
   float cfg_scale = 0.0f;
   std::string prompt_neg;
@@ -48,8 +83,12 @@ struct Options {
   double megapixels = 0.0;
   linear::Format quantize_format = linear::Format::int4;
   bool is_nvfp4_hadamard = false;
+  std::optional<plan::CudaGraph> cuda_graph;
   gpu::Overrides overrides;
   std::string text_quant;
+  std::optional<UpscalerSpec> upscaler;
+  ControlSpec controlnet;
+  std::filesystem::path control;
   std::vector<std::string> extra;
   std::vector<OptionEvent> history;
   bool has_reset = false;
@@ -64,16 +103,27 @@ struct Options {
   bool has_explicit_cfg = false;
   bool has_explicit_sampler = false;
   bool has_explicit_megapixels = false;
+  std::filesystem::path preset;
+  bool is_auto_preset = false;
   std::size_t auto_preset_lora_count = 0;
-  std::size_t auto_preset_extra_count = 0;
 };
 
 void apply_env_defaults(Options& opts);
+std::filesystem::path resolve_preset_path(std::string_view value);
 std::vector<std::pair<int, std::string>> read_preset_lines(std::string_view value);
+std::string preset_label(const Options& opts);
 bool apply_option(Options& opts, std::string_view normalized_key, std::string_view value, bool& has_loras);
 void apply_pairs(Options& opts, std::span<const std::string_view> pairs, bool& has_loras);
-void dedupe_auto_preset_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_count);
+void dedupe_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_count, bool emit_warnings = true);
+void resolve_loras(Options& opts, std::span<const parse::ModelRoot> roots, bool emit_warnings = true,
+                   bool emit_log = true);
 Options parse(std::span<const std::string_view> pairs, Options base = {});
+Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options base = {},
+                               bool allow_auto_preset = true,
+                               const std::filesystem::path& default_preset = {});
+UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value);
+ControlSpec parse_control_spec(std::string_view key, std::string_view value);
+void validate_control(const Options& opts, const ModelSpec& spec, bool require_media = true);
 using parse::ValidationError;
 
 std::span<const OptionDef> option_defs() noexcept;
@@ -82,15 +132,19 @@ const OptionDef* find_option_by_role(OptionRole role, const Family* family = nul
 bool is_engine_option_key(std::string_view normalized_key) noexcept;
 std::filesystem::path find_preset(std::string_view name, const std::filesystem::path& exe_dir = {});
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir = {});
+std::vector<std::string> list_presets(const std::filesystem::path& exe_dir = {});
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts);
 RenderMeta render_meta(const h3_engine* engine);
+ResidencyStatus residency_status(const h3_engine* engine) noexcept;
 std::filesystem::path resolved_checkpoint(const h3_engine* engine);
+std::string resolved_preset_label(const h3_engine* engine);
 enum class RefModKind : std::uint8_t { image, video, audio };
 
 struct RefModSource {
   RefModKind kind = RefModKind::image;
   std::filesystem::path path;
   double megapixels = 0.0;
+  int short_edge = 0;
 };
 
 struct RefModBuild {

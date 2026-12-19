@@ -294,7 +294,8 @@ void test_host_memory() {
           "host_pin_headroom_bytes positive and below total");
 
   os::set_env("H3_HOST_RAM_MB", "10");
-  require(os::host_pin_limit_bytes() == (std::size_t(5) << 20), "small host pin limit scales to total / 2");
+  constexpr std::size_t k_small_pin_limit = os::k_is_windows ? (std::size_t(5) << 20) : ((std::size_t(10) << 20) / 4) * 3;
+  require(os::host_pin_limit_bytes() == k_small_pin_limit, "small host pin limit scales continuously");
   require(os::host_pin_headroom_bytes() == (std::size_t(10) << 20) / 4, "small host pin headroom scales to total / 4");
 
   os::set_env("H3_HOST_PIN_LIMIT_MB", "128");
@@ -302,7 +303,7 @@ void test_host_memory() {
   os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
   require(os::host_pin_limit_bytes() == 0, "H3_HOST_PIN_LIMIT_MB=0 sets pin limit to 0");
   os::set_env("H3_HOST_PIN_LIMIT_MB", "128abc");
-  require(os::host_pin_limit_bytes() == (std::size_t(5) << 20), "trailing garbage in H3_HOST_PIN_LIMIT_MB ignored");
+  require(os::host_pin_limit_bytes() == k_small_pin_limit, "trailing garbage in H3_HOST_PIN_LIMIT_MB ignored");
   os::set_env("H3_HOST_PIN_LIMIT_MB", "99999999999999999999");
   require(os::host_pin_limit_bytes() == std::numeric_limits<std::size_t>::max(), "H3_HOST_PIN_LIMIT_MB overflow clamps");
   os::unset_env("H3_HOST_PIN_LIMIT_MB");
@@ -382,13 +383,13 @@ void test_read_cached_and_atomic_replace() {
   require(mf.prefers_cached_read(), "prefers_cached_read enabled on Win32 and Linux");
 #endif
 #if defined(__linux__)
-  if (!os::prefers_nvme_spill() && os::host_mem_available_bytes() > (std::size_t(8) << 30)) {
+  if (!os::prefers_nvme_spill(mf.size()) && os::host_mem_available_bytes() > (std::size_t(8) << 30)) {
     require(mf.prefers_cached_read_cold(), "small file prefers_cached_read_cold on Linux with RAM headroom");
-  } else if (os::prefers_nvme_spill()) {
+  } else if (os::prefers_nvme_spill(mf.size())) {
     require(!mf.prefers_cached_read_cold(), "tight host disables prefers_cached_read_cold");
   }
   {
-    check::EnvGuard guard("H3_HOST_RAM_MB", "512");
+    check::EnvGuard guard("H3_HOST_RAM_MB", "1");
     os::MappedFile mf_tight(dst);
     require(!mf_tight.prefers_cached_read_cold(), "tight RAM disables prefers_cached_read_cold");
   }
@@ -405,6 +406,34 @@ void test_read_cached_and_atomic_replace() {
 
   fs::remove(dst, ec);
   fs::remove(tmp, ec);
+}
+
+void test_utf8_env_and_paths() {
+  const std::string samples[] = {
+      "\xE8\xBD\xAF\xE4\xBB\xB6_\xE6\xA8\xA1\xE5\x9E\x8B.safetensors",
+      "\xD0\xBC\xD0\xBE\xD0\xB4\xD0\xB5\xD0\xBB\xD1\x8C_\xD1\x82\xD0\xB5\xD1\x81\xD1\x82.safetensors",
+      "caf\xC3\xA9_r\xC3\xA9sum\xC3\xA9_\xF0\x9F\x8E\xAC.png",
+  };
+  check::EnvGuard guard("TELA_UTF8_ROUNDTRIP_TEST");
+  for (const std::string& sample : samples) {
+    os::set_env("TELA_UTF8_ROUNDTRIP_TEST", sample.c_str());
+    require(os::env_var("TELA_UTF8_ROUNDTRIP_TEST") == sample, "env_var round-trips UTF-8 value");
+
+    const fs::path p = h3::parse::path_from_utf8(sample);
+    require(h3::parse::utf8_from_path(p) == sample, "path_from_utf8/utf8_from_path round-trip");
+    require(h3::parse::is_bare_filename(p), "is_bare_filename accepts UTF-8 bare filename");
+
+    const std::string nested = "\xE6\xA8\xA1\xE5\x9E\x8B/" + sample;
+    const fs::path nested_p = h3::parse::path_from_utf8(nested);
+    require(h3::parse::utf8_from_path(nested_p) == nested, "nested UTF-8 path round-trip");
+    require(!h3::parse::is_bare_filename(nested_p), "is_bare_filename rejects nested UTF-8 path");
+  }
+  os::unset_env("TELA_UTF8_ROUNDTRIP_TEST");
+  require(os::env_var("TELA_UTF8_ROUNDTRIP_TEST").empty(), "unset_env clears UTF-8 var");
+
+  const fs::path expanded = h3::parse::expand_env_path("~/\xE6\xA8\xA1\xE5\x9E\x8B/\xD1\x82\xD0\xB5\xD1\x81\xD1\x82");
+  require(expanded == (os::home_dir() / h3::parse::path_from_utf8("\xE6\xA8\xA1\xE5\x9E\x8B/\xD1\x82\xD0\xB5\xD1\x81\xD1\x82")),
+          "expand_env_path preserves UTF-8 segments");
 }
 
 void test_paths_env_tty(int argc, char** argv) {
@@ -597,8 +626,9 @@ void test_cgroup_mem_info() {
     require(info.available_bytes <= expect_max, "cgroup available_bytes clamped <= MemoryMax");
     require(info.commit_available_bytes <= expect_max, "cgroup commit_available_bytes clamped <= MemoryMax");
     if (expect_max <= (std::size_t(24) << 30)) {
-      require(os::prefers_nvme_spill(), "prefers_nvme_spill enabled under tight cgroup");
-      require(os::MappedFile::prefers_file_backed_tail(), "prefers_file_backed_tail enabled under tight cgroup");
+      require(os::prefers_nvme_spill(expect_max), "prefers_nvme_spill enabled when need exceeds tight cgroup");
+      require(os::MappedFile::prefers_file_backed_tail(expect_max),
+              "prefers_file_backed_tail enabled when need exceeds tight cgroup");
     }
   }
 }
@@ -674,6 +704,7 @@ int main(int argc, char** argv) {
     test_host_memory();
     test_reserved_host_va();
     test_read_cached_and_atomic_replace();
+    test_utf8_env_and_paths();
     test_paths_env_tty(argc, argv);
     test_subprocess();
     test_async_prefaulter();

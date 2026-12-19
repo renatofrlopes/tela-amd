@@ -1,12 +1,15 @@
 #include "engine/options.h"
 
+#include "core/log.h"
 #include "core/os.h"
 #include "core/parse.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <format>
 #include <fstream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -29,10 +32,11 @@ using parse::trim;
 using parse::budget_bytes;
 
 void apply_lora(Options& opts, std::string_view key, std::string_view value, bool& has_loras) {
-  if (value == "none" || value == "off") {
+  const std::string low = ascii_lower(value);
+  if (low == "none" || low == "off") {
     opts.loras.clear();
     opts.auto_preset_lora_count = 0;
-    opts.extra.push_back("lora=none");
+    std::erase_if(opts.extra, [](const std::string& e) { return split_pair(e, true).key == "lora"; });
     has_loras = true;
     return;
   }
@@ -46,7 +50,7 @@ void apply_lora(Options& opts, std::string_view key, std::string_view value, boo
     opts.extra.push_back("lora=" + std::string(value));
     return;
   }
-  lora::File file{.path = std::filesystem::path(path_sv), .strength = strength};
+  lora::File file{.path = parse::path_from_utf8(path_sv), .strength = strength};
   if (tail.size() > 2) file.apply = named(key, value, lora::apply_names, tail[2]);
   if (!has_loras) {
     opts.loras.clear();
@@ -97,6 +101,27 @@ void apply_quant(Options& opts, std::string_view value) {
   }
 }
 
+void apply_pair(Options& opts, std::string_view pair, bool& has_loras);
+
+void apply_preset(Options& opts, std::string_view value, bool& has_loras, bool is_auto) {
+  const std::filesystem::path path = resolve_preset_path(value);
+  const std::vector<std::pair<int, std::string>> lines = read_preset_lines(value);
+  const auto begin_kind = is_auto ? OptionEvent::Kind::auto_preset_begin : OptionEvent::Kind::preset_begin;
+  const auto end_kind = is_auto ? OptionEvent::Kind::auto_preset_end : OptionEvent::Kind::preset_end;
+  opts.history.push_back({begin_kind, parse::utf8_from_path(path)});
+  for (const auto& [line, p] : lines) {
+    try {
+      apply_pair(opts, p, has_loras);
+    } catch (const std::runtime_error& error) {
+      throw std::runtime_error(std::string(value) + ":" + std::to_string(line) + ": " + error.what());
+    }
+  }
+  opts.preset = path;
+  opts.is_auto_preset = is_auto;
+  opts.auto_preset_lora_count = is_auto ? opts.loras.size() : 0;
+  opts.history.push_back({end_kind, {}});
+}
+
 void apply_pair(Options& opts, std::string_view pair, bool& has_loras) {
   auto [norm, value, has_eq] = split_pair(pair);
   if (norm == "reset") {
@@ -110,15 +135,7 @@ void apply_pair(Options& opts, std::string_view pair, bool& has_loras) {
     return;
   }
   if (norm == "preset") {
-    opts.history.push_back({OptionEvent::Kind::preset_begin, {}});
-    for (const auto& [line, p] : read_preset_lines(value)) {
-      try {
-        apply_pair(opts, p, has_loras);
-      } catch (const std::runtime_error& error) {
-        throw std::runtime_error(std::string(value) + ":" + std::to_string(line) + ": " + error.what());
-      }
-    }
-    opts.history.push_back({OptionEvent::Kind::preset_end, {}});
+    apply_preset(opts, value, has_loras, false);
     return;
   }
   const bool handled = apply_option(opts, norm, value, has_loras);
@@ -127,11 +144,30 @@ void apply_pair(Options& opts, std::string_view pair, bool& has_loras) {
   if (!handled) opts.extra.push_back(std::move(raw));
 }
 
+std::vector<std::filesystem::path> preset_search_dirs(const std::filesystem::path& exe_dir) {
+  namespace fs = std::filesystem;
+  std::vector<fs::path> dirs;
+  if (!exe_dir.empty()) {
+    for (const char* rel : {"../presets", "presets", "../../presets", "../../native/presets"})
+      dirs.push_back(exe_dir / rel);
+  }
+  dirs.emplace_back("native/presets");
+  dirs.emplace_back("presets");
+#ifdef H3_ASSETS_DIR
+  dirs.push_back(parse::path_from_utf8(H3_ASSETS_DIR) / "../presets");
+#endif
+  return dirs;
+}
+
+}
+
+std::filesystem::path resolve_preset_path(std::string_view value) {
+  const std::filesystem::path resolved = find_preset(value, os::executable_dir());
+  return resolved.empty() ? parse::path_from_utf8(value) : resolved;
 }
 
 std::vector<std::pair<int, std::string>> read_preset_lines(std::string_view value) {
-  const std::filesystem::path resolved = find_preset(value, os::executable_dir());
-  std::ifstream file{resolved.empty() ? std::filesystem::path(value) : resolved};
+  std::ifstream file{resolve_preset_path(value)};
   if (!file) fail("preset", value, "cannot read the file");
   std::vector<std::pair<int, std::string>> out;
   std::string text;
@@ -159,7 +195,7 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
   if (norm == "lora") { apply_lora(opts, norm, value, has_loras); return true; }
   if (norm == "format") {
     static constexpr std::pair<std::string_view, linear::Format> k_formats[] = {
-        {"int4", linear::Format::int4}, {"nvfp4", linear::Format::nvfp4},
+        {"int4", linear::Format::int4}, {"int8", linear::Format::int8}, {"nvfp4", linear::Format::nvfp4},
     };
     opts.quantize_format = named(norm, value, k_formats, ascii_lower(value));
     return true;
@@ -185,6 +221,10 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
   }
   if (norm == "one-shot" || norm == "oneshot") {
     opts.is_oneshot = toggle(norm, value);
+    return true;
+  }
+  if (norm == "decode") {
+    opts.is_decode = toggle(norm, value);
     return true;
   }
   if (norm == "vram-budget") {
@@ -241,6 +281,25 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     opts.has_explicit_megapixels = true;
     return true;
   }
+  if (norm == "cuda-graph") {
+    opts.cuda_graph = plan::parse_cuda_graph(norm, value);
+    return true;
+  }
+  if (norm == "upscaler") {
+    const std::string low = ascii_lower(value);
+    if (low == "off" || low == "none") opts.upscaler.reset();
+    else opts.upscaler = parse_upscaler_spec(norm, value);
+    return true;
+  }
+  if (norm == "controlnet") {
+    const std::string low = ascii_lower(value);
+    opts.controlnet = (low == "off" || low == "none") ? ControlSpec{} : parse_control_spec(norm, value);
+    return true;
+  }
+  if (norm == "control") {
+    parse::set_opt_path(opts.control, norm, value);
+    return true;
+  }
   return false;
 }
 
@@ -263,6 +322,7 @@ std::span<const OptionDef> option_defs() noexcept {
       {"preload-codecs", OptionKind::flag, HttpPolicy::deny},
       {"one-shot", OptionKind::flag, HttpPolicy::deny},
       {"oneshot", OptionKind::flag, HttpPolicy::deny},
+      {"decode", OptionKind::flag, HttpPolicy::deny},
       {"vram-budget", OptionKind::text, HttpPolicy::deny},
       {"ram-budget", OptionKind::text, HttpPolicy::deny},
       {"spill-dir", OptionKind::host_path, HttpPolicy::deny},
@@ -275,6 +335,12 @@ std::span<const OptionDef> option_defs() noexcept {
       {"sampler", OptionKind::text, HttpPolicy::allow},
       {"steps", OptionKind::integer, HttpPolicy::allow},
       {"megapixels", OptionKind::number, HttpPolicy::allow},
+      {"cuda-graph", OptionKind::text, HttpPolicy::deny},
+      {"upscaler", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "diffusion_models", false,
+       false, true},
+      {"controlnet", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "model_patches", false,
+       false, true},
+      {"control", OptionKind::media_input, HttpPolicy::upload_only},
   };
   return k_defs;
 }
@@ -308,21 +374,12 @@ std::filesystem::path find_preset(std::string_view name, const std::filesystem::
   namespace fs = std::filesystem;
   if (name.empty()) return {};
   std::error_code ec;
-  const fs::path literal(name);
+  const fs::path literal = parse::path_from_utf8(name);
   if (fs::is_regular_file(literal, ec)) return fs::weakly_canonical(literal, ec);
   if (name.find('/') != std::string_view::npos || name.find('\\') != std::string_view::npos) return {};
-  const std::string file = name.ends_with(".txt") ? std::string(name) : std::string(name) + ".txt";
-  std::vector<fs::path> candidates;
-  if (!exe_dir.empty()) {
-    for (const char* rel : {"../presets", "presets", "../../presets", "../../native/presets"})
-      candidates.push_back(exe_dir / rel / file);
-  }
-  candidates.push_back(fs::path("native/presets") / file);
-  candidates.push_back(fs::path("presets") / file);
-#ifdef H3_ASSETS_DIR
-  candidates.push_back(fs::path(H3_ASSETS_DIR) / "../presets" / file);
-#endif
-  for (const fs::path& p : candidates) {
+  const fs::path file = parse::path_from_utf8(name.ends_with(".txt") ? std::string(name) : std::string(name) + ".txt");
+  for (const fs::path& dir : preset_search_dirs(exe_dir)) {
+    const fs::path p = dir / file;
     if (fs::is_regular_file(p, ec)) return fs::weakly_canonical(p, ec);
   }
   return {};
@@ -330,6 +387,29 @@ std::filesystem::path find_preset(std::string_view name, const std::filesystem::
 
 std::filesystem::path find_default_preset(const std::filesystem::path& exe_dir) {
   return find_preset("default.txt", exe_dir);
+}
+
+std::vector<std::string> list_presets(const std::filesystem::path& exe_dir) {
+  namespace fs = std::filesystem;
+  std::set<std::string> seen;
+  for (const fs::path& dir : preset_search_dirs(exe_dir)) {
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec) || ec) continue;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+      std::error_code f_ec;
+      if (!fs::is_regular_file(entry.path(), f_ec) || f_ec) continue;
+      if (ascii_lower(entry.path().extension().string()) != ".txt") continue;
+      seen.insert(parse::utf8_from_path(entry.path().filename()));
+    }
+  }
+  return {seen.begin(), seen.end()};
+}
+
+std::string preset_label(const Options& opts) {
+  if (opts.preset.empty()) return {};
+  const std::filesystem::path name = opts.preset.filename();
+  const std::string label = parse::utf8_from_path(name.empty() ? opts.preset : name);
+  return opts.is_auto_preset ? (label + " (auto)") : label;
 }
 
 void apply_env_defaults(Options& opts) {
@@ -345,7 +425,7 @@ void apply_pairs(Options& opts, std::span<const std::string_view> pairs, bool& h
   for (const std::string_view pair : pairs) apply_pair(opts, pair, has_loras);
 }
 
-void dedupe_auto_preset_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_count) {
+void dedupe_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_count, bool emit_warnings) {
   const std::size_t preset_n = std::min(auto_preset_lora_count, loras.size());
   auto same_file = [](const std::filesystem::path& a, const std::filesystem::path& b) {
     if (a.empty() || b.empty()) return false;
@@ -354,32 +434,160 @@ void dedupe_auto_preset_loras(std::vector<lora::File>& loras, std::size_t& auto_
     if (std::filesystem::equivalent(a, b, ec) && !ec) return true;
     return a.lexically_normal() == b.lexically_normal();
   };
+
+  std::vector<std::uint8_t> keep(loras.size(), 1);
+  std::vector<std::uint8_t> warn(loras.size(), 0);
+  for (std::size_t i = 0; i < loras.size(); ++i) {
+    for (std::size_t j = i + 1; j < loras.size(); ++j) {
+      if (!same_file(loras[i].path, loras[j].path)) continue;
+      keep[i] = 0;
+      if (i >= preset_n) warn[j] = 1;
+      break;
+    }
+  }
+
   std::size_t write = 0;
-  for (std::size_t i = 0; i < preset_n; ++i) {
-    bool overridden = false;
-    for (std::size_t j = preset_n; j < loras.size(); ++j) {
-      if (same_file(loras[i].path, loras[j].path)) {
-        overridden = true;
-        break;
-      }
+  std::size_t kept_preset = 0;
+  for (std::size_t i = 0; i < loras.size(); ++i) {
+    if (!keep[i]) continue;
+    if (emit_warnings && warn[i]) {
+      const std::filesystem::path fn = loras[i].path.filename();
+      const std::string name = parse::utf8_from_path(fn.empty() ? loras[i].path : fn);
+      log("warning:", std::format("duplicate LoRA '{}' skipped (already loaded); to increase strength use "
+                                  "--lora {}:<strength>, e.g. :2.0",
+                                  name, name));
     }
-    if (!overridden) {
-      if (write != i) loras[write] = std::move(loras[i]);
-      ++write;
-    }
+    if (i < preset_n) ++kept_preset;
+    if (write != i) loras[write] = std::move(loras[i]);
+    ++write;
   }
-  if (write < preset_n) {
-    loras.erase(loras.begin() + static_cast<std::ptrdiff_t>(write),
-                loras.begin() + static_cast<std::ptrdiff_t>(preset_n));
-  }
-  auto_preset_lora_count = write;
+  loras.resize(write);
+  auto_preset_lora_count = kept_preset;
+}
+
+void resolve_loras(Options& opts, std::span<const parse::ModelRoot> roots, bool emit_warnings, bool emit_log) {
+  for (lora::File& file : opts.loras)
+    file.path = parse::resolve_model(file.path, "loras", roots, "lora", true, emit_log);
+  dedupe_loras(opts.loras, opts.auto_preset_lora_count, emit_warnings);
 }
 
 Options parse(std::span<const std::string_view> pairs, Options base) {
   if (!pairs.empty() && !base.history.empty()) base.history.push_back({OptionEvent::Kind::call_break, {}});
   bool has_loras = false;
   apply_pairs(base, pairs, has_loras);
+  dedupe_loras(base.loras, base.auto_preset_lora_count, false);
   return base;
+}
+
+Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options base, bool allow_auto_preset,
+                               const std::filesystem::path& default_preset) {
+  std::size_t scan_from = 0;
+  bool has_reset = false;
+  for (std::size_t i = 0; i < pairs.size(); ++i) {
+    if (parse::split_pair(pairs[i], true).key == "reset") {
+      has_reset = true;
+      scan_from = i + 1;
+    }
+  }
+  bool has_preset_or_ckpt = (!has_reset && !base.checkpoint.empty());
+  bool has_active_upscaler = (!has_reset && base.upscaler.has_value());
+  for (std::size_t i = scan_from; i < pairs.size(); ++i) {
+    const auto [k, v, has_eq] = parse::split_pair(pairs[i], true);
+    if (k == "preset" || k == "checkpoint") has_preset_or_ckpt = true;
+    if (k == "upscaler" && has_eq) {
+      const std::string low = parse::ascii_lower(v);
+      has_active_upscaler = (low != "off" && low != "none" && !low.empty());
+    }
+  }
+  std::filesystem::path auto_preset;
+  if (allow_auto_preset && !has_preset_or_ckpt && !has_active_upscaler) {
+    if (!default_preset.empty()) {
+      std::error_code ec;
+      auto_preset = std::filesystem::is_regular_file(default_preset, ec)
+                        ? std::filesystem::weakly_canonical(default_preset, ec)
+                        : find_default_preset(default_preset);
+    } else {
+      auto_preset = find_default_preset(os::executable_dir());
+    }
+  }
+
+  Options parsed = std::move(base);
+  if ((!pairs.empty() || !auto_preset.empty()) && !parsed.history.empty())
+    parsed.history.push_back({OptionEvent::Kind::call_break, {}});
+  bool has_loras = false;
+  apply_pairs(parsed, pairs.subspan(0, scan_from), has_loras);
+  if (!auto_preset.empty()) apply_preset(parsed, parse::utf8_from_path(auto_preset), has_loras, true);
+  apply_pairs(parsed, pairs.subspan(scan_from), has_loras);
+  dedupe_loras(parsed.loras, parsed.auto_preset_lora_count, false);
+  apply_env_defaults(parsed);
+  return parsed;
+}
+
+UpscalerSpec parse_upscaler_spec(std::string_view key, std::string_view value) {
+  if (value.empty()) fail(key, value, "wanted <name|path|off>[:x<scale>][:vae=<path>][:<k>=<v>...]");
+
+  const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
+  if (tokens.empty() || tokens[0].empty()) fail(key, value, "missing upscaler checkpoint before ':'");
+
+  UpscalerSpec spec;
+  spec.checkpoint = parse::path_from_utf8(tokens[0]);
+
+  for (std::size_t i = 1; i < tokens.size(); ++i) {
+    const std::string_view tok = tokens[i];
+    if (tok.empty()) fail(key, value, "empty modifier after ':'");
+    const std::size_t eq = tok.find('=');
+    if (eq == std::string_view::npos) {
+      if ((tok[0] == 'x' || tok[0] == 'X') && tok.size() > 1) {
+        if (spec.scale) fail(key, value, "duplicate scale modifier");
+        spec.scale = positive<float>(key, value, tok.substr(1));
+        continue;
+      }
+      fail(key, value, "unknown modifier '" + std::string(tok) + "' (expected :x<scale> or :<key>=<value>)");
+    }
+    if (eq == 0 || eq + 1 == tok.size())
+      fail(key, value, "modifier '" + std::string(tok) + "' must have non-empty key and value");
+    std::string mk = ascii_lower(tok.substr(0, eq));
+    std::replace(mk.begin(), mk.end(), '_', '-');
+    const std::string_view mv = tok.substr(eq + 1);
+    if (mk == "vae") {
+      if (!spec.vae.empty()) fail(key, value, "duplicate vae modifier");
+      spec.vae = parse::path_from_utf8(mv);
+    } else {
+      for (const auto& [ek, _] : spec.params)
+        if (ek == mk) fail(key, value, "duplicate '" + mk + "' modifier");
+      spec.params.emplace_back(std::move(mk), std::string(mv));
+    }
+  }
+  return spec;
+}
+
+ControlSpec parse_control_spec(std::string_view key, std::string_view value) {
+  const std::size_t sep = value.find_last_of("/\\");
+  std::size_t base_begin = (sep == std::string_view::npos) ? 0 : sep + 1;
+  if (base_begin == 0 && parse::has_drive_prefix(value)) base_begin = 2;
+  const std::vector<std::string_view> tail = split(value.substr(base_begin), ':');
+  if (tail.empty() || tail[0].empty() || tail.size() > 4) fail(key, value, "wanted file[:strength[:start[:end]]]");
+  ControlSpec spec{.path = parse::path_from_utf8(value.substr(0, base_begin + tail[0].size()))};
+  float* fields[3] = {&spec.schedule.strength, &spec.schedule.start, &spec.schedule.end};
+  for (std::size_t i = 1; i < tail.size(); ++i)
+    if (!tail[i].empty()) *fields[i - 1] = number<float>(key, value, tail[i]);
+  validate_control_schedule(spec.schedule);
+  return spec;
+}
+
+void validate_control(const Options& opts, const ModelSpec& spec, bool require_media) {
+  const bool has_net = !opts.controlnet.empty();
+  const bool has_media = !opts.control.empty();
+  if (!has_net && !has_media) return;
+  if (!spec.supports_controlnet) {
+    const std::string family = (spec.family && *spec.family) ? std::string(spec.family) : std::string("this model");
+    throw ValidationError("controlnet: " + family + " does not support --controlnet / --control",
+                          has_net ? "controlnet" : "control");
+  }
+  if (!has_net) throw ValidationError("controlnet: --control needs --controlnet <file>", "controlnet");
+  validate_control_schedule(opts.controlnet.schedule);
+  if (require_media && !has_media)
+    throw ValidationError("controlnet: --controlnet needs --control <image|video>", "control");
 }
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts) {

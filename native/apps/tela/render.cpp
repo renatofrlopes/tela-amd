@@ -58,6 +58,61 @@ bool is_off_token(std::string_view s) {
   return low.empty() || low == "none" || low == "off";
 }
 
+bool is_latent_output_ext(const fs::path& path) {
+  return !path.empty() && ascii_lower(path.extension().string()) == ".safetensors";
+}
+
+bool is_inactive_latent_only_val(std::string_view v) {
+  const std::string low = ascii_lower(parse::trim(v));
+  return low.empty() || low == "0" || low == "off" || low == "none" || low == "false";
+}
+
+std::string active_latent_only_key(std::span<const std::string> opts) {
+  std::vector<std::pair<std::string, std::string>> last;
+  for (const std::string& o : opts) {
+    const auto [k, v, has_eq] = parse::split_pair(o, true);
+    const engine::OptionDef* def = find_known_option(k);
+    if (!def || def->role != engine::OptionRole::latent_only) continue;
+    const std::string val = has_eq ? std::string(v) : std::string("1");
+    auto it = std::find_if(last.begin(), last.end(), [&](const auto& p) { return p.first == k; });
+    if (it != last.end()) it->second = val;
+    else last.emplace_back(k, val);
+  }
+  for (const auto& [k, v] : last)
+    if (!is_inactive_latent_only_val(v)) return k;
+  return {};
+}
+
+bool is_decode_disabled(std::span<const std::string> opts) {
+  const std::string v = find_option_value(opts, "decode");
+  return !v.empty() && is_inactive_latent_only_val(v);
+}
+
+void write_latent_output(const h3_engine* eng, const h3_outputs& out, const h3_output_spec& spec,
+                         const fs::path& dst) {
+  if (!out.latent || out.latent_floats == 0 || spec.latent_c <= 0 || spec.latent_t <= 0 || spec.latent_h <= 0 ||
+      spec.latent_w <= 0)
+    throw std::runtime_error("render produced no latent tensor for " + parse::utf8_from_path(dst));
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  tensors.emplace_back(
+      "video", TensorView{Dtype::f32, {spec.latent_c, spec.latent_t, spec.latent_h, spec.latent_w},
+                          reinterpret_cast<const std::byte*>(out.latent), out.latent_floats * sizeof(float)});
+  const float* audio_data = nullptr;
+  std::size_t audio_floats = 0;
+  int audio_shape[4]{};
+  int audio_ndim = 0;
+  if (h3_get_audio_latent(eng, &audio_data, &audio_floats, audio_shape, &audio_ndim) == 0 && audio_data != nullptr &&
+      audio_floats > 0 && audio_ndim > 0) {
+    std::vector<std::int64_t> ashape(audio_shape, audio_shape + audio_ndim);
+    tensors.emplace_back("audio", TensorView{Dtype::f32, std::move(ashape),
+                                             reinterpret_cast<const std::byte*>(audio_data),
+                                             audio_floats * sizeof(float)});
+  }
+  std::vector<std::pair<std::string, std::string>> meta = {{"format", "tela_av_latent_v1"}};
+  if (spec.family && *spec.family) meta.emplace_back("family", spec.family);
+  write_safetensors(dst, tensors, meta);
+}
+
 struct ShotFrames {
   std::string first = "off";
   std::string last = "off";
@@ -119,7 +174,7 @@ RenderCli parse_args(const std::vector<std::string>& args) {
     std::string norm = ascii_lower(key);
     std::replace(norm.begin(), norm.end(), '_', '-');
 
-    if (norm == "ref") {
+    if (norm == "ref" || norm == "input") {
       const std::string val = cur.need(key, eq);
       cli.spec.refs.push_back(val);
       cli.refs.add(val);
@@ -141,11 +196,18 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       cli.spec.refs.push_back(val);
       cli.refs.sheets.push_back({val, 0.0, 0});
     } else if (norm == "audio") {
-      const std::string val = cur.need(key, eq);
-      if (is_audio_mode_word(val)) apply_spec_field(cli.spec, "audio", ascii_lower(val), SpecPolicy::local_fs);
-      else {
-        cli.spec.refs.push_back(val);
-        cli.refs.audios.push_back(val);
+      try {
+        const AudioSpec parsed = parse_audio_spec(cur.need(key, eq));
+        if (parsed.is_mode) {
+          apply_spec_field(cli.spec, "audio", parsed.option_value, SpecPolicy::local_fs);
+        } else {
+          cli.spec.refs.push_back(parsed.path);
+          cli.refs.audios.push_back(parsed.path);
+          if (!parsed.option_value.empty())
+            apply_spec_field(cli.spec, "audio", parsed.option_value, SpecPolicy::local_fs);
+        }
+      } catch (const std::exception& e) {
+        usage(e.what());
       }
     } else if (norm == "output") {
       cli.output = cur.need(key, eq);
@@ -263,13 +325,59 @@ void validate_shot_media_upfront(const std::vector<ShotEntry>& shots) {
   }
 }
 
+struct ProbedCliTarget {
+  engine::Options parsed;
+  fs::path checkpoint;
+  std::optional<engine::ProbedModel> probed;
+  bool standalone_upscaler = false;
+};
+
+ProbedCliTarget probe_cli_target(const std::vector<std::string>& options) {
+  ProbedCliTarget out;
+  std::vector<std::string_view> views;
+  views.reserve(options.size());
+  for (const std::string& o : options) views.emplace_back(o);
+  try {
+    out.parsed = engine::parse_with_auto_preset(views);
+  } catch (...) {
+    return out;
+  }
+  const auto roots = parse::model_search_roots(out.parsed.has_explicit_models ? out.parsed.models : fs::path{});
+  if (!out.parsed.checkpoint.empty()) {
+    out.checkpoint = out.parsed.checkpoint;
+    try {
+      out.checkpoint = parse::resolve_model(out.checkpoint, "diffusion_models", roots, "checkpoint", true, false);
+    } catch (...) {}
+  } else if (out.parsed.upscaler) {
+    out.standalone_upscaler = true;
+    try {
+      out.checkpoint = engine::resolve_upscaler_path(out.parsed.upscaler->checkpoint, roots, false);
+    } catch (...) {}
+  } else {
+    for (const engine::Family& f : engine::families()) {
+      if (f.find_default_ckpt) {
+        if (const fs::path cand = f.find_default_ckpt(roots, false); !cand.empty()) {
+          out.checkpoint = cand;
+          break;
+        }
+      }
+    }
+  }
+  if (!out.checkpoint.empty()) out.probed = probe_cached(out.checkpoint);
+  return out;
+}
+
 void run_dry_run(const RenderCli& cli) {
+  const ProbedCliTarget target = probe_cli_target(cli.spec.options);
+  const bool need_prompt = target.probed ? target.probed->spec.requires_prompt : !target.standalone_upscaler;
+
   std::vector<ShotEntry> shots;
   if (!cli.shots.empty()) {
     shots = load_shots_json(cli.shots);
     validate_shot_media_upfront(shots);
   } else if (cli.request.empty()) {
-    if (!cli.has_prompt || cli.spec.prompt.empty()) usage("--prompt is missing");
+    if (need_prompt && (!cli.has_prompt || cli.spec.prompt.empty()) && !has_prompt_source(cli.spec.options))
+      usage("--prompt is missing");
     for (const fs::path& g : cli.batch_guides) engine::check_file(g, "guide");
     validate_local_media_inputs(cli.spec);
   } else {
@@ -279,26 +387,10 @@ void run_dry_run(const RenderCli& cli) {
   std::vector<std::string_view> views;
   views.reserve(cli.spec.options.size());
   for (const std::string& o : cli.spec.options) views.emplace_back(o);
-  engine::Options parsed = engine::parse(views);
-  engine::apply_env_defaults(parsed);
+  engine::Options parsed = engine::parse_with_auto_preset(views);
 
-  const auto roots = parse::model_search_roots(parsed.has_explicit_models ? parsed.models : fs::path{});
-  fs::path resolved_ckpt = parsed.checkpoint;
-  if (!resolved_ckpt.empty()) {
-    try {
-      resolved_ckpt = parse::resolve_model(resolved_ckpt, "diffusion_models", roots, "checkpoint");
-    } catch (...) {}
-  } else {
-    for (const engine::Family& f : engine::families()) {
-      if (f.find_default_ckpt) {
-        if (const fs::path cand = f.find_default_ckpt(roots, false); !cand.empty()) {
-          resolved_ckpt = cand;
-          break;
-        }
-      }
-    }
-  }
-  const auto probed = resolved_ckpt.empty() ? std::nullopt : probe_cached(resolved_ckpt);
+  const fs::path& resolved_ckpt = target.checkpoint;
+  const auto& probed = target.probed;
   if (probed && probed->family && probed->family->validate) {
     engine::Options check_opts = parsed;
     check_opts.checkpoint = resolved_ckpt;
@@ -309,6 +401,8 @@ void run_dry_run(const RenderCli& cli) {
   nlohmann::json plan = {
       {"dry_run", true},
       {"version", H3_VERSION},
+      {"preset", parse::utf8_from_path(parsed.preset)},
+      {"preset_auto", parsed.is_auto_preset},
       {"checkpoint", resolved_ckpt.string()},
       {"family", probed && probed->family ? std::string(probed->family->name) : std::string{}},
       {"format", checkpoint_format_label(resolved_ckpt.filename().string())},
@@ -327,6 +421,26 @@ void run_dry_run(const RenderCli& cli) {
       {"output", cli.output.string()},
       {"shots_count", shots.size()},
   };
+
+  // #242: echo the parsed per-shot text so a dry run can prove that non-ASCII
+  // prompts survived CLI parsing byte-for-byte. Before the path_from_utf8()
+  // probe fix, hosts whose ANSI code page cannot represent the prompt bytes
+  // threw while probing for a file path (Win32 error 1113 on zh-CN ACP=936).
+  if (!shots.empty()) {
+    nlohmann::json shot_plans = nlohmann::json::array();
+    for (const ShotEntry& shot : shots) {
+      nlohmann::json item = {
+          {"prompt", shot.spec.prompt},
+          {"frames", resolve_frames_for_fps(shot.spec, dry_fps)},
+      };
+      if (shot.spec.seconds) item["seconds"] = *shot.spec.seconds;
+      if (shot.has_seed) item["seed"] = shot.spec.seed;
+      if (shot.has_cfg) item["cfg"] = shot.spec.cfg;
+      if (shot.chain) item["chain"] = *shot.chain;
+      shot_plans.push_back(std::move(item));
+    }
+    plan["shots"] = std::move(shot_plans);
+  }
   const std::string out = plan.dump(2) + "\n";
   std::fwrite(out.data(), 1, out.size(), stdout);
 }
@@ -435,11 +549,11 @@ std::string asset_stem(std::string_view spec) {
   const std::size_t sep = spec.find_last_of("/\\");
   const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;
   const std::size_t colon = spec.find(':', base_start);
-  return fs::path(spec.substr(0, colon)).stem().string();
+  return parse::utf8_from_path(parse::path_from_utf8(spec.substr(0, colon)).stem());
 }
 
 void run_request(const RenderCli& cli) {
-  const Safetensors request(cli.request);
+  const Safetensors request(parse::path_from_utf8(cli.request));
   const auto scalar = [&](const char* name) { return *reinterpret_cast<const std::int32_t*>(request.at(name).data); };
   std::unique_ptr<PreviewHud> open_hud;
   if (is_preview_enabled(requested_preview_mode(cli.spec.options), 2))
@@ -464,7 +578,11 @@ void run_request(const RenderCli& cli) {
 }
 
 void run_clips(const RenderCli& cli) {
-  if (!cli.has_prompt || cli.spec.prompt.empty()) usage("--prompt is missing");
+  const ProbedCliTarget pre_target = probe_cli_target(cli.spec.options);
+  const auto& pre_probed = pre_target.probed;
+  const bool need_prompt = pre_probed ? pre_probed->spec.requires_prompt : !pre_target.standalone_upscaler;
+  if (need_prompt && (!cli.has_prompt || cli.spec.prompt.empty()) && !has_prompt_source(cli.spec.options))
+    usage("--prompt is missing");
   for (const fs::path& g : cli.batch_guides) engine::check_file(g, "guide");
   validate_local_media_inputs(cli.spec);
 
@@ -478,14 +596,25 @@ void run_clips(const RenderCli& cli) {
   const bool is_batch = !cli.batch_guides.empty();
   const std::size_t run_count = is_batch ? cli.batch_guides.size() : 1;
   const bool is_image_out = !cli.output.empty() && is_image_output_ext(cli.output);
+  const bool is_latent_out = is_latent_output_ext(cli.output);
+  if (const std::string lkey = active_latent_only_key(cli.spec.options); !lkey.empty() && !is_latent_out)
+    throw std::runtime_error("--" + lkey + " outputs latents and requires -o <path.safetensors>");
+  if (is_decode_disabled(cli.spec.options) && !is_latent_out)
+    throw std::runtime_error("--decode=off outputs latents and requires -o <path.safetensors>");
+  const bool is_upscaler = pre_target.standalone_upscaler || (pre_probed && pre_probed->spec.is_upscaler);
+  const bool image_only_model = pre_probed && !pre_probed->spec.supports_video;
+  const bool upscaler_image_in = is_upscaler && cli.refs.guides.empty() && !is_batch && !cli.refs.sheets.empty();
   if (is_image_out && (!cli.refs.guides.empty() || is_batch))
     throw std::runtime_error("video --ref/--guide requires --frames >= 5 (image output " + cli.output.string() +
                              " is not allowed; use an .mp4 output)");
-  const int est_frames =
-      (cli.spec.frames == 0 && !cli.spec.seconds && is_image_out) ? 1 : resolve_frames_for_fps(cli.spec, 24.0);
+  const int est_frames = (cli.spec.frames == 0 && !cli.spec.seconds &&
+                          (is_image_out || image_only_model || upscaler_image_in))
+                             ? 1
+                             : resolve_frames_for_fps(cli.spec, 24.0);
   if (is_image_out && est_frames > 1)
     throw std::runtime_error("image output " + cli.output.string() + " requires --frames 1");
   const int max_clip_frames = cli.spec.frames > 0 ? cli.spec.frames + 32 : 0;
+  const double clip_target_fps = is_upscaler ? 0.0 : 24.0;
 
   const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
   const output_name::Spec out_spec{cli.output, eff_name, {}, is_batch, output_name::overwrite_enabled()};
@@ -509,13 +638,14 @@ void run_clips(const RenderCli& cli) {
 
   RefBundle init_refs = cli.refs;
   if (is_batch) init_refs.guides = {{cli.batch_guides[0], 0.0, 0}};
-  std::future<LoadedRefs> init_fut = std::async(std::launch::async, [init_refs, max_clip_frames] {
-    return load_refs(init_refs, max_clip_frames);
+  std::future<LoadedRefs> init_fut = std::async(std::launch::async, [init_refs, max_clip_frames, clip_target_fps] {
+    return load_refs(init_refs, max_clip_frames, clip_target_fps);
   });
 
   std::vector<std::string> engine_options = cli.spec.options;
   if (run_count == 1 && !has_option_key(engine_options, "one-shot") && !has_option_key(engine_options, "oneshot"))
     engine_options.push_back("one-shot=on");
+  if (is_latent_out && !has_option_key(engine_options, "decode")) engine_options.push_back("decode=off");
 
   std::unique_ptr<PreviewHud> open_hud;
   if (is_preview_enabled(requested_preview_mode(engine_options), 2))
@@ -527,8 +657,10 @@ void run_clips(const RenderCli& cli) {
   h3_output_spec init_spec{};
   h3_get_output_spec(engine.handle, &init_spec);
   const double model_fps = init_spec.fps > 0.f ? double(init_spec.fps) : 24.0;
-  const int eff_frames =
-      (cli.spec.frames == 0 && !cli.spec.seconds && is_image_out) ? 1 : resolve_frames_for_fps(cli.spec, model_fps);
+  const int eff_frames = (cli.spec.frames == 0 && !cli.spec.seconds &&
+                          (is_image_out || image_only_model || upscaler_image_in))
+                             ? 1
+                             : resolve_frames_for_fps(cli.spec, model_fps);
   if (is_image_out && eff_frames > 1)
     throw std::runtime_error("image output " + cli.output.string() + " requires --frames 1");
 
@@ -544,8 +676,8 @@ void run_clips(const RenderCli& cli) {
       else run_clips_vec.push_back(next_clip_fut.get());
       if (is_batch && i + 1 < cli.batch_guides.size()) {
         const fs::path next_guide = cli.batch_guides[i + 1];
-        next_clip_fut = std::async(std::launch::async, [next_guide, max_clip_frames] {
-          return engine::read_clip(next_guide, max_clip_frames);
+        next_clip_fut = std::async(std::launch::async, [next_guide, max_clip_frames, clip_target_fps] {
+          return engine::read_clip(next_guide, max_clip_frames, clip_target_fps);
         });
       }
       const std::vector<h3_video> guide_views =
@@ -561,19 +693,28 @@ void run_clips(const RenderCli& cli) {
       h3_get_output_spec(engine.handle, &out_meta);
       const double fps = out_meta.fps > 0.f ? double(out_meta.fps) : 24.0;
       flush_write();
-      const output_name::Fields post_fields = make_fields(i, meta, out.width, out.height, out.frame_count);
+      const output_name::Fields post_fields =
+          is_latent_out ? pre_fields : make_fields(i, meta, out.width, out.height, out.frame_count);
       auto reserved = std::make_shared<output_name::ReservedPath>(output_name::reserve(out_spec, post_fields));
       const fs::path dst = reserved->path();
-      if (i + 1 < run_count) {
-        auto owned = std::make_shared<OwnedOutput>(copy_output(out));
-        const engine::VideoEncodeOptions encode = cli.spec.video_encode;
-        pending_write = std::async(std::launch::async, [owned, reserved, encode, fps] {
-          write_output_media(owned->view(), reserved->path(), encode, fps);
-          reserved->commit();
-        });
-      } else {
-        write_output_media(out, dst, cli.spec.video_encode, fps);
+      if (is_latent_out) {
+        write_latent_output(engine.handle, out, out_meta, dst);
         reserved->commit();
+      } else {
+        if (!out.frames && out.latent)
+          throw std::runtime_error(
+              "render produced latents without decoded frames; pass -o <path.safetensors> or remove --decode=off");
+        if (i + 1 < run_count) {
+          auto owned = std::make_shared<OwnedOutput>(copy_output(out));
+          const engine::VideoEncodeOptions encode = cli.spec.video_encode;
+          pending_write = std::async(std::launch::async, [owned, reserved, encode, fps] {
+            write_output_media(owned->view(), reserved->path(), encode, fps);
+            reserved->commit();
+          });
+        } else {
+          write_output_media(out, dst, cli.spec.video_encode, fps);
+          reserved->commit();
+        }
       }
       if (!had_preview) {
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -598,6 +739,12 @@ void run_clips(const RenderCli& cli) {
 void run_shots(const RenderCli& cli) {
   if (!cli.batch_guides.empty()) throw std::runtime_error("--shots cannot be combined with --guides");
   if (cli.has_prompt) throw std::runtime_error("--shots cannot be combined with --prompt");
+  if (is_latent_output_ext(cli.output))
+    throw std::runtime_error("--shots cannot be combined with .safetensors latent output");
+  if (const std::string lkey = active_latent_only_key(cli.spec.options); !lkey.empty())
+    throw std::runtime_error("--shots cannot be combined with --" + lkey);
+  if (is_decode_disabled(cli.spec.options))
+    throw std::runtime_error("--shots cannot be combined with --decode=off");
   check_refs_exist(cli.refs);
   validate_local_media_inputs(cli.spec);
 
@@ -610,6 +757,10 @@ void run_shots(const RenderCli& cli) {
   for (std::size_t i = 0; i < shots.size(); ++i) {
     const ShotEntry& sh = shots[i];
     const std::string tag = "--shots: shot " + std::to_string(i + 1) + ": ";
+    if (const std::string lkey = active_latent_only_key(sh.spec.options); !lkey.empty())
+      throw std::runtime_error(tag + "cannot use --" + lkey + " in --shots");
+    if (is_decode_disabled(sh.spec.options))
+      throw std::runtime_error(tag + "cannot use --decode=off in --shots");
     const RefBundle& eff_refs = sh.has_refs ? sh.refs : cli.refs;
     check_refs_exist(eff_refs, tag);
     check_audio_ref_mode(eff_refs.audios.size(), cli.spec.options);
@@ -655,6 +806,7 @@ void run_shots(const RenderCli& cli) {
   std::vector<fs::path> shot_mp4s;
   shot_mp4s.reserve(shots.size());
   fs::path prev_last_frame;
+  const int req_w = cli.spec.width, req_h = cli.spec.height;
   int final_w = cli.spec.width, final_h = cli.spec.height, total_frames = 0;
 
   for (std::size_t i = 0; i < shots.size(); ++i) {
@@ -676,7 +828,7 @@ void run_shots(const RenderCli& cli) {
     const float cfg = sh.has_cfg ? sh.spec.cfg : cli.spec.cfg;
     const std::string& pneg = sh.spec.prompt_neg.empty() ? cli.spec.prompt_neg : sh.spec.prompt_neg;
     const h3_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, sh.spec.prompt,
-                                          final_w, final_h, eff_frames, seed, pneg, cfg);
+                                          req_w, req_h, eff_frames, seed, pneg, cfg);
     bool had_preview = false;
     const std::string label = "shot_" + std::to_string(i + 1) + "_" + std::to_string(shots.size());
     const h3_outputs out = render_with_hud(engine, inputs, label, cli.preview_scale, detach, had_preview);

@@ -154,7 +154,7 @@ void test_policy_prefixes_and_guards() {
   }
   for (auto [name, want] : std::array<std::pair<std::string_view, bool>, 4>{{
            {"proj_out.basis_proj.lora_A.weight", true}, {"base_model.model.audio_proj_out.basis_proj.lora_up.weight", true},
-           {"proj_out.basis_proj.junk.lora_A.weight", false}, {"proj_out.basis_proj.lora_A.real.weight", false}}})
+           {"proj_out.basis_proj.junk.lora_A.weight", false}, {"proj_out.basis_proj.lora_A.real.weight", true}}})
     require(model::is_h3_basis_tensor(name) == want, std::string(name));
 
   for (auto [tag, pfx, kohya] : std::array<std::tuple<std::string, std::string, bool>, 5>{{
@@ -172,12 +172,15 @@ void test_policy_prefixes_and_guards() {
   }
 
   for (const auto& [file, tensors, needle] : std::vector<std::tuple<const char*, std::vector<TensorRec>, const char*>>{
-           {"peft_basis.safetensors", {{"proj_out.basis_proj.lora_A.real.weight", {8, model::hidden}}}, "convert_anyflow2.py"},
-           {"peft_blk.safetensors", {{"transformer_blocks.0.attn.to_q.lora_A.real.weight", {8, model::hidden}}}, "convert_anyflow2.py"},
+           {"peft_blk.safetensors", {{"transformer_blocks.0.attn.to_q.lora_A.real.weight", {8, model::hidden}}}, "incomplete LoRA pair"},
            {"bogus.safetensors", {{"proj_out.basis_proj.junk.lora_A.weight", {8, model::hidden}},
-                                  {"proj_out.basis_proj.junk.lora_B.weight", {model::video_in, 8}}}, "names no linear"}}) {
+                                  {"proj_out.basis_proj.junk.lora_B.weight", {model::video_in, 8}}}, "0 adapter tensors matched"}}) {
     const fs::path p = write_mock_st(tmp.dir / file, tensors);
     require(fails([&] { (void)lora::open(std::array{lora::File{p, 1.f}}, linears, pol); }, needle), file);
+  }
+  {
+    const fs::path p = write_mock_st(tmp.dir / "peft_basis.safetensors", {{"proj_out.basis_proj.lora_A.real.weight", {8, model::hidden}}});
+    require(fails([&] { basis::validate_streams(Safetensors(p), p, model::basis_streams(false), 1.f); }, "no matching up weight"), "peft_basis");
   }
   const fs::path orphan = write_mock_st(tmp.dir / "orphan.safetensors", {{"proj_out.basis_proj.lora_B.weight", {4 * model::video_in, 8}}});
   require(fails([&] { basis::validate_streams(Safetensors(orphan), orphan, model::basis_streams(false), 1.f); }, "orphaned"), "orphan");
@@ -218,28 +221,22 @@ void test_defaults_and_auto_preset() {
               o2.pack.sampler == model::Sampler::lcm && o2.cfg_scale == 3.f, "explicit preserved");
 
   const std::string preset_arg = "preset=" + def_preset.string();
-  const std::string_view psv(preset_arg);
-  auto sim_auto = [&](std::vector<std::string_view> head, std::vector<std::string_view> tail) {
-    engine::Options p;
-    bool has_loras = false;
-    engine::apply_pairs(p, head, has_loras);
-    engine::apply_pairs(p, std::span(&psv, 1), has_loras);
-    p.auto_preset_lora_count = p.loras.size();
-    p.auto_preset_extra_count = p.extra.size();
-    engine::apply_pairs(p, tail, has_loras);
-    return model::parse(p);
+  auto parse_auto = [&](std::vector<std::string_view> pairs) {
+    return model::parse(engine::parse_with_auto_preset(pairs, {}, true, def_preset));
   };
-  model::Options m1 = sim_auto({}, {"lora=style.safetensors:0.5", "lora=anyflow2.safetensors:1.0"});
-  require(m1.auto_preset_lora_count == 1 && m1.loras.size() == 3 && !m1.has_explicit_knots &&
+  model::Options m1 = parse_auto({"lora=style.safetensors:0.5", "lora=anyflow2.safetensors:1.0"});
+  require(m1.auto_preset_lora_count == 1 && m1.loras.size() == 3 && !m1.has_explicit_knots && m1.is_auto_preset &&
+              engine::preset_label(m1) == "default.txt (auto)" &&
               m1.loras[0].path == "pika.safetensors" && m1.loras[1].path == "style.safetensors" &&
               m1.loras[2].path == "anyflow2.safetensors" && is_af(model::apply_head_defaults(m1, af, true)) &&
               m1.pack.knots.size() == 5, "auto default.txt + style + anyflow2");
-  model::Options m2 = sim_auto({}, {"lora=none", "lora=anyflow2.safetensors:1.0"});
+  model::Options m2 = parse_auto({"lora=none", "lora=anyflow2.safetensors:1.0"});
   require(m2.auto_preset_lora_count == 0 && m2.loras.size() == 1 && m2.loras[0].path == "anyflow2.safetensors", "lora=none");
-  model::Options m3 = sim_auto({"lora=old.safetensors", "reset=on"}, {"lora=anyflow2.safetensors:1.0"});
+  model::Options m3 = parse_auto({"lora=old.safetensors", "reset=on", "lora=anyflow2.safetensors:1.0"});
   require(m3.auto_preset_lora_count == 1 && m3.loras.size() == 2 && m3.loras[1].path == "anyflow2.safetensors", "reset=on");
   const model::Options ep = model::parse(engine::parse(std::vector<std::string_view>{preset_arg, "lora=anyflow2.safetensors:1.0"}));
-  require(ep.auto_preset_lora_count == 0 && ep.has_explicit_knots && ep.pack.knots.size() == 7, "explicit preset");
+  require(ep.auto_preset_lora_count == 0 && ep.has_explicit_knots && !ep.is_auto_preset &&
+              engine::preset_label(ep) == "default.txt" && ep.pack.knots.size() == 7, "explicit preset");
 }
 
 void test_export_round_trip() {
@@ -258,8 +255,8 @@ void test_export_round_trip() {
   const basis::Meta m = basis::parse_meta(rt, dst);
   basis::validate_streams(rt, dst, streams, 1.f);
   require(m.kind == basis::Kind::triangular && near(m.final_step_scale, 0.6f) && m.default_steps == 4 &&
-              near(lora::resolve_scale(rt, dst, "model.diffusion_model.proj_out.basis_proj", 8, 1.f), 0.75f) &&
-              near(lora::resolve_scale(rt, dst, "model.diffusion_model.audio_proj_out.basis_proj", 8, 1.f), 0.75f) &&
+              near(lora::resolve_scale(rt, dst, "model.diffusion_model.proj_out.basis_proj", "", 8, 1.f), 0.75f) &&
+              near(lora::resolve_scale(rt, dst, "model.diffusion_model.audio_proj_out.basis_proj", "", 8, 1.f), 0.75f) &&
               basis::prepare_export(src_st, src, std::span(streams).subspan(0, 1), 1.f, "model.diffusion_model.").specs.size() == 2,
           "export round-trip");
 }

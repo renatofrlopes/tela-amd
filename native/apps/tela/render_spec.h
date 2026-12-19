@@ -51,11 +51,19 @@ struct RenderSpec {
 };
 
 struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };
+// Ref short-edge cap.
+inline constexpr int k_ref_max_short_edge = 2048;
 struct MediaRef { std::filesystem::path path; double mp = 0.0; std::uint64_t window_mask = 0; };
-using SheetRef = MediaRef;
+struct SheetRef { std::filesystem::path path; double mp = 0.0; std::uint64_t window_mask = 0; int short_edge = 0; };
 using GuideRef = MediaRef;
 enum class RefKind : std::uint8_t { image, video, audio };
-struct ParsedRef { RefKind kind = RefKind::image; std::filesystem::path path; double mp = 0.0; std::uint64_t window_mask = 0; };
+struct ParsedRef {
+  RefKind kind = RefKind::image;
+  std::filesystem::path path;
+  double mp = 0.0;
+  std::uint64_t window_mask = 0;
+  int short_edge = 0;
+};
 
 struct RefBundle {
   std::vector<GuideRef> guides;
@@ -107,7 +115,7 @@ struct MediaResolver {
   std::atomic<std::uint64_t>* seq = nullptr;
   bool allow_local_paths = false;
 
-  std::string resolve_prompt(std::string_view param, std::string_view value) const;
+  std::string resolve_prompt(std::string_view param, std::string_view value, bool strict_at_reject = false) const;
   std::string resolve_media(std::string_view param, std::string_view value, std::string_view fallback_ext = ".png") const;
   std::string materialize_upload(std::string_view param, std::string_view bytes, std::string_view filename,
                                  std::string_view content_type, std::string_view fallback_ext = ".png") const;
@@ -116,6 +124,7 @@ struct MediaResolver {
 struct ServeOptionPolicy {
   std::vector<std::string> global_options, startup_family_options, default_preset_options;
   std::string startup_checkpoint, startup_family;
+  bool startup_is_upscaler = false;
 };
 
 namespace base64 {
@@ -138,16 +147,21 @@ inline bool read_integer(std::string_view text, T& out) {
 
 std::uint64_t random_seed();
 std::int64_t unix_now() noexcept;
-inline std::filesystem::path path_from_utf8(std::string_view s) {
-  return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(s.data()), s.size()));
-}
+using parse::path_from_utf8;
+struct AudioSpec {
+  bool is_mode = false;
+  std::string path;
+  std::string option_value;
+};
+
 bool is_audio_mode_word(std::string_view value);
+AudioSpec parse_audio_spec(std::string_view raw);
 std::optional<SizeSpec> parse_size(std::string_view text);
 std::optional<RefKind> classify_media_ext(std::string_view ext) noexcept;
 ParsedRef parse_ref_spec(const std::string& spec);
 void apply_size_spec(const std::string& value, int& width, int& height, std::vector<std::string>& options,
                      const char* label = "--size");
-std::string resolve_prompt_text(const std::string& value);
+std::string resolve_prompt_text(const std::string& value, std::string_view param = "prompt");
 bool is_image_output_ext(const std::filesystem::path& path);
 bool serves_preloaded_codecs(const std::vector<std::string>& engine_options);
 void write_output_media(const h3_outputs& outputs, const std::filesystem::path& path,
@@ -160,13 +174,14 @@ h3_inputs build_inputs(const std::vector<h3_video>& guides, const std::vector<h3
                        const std::vector<h3_audio_ref>& audios, const std::string& prompt, int width, int height,
                        int frames, std::uint64_t seed, const std::string& prompt_neg = {}, float cfg_scale = 0.0f);
 RefBundle parse_refs(const std::vector<std::string>& refs);
-LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames);
-LoadedRefs load_render_refs(const RefBundle& refs, int frames);
+LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_target_fps = 24.0);
+LoadedRefs load_render_refs(const RefBundle& refs, int frames, double clip_target_fps = 24.0);
 void check_audio_ref_mode(std::size_t audio_ref_count, std::span<const std::string> opts);
 void check_refs_exist(const RefBundle& refs, const std::string& prefix = {});
 
 const engine::OptionDef* find_known_option(std::string_view normalized_key, const engine::Family* family = nullptr) noexcept;
 const engine::OptionDef* find_known_role(engine::OptionRole role, const engine::Family* family = nullptr) noexcept;
+bool has_prompt_source(std::span<const std::string> opts, const engine::Family* family = nullptr) noexcept;
 bool has_option_key(std::span<const std::string> opts, std::string_view key);
 std::string find_option_value(std::span<const std::string> opts, std::string_view key);
 
@@ -179,7 +194,8 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
                      bool require_prompt = true);
 void validate_spec_geometry(const RenderSpec& spec);
 void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* family = nullptr);
-void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family = nullptr);
+void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family = nullptr,
+                                const engine::ModelSpec* spec = nullptr);
 
 void partition_startup_options(std::span<const std::string> engine_options, ServeOptionPolicy& policy,
                                const std::filesystem::path& default_preset = {});

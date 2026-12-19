@@ -2,13 +2,17 @@
 
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "core/log.h"
 #include "core/os.h"
 
 #include <cuda_runtime.h>
 
+#include <array>
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -97,6 +101,52 @@ std::size_t usable_bytes(int device, std::size_t owned_bytes, std::size_t cap_by
   return usable_from_free(free_bytes, nvml_free_bytes, has_nvml_free, owned_bytes, cap_bytes, fixed_bytes);
 }
 
+std::size_t usable_bytes_or_fallback(int device, std::size_t owned_bytes, std::size_t cap_bytes,
+                                     std::size_t fixed_bytes) {
+  try {
+    return usable_bytes(device, owned_bytes, cap_bytes, fixed_bytes);
+  } catch (...) {
+    const std::size_t raw = cap_bytes > 0 ? sat_sub(cap_bytes, k_ctx_overhead_bytes) : (std::size_t(24) << 30);
+    static std::once_flag logged_once;
+    std::call_once(logged_once, [cap_bytes] {
+      log("[tela:perf]",
+          cap_bytes > 0 ? "event=vram_estimate_fallback reason=cudaMemGetInfo_failed impact=use_vram_budget"
+                        : "event=vram_estimate_fallback reason=cudaMemGetInfo_failed impact=assume_24gb");
+    });
+    return sat_sub(budget_from_raw(raw), fixed_bytes);
+  }
+}
+
+bool is_unified_memory(int device) noexcept {
+  static const bool has_driver = os::load_library(os::cuda_driver_library_name()) != nullptr;
+  if (!has_driver) return false;
+  int dev = device;
+  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    dev = 0;
+  }
+  if (dev < 0) return false;
+  static std::array<std::atomic<std::int8_t>, 64> cache{};
+  if (dev < static_cast<int>(cache.size())) {
+    const std::int8_t cached = cache[static_cast<std::size_t>(dev)].load(std::memory_order_acquire);
+    if (cached != 0) return cached == 2;
+  }
+  int integrated = 0;
+  if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  const bool result = (integrated != 0);
+  if (dev < static_cast<int>(cache.size())) {
+    cache[static_cast<std::size_t>(dev)].store(result ? 2 : 1, std::memory_order_release);
+  }
+  return result;
+}
+
+os::HostBudget probe_host_budget(int device) noexcept {
+  return os::probe_host_budget(!is_unified_memory(device));
+}
+
 int fit_resident(std::size_t avail_bytes, std::span<const std::size_t> block_bytes,
                  std::span<const std::size_t> extra_block_bytes) noexcept {
   return fit_prefix(avail_bytes, block_bytes, extra_block_bytes).first;
@@ -141,6 +191,20 @@ Pick pick(std::size_t budget_bytes, std::span<const std::size_t> block_bytes, st
   }
   if (best.index < 0 && has_infeasible) best.peak_bytes = min_infeasible;
   return best;
+}
+
+RingPlan pick_ring_plan(std::size_t avail_bytes, std::span<const std::size_t> layer_bytes,
+                        std::size_t ring_slot_bytes, double pcie_gbps, double block_compute_ms) noexcept {
+  const int n = static_cast<int>(layer_bytes.size());
+  if (n <= 0) return {0, 0};
+  const std::array<Option, 2> options = {{
+      {.ring_bytes = sat_add(ring_slot_bytes, ring_slot_bytes), .extra_ms = 0.0},
+      {.ring_bytes = ring_slot_bytes, .extra_ms = 50.0},
+  }};
+  const Pick chosen = pick(avail_bytes, layer_bytes, options, pcie_gbps, block_compute_ms);
+  if (chosen.index >= 0 && chosen.resident_blocks >= n) return {n, 0};
+  if (chosen.index >= 0) return {chosen.resident_blocks, chosen.index == 0 ? 2 : 1};
+  return {0, 1};
 }
 
 }

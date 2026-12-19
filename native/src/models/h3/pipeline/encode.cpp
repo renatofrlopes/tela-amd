@@ -4,6 +4,7 @@
 #include "core/os.h"
 #include "core/perf.h"
 #include "engine/media.h"
+#include "models/common/vram.h"
 #include "models/h3/codecopsd.h"
 #include "models/h3/pack.h"
 #include "models/h3/prompt_format.h"
@@ -35,17 +36,6 @@ struct EncodeContext {
   bool capture_saliency = false;
   std::string_view picture_label;
 };
-
-bool host_ram_tight_for(std::size_t next_stage_bytes) noexcept {
-  const os::HostMemInfo mem = os::host_mem_info();
-  const std::size_t avail = mem.effective_available_bytes();
-  const std::size_t headroom = os::host_pin_headroom_bytes();
-  if (mem.total_bytes > 0 && (next_stage_bytes > avail || headroom > avail - next_stage_bytes)) return true;
-  const std::size_t limit = os::host_pin_limit_bytes();
-  const std::size_t pinned = Pinned::total_pinned_bytes();
-  return limit < std::numeric_limits<std::size_t>::max() &&
-         (next_stage_bytes > limit || pinned > limit - next_stage_bytes);
-}
 
 struct ConditioningResult {
   const engine::Encoded* cached_encoded = nullptr;
@@ -339,42 +329,65 @@ std::vector<engine::Prompt> window_prompts(const model::Options& opts, model::Mo
   return win_prompts;
 }
 
-void pack_request(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
-                  const ConditioningResult& cond, std::size_t eff_budget_bytes, cudaStream_t stream, RenderState& s,
-                  engine::RenderResult& out) {
+void encode_control(const model::Options& opts, model::Model& model, engine::Codecs& codecs, RenderState& s,
+                    cudaStream_t stream, engine::RenderResult& out) {
+  if (opts.controlnet.empty()) return;
+  if (opts.control.empty())
+    throw engine::ValidationError("controlnet: --controlnet needs --control <image|video>", "control");
+  const auto c0 = Clock::now();
+  const engine::Geometry& g = s.geometry;
+  const engine::ControlFrames cf = engine::load_control_frames(opts.control, g.frames, g.width, g.height);
+  ensure_vram(model, opts.device, opts.vram_budget_bytes, stream,
+              codecs.canvas_encode_scratch_bytes(g.frames, g.height, g.width), std::size_t(512) << 20);
+  s.control_latent = codecs.encode_canvas(cf.rgb.data(), cf.frames, cf.height, cf.width, model.arena, stream);
+  log("controlnet", std::format("control={} src={}x{}x{} canvas={}x{}x{} held_last={} strength={:g} start={:g} end={:g} ms={:.0f}",
+                                parse::utf8_from_path(opts.control.filename()), cf.src_width, cf.src_height, cf.src_frames,
+                                cf.width, cf.height, cf.frames, cf.held_last, opts.controlnet.schedule.strength,
+                                opts.controlnet.schedule.start, opts.controlnet.schedule.end, since_ms(c0)));
+  out.encode_ms += since_ms(c0);
+}
+
+}
+
+void pack_request_from_encoded(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
+                               const engine::Encoded& encoded, bool has_guide, bool is_pcrg,
+                               const engine::GazeSet* gazes, double gaze_ms, std::size_t eff_budget_bytes,
+                               cudaStream_t stream, RenderState& s, engine::RenderResult& out) {
   const auto mark = Clock::now();
   std::optional<engine::Encoded> augmented;
-  const engine::Encoded* src_encoded = &cond.source();
+  const engine::Encoded* src_encoded = &encoded;
   if (s.canvas.active || !s.refmod_blocks.empty()) {
-    augmented = cond.source();
+    augmented = encoded;
     if (s.canvas.active) augmented->canvas = s.canvas.encoded;
     if (!s.refmod_blocks.empty()) augmented->refmods = s.refmod_blocks;
     src_encoded = &*augmented;
   }
   if (!s.geometry.standalone_audios.empty()) {
-    const char* mode_name = s.eff_pack.audio_mode == engine::AudioMode::generate
-                                ? "generate"
-                                : (s.eff_pack.audio_mode == engine::AudioMode::forced ? "forced" : "none");
+    const char* mode_name =
+        s.eff_pack.audio_mode == engine::AudioMode::generate
+            ? "generate"
+            : (s.eff_pack.audio_mode == engine::AudioMode::forced
+                   ? "forced"
+                   : (s.eff_pack.audio_mode == engine::AudioMode::locked_latent ? "locked_latent" : "none"));
     log("audio_refs", std::format("count={} mode={} ref_t={}", s.geometry.standalone_audios.size(), mode_name,
                                   s.geometry.total_ref_audio_t()));
   }
   if (!s.wplan.is_windowed()) {
     model::Options pack_opts = opts;
     pack_opts.pack = s.eff_pack;
-    s.request = cond.is_pcrg
-                    ? pack_pcrg(*src_encoded, s.eff, s.geometry, pack_opts)
-                    : (cond.gazes ? pack_gaze(*src_encoded, *cond.gazes, cond.gaze_ms, s.eff, s.geometry, pack_opts)
-                                  : engine::pack(*src_encoded, s.eff, s.eff_pack));
-    s.request.dwd_adapter = opts.dwd_adapter;
-    out.pack_ms = since_ms(mark);
+    s.request = is_pcrg ? pack_pcrg(*src_encoded, s.eff, s.geometry, pack_opts)
+                        : (gazes ? pack_gaze(*src_encoded, *gazes, gaze_ms, s.eff, s.geometry, pack_opts)
+                                 : engine::pack(*src_encoded, s.eff, s.eff_pack));
+    s.request.control_latent = std::move(s.control_latent);
+    s.request.control = opts.controlnet.schedule;
+    out.pack_ms += since_ms(mark);
     return;
   }
 
   const std::vector<engine::Prompt> win_prompts = window_prompts(opts, model, codecs, s, stream, out);
   s.wpacked = engine::pack_windows(*src_encoded, s.eff, s.eff_pack, s.wplan, opts.is_window_rope_global, win_prompts);
-  s.wpacked.base_request.dwd_adapter = opts.dwd_adapter;
   const int steps = std::max(1, int(s.wpacked.base_request.sigmas.size()) - 1);
-  s.window_schedule = engine::resolve_window_schedule(opts.window_blend, steps, cond.has_guide);
+  s.window_schedule = engine::resolve_window_schedule(opts.window_blend, steps, has_guide);
   const std::string blend_label = format_window_blend(opts.window_blend);
   const int carry_tok = s.window_schedule.seq_steps <= 0
                             ? 0
@@ -400,6 +413,7 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
   }
 
   const std::vector<engine::WindowPins> pins = engine::plan_window_pins(s.wplan, s.window_schedule);
+  s.ctx_windows.clear();
   s.ctx_windows.reserve(s.wplan.windows.size());
   for (std::size_t wi = 0; wi < s.wplan.windows.size(); ++wi) {
     const auto& w = s.wplan.windows[wi];
@@ -411,7 +425,25 @@ void pack_request(const model::Options& opts, model::Model& model, engine::Codec
   const auto& br = s.wpacked.base_request;
   s.request.video_t = br.video_t, s.request.video_h = br.video_h, s.request.video_w = br.video_w;
   s.request.audio_t = br.audio_t, s.request.audio_scale = br.audio_scale;
-  out.pack_ms = since_ms(mark);
+  out.pack_ms += since_ms(mark);
+}
+
+namespace {
+
+void pack_request(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
+                  const ConditioningResult& cond, std::size_t eff_budget_bytes, cudaStream_t stream, RenderState& s,
+                  engine::RenderResult& out) {
+  pack_request_from_encoded(opts, model, codecs, cond.source(), cond.has_guide, cond.is_pcrg,
+                            cond.gazes ? &*cond.gazes : nullptr, cond.gaze_ms, eff_budget_bytes, stream, s, out);
+  const bool stage1_two = s.two_stage.active;
+  const int stop_step = stage1_two ? s.two_stage.stage1_stop_after_step : opts.stop_after_step;
+  if (!s.wplan.is_windowed()) {
+    s.request.dwd_adapter = stage1_two ? std::filesystem::path{} : opts.dwd_adapter;
+    s.request.stop_after_step = stop_step;
+  } else {
+    s.wpacked.base_request.dwd_adapter = stage1_two ? std::filesystem::path{} : opts.dwd_adapter;
+    s.wpacked.base_request.stop_after_step = stop_step;
+  }
 }
 
 void check_audio_fields(const float* audio, int samples, int rate, int channels) {
@@ -453,6 +485,21 @@ void check_inputs(const h3_inputs& in) {
     throw std::runtime_error("inputs: cfg_scale must be finite and >= 0");
 }
 
+engine::WindowPlan plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
+                                   std::span<const engine::RefModBlock> refmods, const plan::Settings& attn, int steps,
+                                   float cfg_scale, bool has_dwd) {
+  return engine::plan_windows(
+      g.video_t, g.audio_t, g.total_ref_audio_t(), opts.window_frames, opts.window_overlap,
+      [&](int win_t) -> engine::WindowFit {
+        const engine::WindowTokenEstimate est = engine::estimate_window_tokens(g, refmods, win_t);
+        if (!engine::window_tokens_fit_int(est, 1024)) return {false, 0};
+        const model::FitEstimate fe = model::estimate_fit(
+            model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
+            est.latent_floats, steps, attn, cfg_scale > 1.0f, has_dwd, !opts.controlnet.path.empty());
+        return {fe.fits, fe.peak_bytes};
+      });
+}
+
 void resolve_inputs(const model::Options& opts, const model::Model& model, RenderState& s) {
   if (!opts.first_frame.empty()) {
     engine::check_file(opts.first_frame, "first_frame");
@@ -470,7 +517,8 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
   }
   engine::inpaint::CanvasMedia cm;
   prepare_canvas(opts, s.eff_pack, s.eff, s.canvas, cm);
-  engine::resolve_render_audio(s.eff, s.eff_pack, opts.has_explicit_audio_mode, s.canvas.audio, cm, s.canvas.frames);
+  engine::resolve_render_audio(s.eff, s.eff_pack, opts.has_explicit_audio_mode, s.canvas.audio, cm, s.canvas.frames,
+                               !s.canvas.encoded.audio_latent.empty());
   if (s.eff_pack.audio_mode == engine::AudioMode::none) strip_audio(s);
   if (!opts.refmods.empty()) {
     const bool allow_audio =
@@ -490,28 +538,33 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
     s.eff_pack.audio_mode = engine::AudioMode::none;
     strip_audio(s);
   }
+  if (opts.latent_upscaler.active()) check_two_stage_upfront(opts, model, s);
   const int steps = std::max(1, int(s.eff_pack.knots.size()) - 1);
-  s.wplan = engine::plan_windows(
-      s.geometry.video_t, s.geometry.audio_t, s.geometry.total_ref_audio_t(), opts.window_frames, opts.window_overlap,
-      [&](int win_t) -> engine::WindowFit {
-        const engine::WindowTokenEstimate est = engine::estimate_window_tokens(s.geometry, s.refmod_blocks, win_t);
-        if (!engine::window_tokens_fit_int(est, 1024)) return {false, 0};
-        const model::FitEstimate fe = model::estimate_fit(
-            model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
-            est.latent_floats, steps, s.eff_attn, s.eff.cfg_scale > 1.0f, !opts.dwd_adapter.empty());
-        return {fe.fits, fe.peak_bytes};
-      });
+  const int stop_step = s.two_stage.active ? s.two_stage.stage1_stop_after_step : opts.stop_after_step;
+  if (stop_step > 0 && stop_step >= steps)
+    throw engine::ValidationError(std::format("stop-after-step={} must be < total steps ({})", stop_step, steps),
+                                  "stop-after-step");
+  if (s.eff_pack.resume_step > 0 && s.eff_pack.resume_step >= steps)
+    throw engine::ValidationError(
+        std::format("resume-step={} must be < total steps ({})", s.eff_pack.resume_step, steps), "resume-step");
+  s.wplan = plan_h3_windows(opts, model, s.geometry, s.refmod_blocks, s.eff_attn, steps, s.eff.cfg_scale,
+                            !opts.dwd_adapter.empty() && !s.two_stage.active);
+  if (!opts.controlnet.path.empty() && s.wplan.is_windowed())
+    throw std::runtime_error("controlnet: this render needs context windowing, which --controlnet does not support yet; "
+                             "lower --frames or --size, or raise --vram-budget");
   engine::check_render_compat(
       s.geometry, s.wplan,
-      {.has_dwd_adapter = !opts.dwd_adapter.empty(),
+      {.has_dwd_adapter = !opts.dwd_adapter.empty() && !s.two_stage.active,
        .cfg_scale = s.eff.cfg_scale,
        .keyframe_until = s.eff_pack.keyframe_until,
        .ref_tokens_mode = opts.codec_opsd.mode,
        .has_ref_mask = !opts.codec_opsd.ref_mask.empty(),
        .audio_mode = s.eff_pack.audio_mode,
+       .audio_window = s.eff_pack.audio_window,
        .sampler = s.eff_pack.sampler,
        .window_blend = opts.window_blend,
-       .steps = steps});
+       .steps = steps,
+       .stop_after_step = stop_step});
   if (s.relay.fn) {
     s.relay.base.frames = s.geometry.frames, s.relay.base.width = s.geometry.width, s.relay.base.height = s.geometry.height;
     s.relay.base.video_t = s.geometry.video_t, s.relay.base.video_h = s.geometry.height / 16,
@@ -523,26 +576,33 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
 void run_conditioning_and_pack(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                engine::Cache& cache, cudaStream_t stream, RenderState& s, engine::RenderResult& out) {
   const bool need_video_enc = !s.geometry.sheets.empty() || s.geometry.has_guides() || s.geometry.has_keyframes() ||
-                              (s.canvas.active && s.canvas.encoded.latent.empty());
+                              (s.canvas.active && s.canvas.encoded.latent.empty()) || !opts.controlnet.path.empty();
+  const bool skip_decode = !opts.is_decode || opts.stop_after_step > 0;
   const bool use_dwd = !opts.dwd_adapter.empty();
-  const bool need_image_dec = !use_dwd && s.geometry.video_t == 1 && !opts.image_vae.empty();
+  const bool need_image_dec = !skip_decode && !use_dwd && s.geometry.video_t == 1 && !opts.image_vae.empty();
   const bool need_audio = s.geometry.has_any_audio() ||
-                          (s.eff_pack.audio_mode == engine::AudioMode::generate && s.geometry.audio_t > 0) ||
+                          (!skip_decode && s.eff_pack.needs_audio_decode() && s.geometry.audio_t > 0) ||
                           (s.geometry.is_remake && s.geometry.audio_t > 0 && s.geometry.target_audio_samples > 0);
-  codecs.check_required(need_video_enc, !use_dwd && !need_image_dec, need_image_dec, need_audio);
+  codecs.check_required(need_video_enc, !skip_decode && !use_dwd && !need_image_dec, need_image_dec, need_audio);
 
   ScopeGuard finish_codecs{[&] { codecs.finish_encode(); }};
-  const bool text_is_w4 = opts.text_precision == text_encoder::WeightPrecision::int4 ||
-                          opts.text_precision == text_encoder::WeightPrecision::w4a8 ||
-                          text_encoder::is_nvfp4_precision(opts.text_precision);
-  const std::size_t text_host_bytes = text_encoder::estimate_host_bytes(opts.text_encoder, opts.text_precision);
-  const std::size_t enc_host_need_bytes =
-      text_is_w4 ? text_host_bytes : std::min(text_host_bytes / 4, std::size_t(3) << 30);
-  if (host_ram_tight_for(enc_host_need_bytes)) release_dit_host_pins(model, stream);
+  const std::size_t enc_need =
+      codecs.has_resident_text() ? 0 : text_encoder::estimate_host_bytes(opts.text_encoder, opts.text_precision);
+  if (enc_need > 0 &&
+      os::plan_host_tier(enc_need, enc_need, vram::probe_host_budget(opts.device)) != os::HostTier::host_pinned)
+    release_dit_host_pins(model, stream);
 
   const std::size_t eff_budget_bytes = effective_budget_bytes(model, opts.device, opts.vram_budget_bytes);
   const ConditioningResult cond = run_conditioning(opts, model, codecs, cache, stream, s, out);
   encode_canvas(opts, model, codecs, s.geometry, s.canvas, stream, out);
+  if (s.two_stage.active && opts.latent_upscaler.mode != model::LatentUpscaleMode::upscale_only) {
+    s.stage2_encoded = cond.source();
+    s.stage2_gazes = cond.gazes;
+    s.stage2_gaze_ms = cond.gaze_ms;
+    s.stage2_has_guide = cond.has_guide;
+    s.stage2_is_pcrg = cond.is_pcrg;
+  }
+  encode_control(opts, model, codecs, s, stream, out);
   pack_request(opts, model, codecs, cond, eff_budget_bytes, stream, s, out);
 }
 

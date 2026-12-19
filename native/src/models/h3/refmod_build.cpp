@@ -45,7 +45,9 @@ Item encode_source(const engine::RefModSource& src, const model::Options& opts, 
   item.concept_type = req.concept_type.empty() ? (kind == Kind::audio ? "voice" : "generic") : req.concept_type;
   if (kind == Kind::image) {
     const engine::Picture pic = engine::read_picture(src.path);
-    const h3_picture view{pic.rgb.data(), pic.width, pic.height, src.megapixels};
+    const double mp = src.short_edge > 0 ? engine::ref_short_edge_megapixels(pic.width, pic.height, src.short_edge)
+                                         : src.megapixels;
+    const h3_picture view{pic.rgb.data(), pic.width, pic.height, mp};
     h3_inputs in{};
     in.sheet = view.rgb, in.sheet_width = view.width, in.sheet_height = view.height;
     in.sheets = &view, in.sheet_count = 1, in.frames = 1;

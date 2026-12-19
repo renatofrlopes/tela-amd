@@ -3,6 +3,7 @@
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "doctor.h"
+#include "render_spec.h"
 #include "h3/engine.h"
 #include "models/common/quantize.h"
 #include "engine/options.h"
@@ -14,12 +15,20 @@
 
 #include <array>
 #include <cmath>
-#include <limits>
+#include <cstdio>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <limits>
 #include <string>
 #include <vector>
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace engine = h3::engine;
 namespace model = h3::model;
@@ -142,6 +151,7 @@ void check_names_and_traits() {
       {"euler", Sampler::euler, 0, false},
       {"piflow", Sampler::piflow, 0, false},
       {"res_multistep", Sampler::res_multistep, 1, false},
+      {"res_2s", Sampler::res_2s, 0, false},
       {"er_sde", Sampler::er_sde, 2, true},
       {"euler_ancestral", Sampler::euler_ancestral, 0, true},
       {"dpmpp_2m", Sampler::dpmpp_2m, 1, false},
@@ -240,7 +250,10 @@ void check_schedules_and_invariants() {
         check::require(std::isfinite(c.c_x) && std::isfinite(c.w0) && std::isfinite(c.w1) &&
                            std::isfinite(c.w2) && std::isfinite(c.c_eps),
                        std::string("non-finite coeffs for ") + std::string(name) + " on " + sc.name);
-        if (history_count(smp) < 1 || i < 1) check::require(c.w1 == 0.f, "w1 must be zero when unused");
+        if (stage_count(smp) < 2 && (history_count(smp) < 1 || i < 1))
+          check::require(c.w1 == 0.f, "w1 must be zero when unused");
+        if (stage_count(smp) >= 2 && !has_substep(smp, sc.sigmas, i))
+          check::require(c.w1 == 0.f, "w1 must be zero on terminal multistage step");
         if (history_count(smp) < 2 || i < 2) check::require(c.w2 == 0.f, "w2 must be zero when unused");
         if (!needs_step_noise(smp)) check::require(c.c_eps == 0.f, "c_eps must be zero for deterministic sampler");
 
@@ -650,6 +663,11 @@ int main() {
                 parse({"qkv-chunk=4096"}).attention.qkv_chunk == 4096,
             "qkv-chunk parses through engine options");
     expect_rejected("qkv-chunk=100", "qkv-chunk");
+    require(base.attention.swiglu_quant && !parse({"swiglu-quant=off"}).attention.swiglu_quant &&
+                !parse({"swiglu_quant=off"}).attention.swiglu_quant &&
+                parse({"swiglu-quant=off", "swiglu-quant=on"}).attention.swiglu_quant,
+            "swiglu-quant parses through engine options and defaults to on");
+    expect_rejected("swiglu-quant=auto", "swiglu-quant");
     expect_rejected("step-cache=on", "step-cache");
     {
       using engine::WindowBlend;
@@ -679,6 +697,122 @@ int main() {
                                  "window-blend=warmup:0", "window-blend=warmup:-1", "window-blend=warmup:4:3",
                                  "window-blend=warmup:4:5:extra"}) {
         expect_rejected(bad_wb, "window-blend");
+      }
+    }
+    {
+      using engine::AudioWindow;
+      require(!base.pack.has_audio_window() && !base.pack.is_partial_audio_lock(),
+              "audio window defaults to off");
+      const model::Options aw_s = parse({"audio=forced:0.4s-2.8s"});
+      require(aw_s.pack.audio_mode == engine::AudioMode::forced && aw_s.pack.audio_window == AudioWindow{400, 2800} &&
+                  aw_s.pack.has_audio_window() && aw_s.pack.is_partial_audio_lock() && aw_s.pack.needs_audio_decode(),
+              "audio=forced:0.4s-2.8s parses float seconds");
+      const model::Options aw_ms = parse({"audio=forced:400ms-2800ms"});
+      require(aw_ms.pack.audio_window == AudioWindow{400, 2800}, "audio=forced:400ms-2800ms parses integer ms");
+      const model::Options aw_mix = parse({"audio=FORCED:0s-1500ms"});
+      require(aw_mix.pack.audio_window == AudioWindow{0, 1500}, "audio=FORCED:0s-1500ms accepts mixed units and case");
+      require(!parse({"audio=forced"}, aw_s).pack.has_audio_window() &&
+                  !parse({"audio=generate"}, aw_s).pack.has_audio_window() &&
+                  !parse({"audio=none"}, aw_s).pack.has_audio_window() &&
+                  !parse({"reset=on"}, aw_s).pack.has_audio_window(),
+              "audio=forced/generate/none and reset=on clear previous audio window");
+      for (const char* bad_aw : {"audio=generate:0.4s-2.8s", "audio=none:0.4s-2.8s", "audio=forced:",
+                                 "audio=forced:300-800", "audio=forced:0.4s", "audio=forced:0.4s-0.4s",
+                                 "audio=forced:2.8s-0.4s", "audio=forced:400ms-400ms", "audio=forced:800ms-300ms",
+                                 "audio=forced:-0.4s-2.8s", "audio=forced:0.4s--2.8s", "audio=forced:400.5ms-800ms",
+                                 "audio=forced:0.4s-", "audio=forced:-2.8s", "audio=forced:0.1s-0.2s-0.3s",
+                                 "audio=forced:abc-def", "audio=forced:999999999s-1000000000s",
+                                 "audio=forced:999999999999ms-9999999999999ms", "audio-window=300-800"}) {
+        expect_rejected(bad_aw, "audio");
+      }
+
+      const cli::AudioSpec s1 = cli::parse_audio_spec("voice.wav:0.4s-2.8s");
+      require(!s1.is_mode && s1.path == "voice.wav" && s1.option_value == "forced:0.4s-2.8s",
+              "parse_audio_spec splits voice.wav:0.4s-2.8s");
+      const cli::AudioSpec s2 = cli::parse_audio_spec(R"(D:\audio\voice.wav:400ms-2800ms)");
+      require(!s2.is_mode && s2.path == R"(D:\audio\voice.wav)" && s2.option_value == "forced:400ms-2800ms",
+              "parse_audio_spec handles Windows drive path with :START-END");
+      const cli::AudioSpec s3 = cli::parse_audio_spec(R"(C:\dir\voice.wav)");
+      require(!s3.is_mode && s3.path == R"(C:\dir\voice.wav)" && s3.option_value.empty(),
+              "parse_audio_spec preserves Windows path without range");
+      const cli::AudioSpec s4 = cli::parse_audio_spec("C:voice.wav");
+      require(!s4.is_mode && s4.path == "C:voice.wav" && s4.option_value.empty(),
+              "parse_audio_spec preserves Windows drive-relative path without range");
+      const cli::AudioSpec s5 = cli::parse_audio_spec("C:voice.wav:0.4s-2.8s");
+      require(!s5.is_mode && s5.path == "C:voice.wav" && s5.option_value == "forced:0.4s-2.8s",
+              "parse_audio_spec splits Windows drive-relative path with range");
+      const cli::AudioSpec s6 = cli::parse_audio_spec("clip-1-2.wav");
+      require(!s6.is_mode && s6.path == "clip-1-2.wav" && s6.option_value.empty(),
+              "parse_audio_spec preserves hyphenated filename without range");
+      const cli::AudioSpec s7 = cli::parse_audio_spec("my:clip.wav");
+      require(!s7.is_mode && s7.path == "my:clip.wav" && s7.option_value.empty(),
+              "parse_audio_spec preserves colon filename when suffix is not a time window");
+      const cli::AudioSpec s8 = cli::parse_audio_spec("forced:0.4s-2.8s");
+      require(s8.is_mode && s8.path.empty() && s8.option_value == "forced:0.4s-2.8s",
+              "parse_audio_spec parses forced:0.4s-2.8s");
+      for (const char* bad_spec : {"", "generate:0.4s-2.8s", "none:0.4s-2.8s", "voice.wav:300-800",
+                                   "voice.wav:2.8s-0.4s", "voice.wav:0.4s-0.4s", ":0.4s-2.8s",
+                                   R"(C:\dir\voice.wav:300-800)"}) {
+        bool threw = false;
+        try {
+          (void)cli::parse_audio_spec(bad_spec);
+        } catch (const std::exception&) {
+          threw = true;
+        }
+        require(threw, std::string("parse_audio_spec rejects ") + bad_spec);
+      }
+
+      cli::RenderSpec spec;
+      cli::apply_spec_field(spec, "audio", R"(D:\audio\voice.wav:0.4s-2.8s)", cli::SpecPolicy::local_fs);
+      require(spec.refs.size() == 1 && spec.refs[0] == R"(D:\audio\voice.wav)" &&
+                  spec.options.size() == 1 && spec.options[0] == "audio=forced:0.4s-2.8s",
+              "apply_spec_field splits local audio path and forced window");
+    }
+
+    {
+      const cli::ParsedRef match_ref = cli::parse_ref_spec("face.png:match");
+      require(match_ref.kind == cli::RefKind::image && match_ref.mp == 0.0 && match_ref.short_edge == 0,
+              "parse_ref_spec maps face.png:match to the default generation area");
+      const cli::ParsedRef max_ref = cli::parse_ref_spec("face.png:max");
+      require(max_ref.kind == cli::RefKind::image && max_ref.mp == 0.0 && max_ref.short_edge == cli::k_ref_max_short_edge,
+              "parse_ref_spec maps face.png:max to the 2048 short-edge cap");
+      const cli::ParsedRef max_win = cli::parse_ref_spec("face.png:max:w1-2");
+      require(max_win.short_edge == cli::k_ref_max_short_edge && max_win.window_mask != 0,
+              "parse_ref_spec combines :max with a window scope");
+      const cli::ParsedRef win_max = cli::parse_ref_spec("face.png:w1-2:max");
+      const cli::ParsedRef win_match = cli::parse_ref_spec("face.png:w0,2:match");
+      require(win_max.path == max_win.path && win_max.short_edge == max_win.short_edge &&
+                  win_max.window_mask == max_win.window_mask && win_match.short_edge == 0 && win_match.window_mask == 5ull,
+              "parse_ref_spec reads the size suffix on either side of :w");
+      const cli::ParsedRef area_ref = cli::parse_ref_spec("face.png:0.92mp");
+      require(area_ref.mp == 0.92 && area_ref.short_edge == 0, "parse_ref_spec leaves an explicit area suffix alone");
+      const cli::ParsedRef drive_ref = cli::parse_ref_spec(R"(C:\refs\face.png:max)");
+      require(drive_ref.short_edge == cli::k_ref_max_short_edge && drive_ref.path == R"(C:\refs\face.png)",
+              "parse_ref_spec reads :max after a Windows drive path");
+      const cli::RefBundle bundle = cli::parse_refs({"face.png:w0:max", "tail.mp4:0.23mp:w0"});
+      require(bundle.sheets.size() == 1 && bundle.sheets[0].short_edge == cli::k_ref_max_short_edge &&
+                  bundle.sheets[0].window_mask == 1ull && bundle.guides.size() == 1,
+              "parse_refs keeps :max on the image sheet only");
+
+      engine::Picture pic;
+      pic.width = 4096, pic.height = 2304;
+      const std::vector<h3_picture> views = cli::make_sheet_views({pic}, bundle.sheets);
+      require(views.size() == 1 &&
+                  std::abs(views[0].megapixels - 4096.0 * 2048.0 / 2304.0 * 2048.0 / (1024.0 * 1024.0)) < 1e-9,
+              "make_sheet_views folds a :max short edge into the picture megapixels");
+      const std::vector<h3_picture> matched = cli::make_sheet_views({pic}, {cli::SheetRef{}});
+      require(matched.size() == 1 && matched[0].megapixels == 0.0,
+              "make_sheet_views leaves a plain image ref at the generation area");
+      for (const char* bad_ref : {"face.png:max:max", "face.png:match:match", "face.png:max:match",
+                                  "face.png:match:0.92mp", "clip.mp4:max", "clip.mp4:match", "voice.wav:max",
+                                  "voice.wav:match"}) {
+        bool threw = false;
+        try {
+          (void)cli::parse_ref_spec(bad_ref);
+        } catch (const std::exception&) {
+          threw = true;
+        }
+        require(threw, std::string("parse_ref_spec rejects ") + bad_ref);
       }
     }
 
@@ -779,7 +913,7 @@ int main() {
     require(fs::exists(h3_bin), "missing tela binary at " + h3_bin.string());
 
     const CliResult help = run_h3(h3_bin, {});
-    require(help.code == 1 && help.output.find("--ref <path>[:<size>]") != std::string::npos &&
+    require(help.code == 1 && help.output.find("--ref <path>[:<size>|:match|:max]") != std::string::npos &&
                 help.output.find("--prompt <text|@file>") != std::string::npos &&
                 help.output.find("--size <0.92mp|WxH>") != std::string::npos &&
                 help.output.find("--frames") != std::string::npos && help.output.find("--seed") != std::string::npos &&
@@ -949,7 +1083,7 @@ int main() {
                 "Round 10 cfg/prompt-neg/sampler/dwd-adapter parse");
         require(parse({"sampler=piflow"}).sampler_name == "piflow", "sampler=piflow");
         require(parse({"sampler=LCM"}).sampler_name == "lcm", "sampler=LCM");
-        for (const char* name : {"er_sde", "euler_ancestral", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_3m_sde"}) {
+        for (const char* name : {"res_2s", "er_sde", "euler_ancestral", "dpmpp_2m", "dpmpp_2m_sde", "dpmpp_3m_sde"}) {
           const model::Options parsed = parse({std::string("sampler=") + name});
           require(parsed.sampler_name == name && parsed.has_explicit_sampler, std::string("sampler=") + name);
         }
@@ -1453,52 +1587,380 @@ int main() {
           expect_rejected(bad_gl, "gpu-limit");
 
         {
-          const fs::path pika_file = scratch / "pika_h3_flex_ref2va_v1_bf16.safetensors";
-          const fs::path pika_link = scratch / "pika_alias.safetensors";
-          const fs::path style_file = scratch / "style.safetensors";
+          auto capture_stderr = [&](const std::function<void()>& fn) {
+            const fs::path log_file = scratch / "stderr_capture.log";
+#ifdef _WIN32
+            auto fd_dup = _dup;
+            auto fd_dup2 = _dup2;
+            auto fd_close = _close;
+            auto fd_fileno = _fileno;
+#else
+            auto fd_dup = ::dup;
+            auto fd_dup2 = ::dup2;
+            auto fd_close = ::close;
+            auto fd_fileno = ::fileno;
+#endif
+            std::fflush(stderr);
+            const int saved = fd_dup(2);
+            std::FILE* out = std::fopen(log_file.string().c_str(), "w");
+            require(out != nullptr && saved >= 0, "stderr capture open");
+            fd_dup2(fd_fileno(out), 2);
+            try {
+              fn();
+            } catch (...) {
+              std::fflush(stderr);
+              fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
+              throw;
+            }
+            std::fflush(stderr);
+            fd_dup2(saved, 2), fd_close(saved), std::fclose(out);
+            std::string text;
+            {
+              std::ifstream in(log_file);
+              text.assign((std::istreambuf_iterator<char>(in)), {});
+            }
+            fs::remove(log_file);
+            return text;
+          };
+
+          auto count_substr = [](std::string_view hay, std::string_view needle) {
+            std::size_t n = 0;
+            for (std::size_t pos = 0; (pos = hay.find(needle, pos)) != std::string_view::npos; pos += needle.size()) ++n;
+            return n;
+          };
+
+          const fs::path fake_models = scratch / "lora_dedupe_models";
+          const fs::path loras_dir = fake_models / "loras";
+          fs::create_directories(loras_dir);
+          const fs::path pika_file = loras_dir / "pika_h3_flex_ref2va_v1_bf16.safetensors";
+          const fs::path pika_link = loras_dir / "pika_alias.safetensors";
+          const fs::path style_file = loras_dir / "style.safetensors";
+          const fs::path def_preset = scratch / "default.txt";
+          const fs::path custom_preset = scratch / "custom_preset.txt";
           std::ofstream(pika_file) << "stub";
           std::ofstream(style_file) << "stub";
-          std::error_code ec;
-          fs::create_symlink(fs::absolute(pika_file), pika_link, ec);
+          std::ofstream(def_preset)
+              << "checkpoint=Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors\n"
+              << "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1\n"
+              << "knots=1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0\n"
+              << "spark=on\n";
+          std::ofstream(custom_preset)
+              << "checkpoint=base.safetensors\n"
+              << "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1\n"
+              << "knots=1.0,0.5,0.0\n";
+          std::error_code sym_ec;
+          fs::create_symlink(fs::absolute(pika_file), pika_link, sym_ec);
 
-          std::vector<lora::File> same_bare = {
-              {.path = "pika_h3_flex_ref2va_v1_bf16.safetensors", .strength = 1.f},
-              {.path = "pika_h3_flex_ref2va_v1_bf16.safetensors", .strength = 0.5f, .apply = lora::Apply::branch},
-          };
-          std::size_t n_auto = 1;
-          engine::dedupe_auto_preset_loras(same_bare, n_auto);
-          require(n_auto == 0 && same_bare.size() == 1 && same_bare[0].strength == 0.5f &&
-                      same_bare[0].apply == lora::Apply::branch,
-                  "dedupe_auto_preset_loras drops duplicate implicit preset LoRA and keeps user strength/mode");
+          const h3::parse::ModelRoot root{fake_models, "test"};
+          const std::span<const h3::parse::ModelRoot> roots(&root, 1);
 
-          std::vector<lora::File> with_style = {
-              {.path = pika_file, .strength = 1.f},
-              {.path = style_file, .strength = 0.4f},
-          };
-          n_auto = 1;
-          engine::dedupe_auto_preset_loras(with_style, n_auto);
-          require(n_auto == 1 && with_style.size() == 2,
-                  "dedupe_auto_preset_loras preserves implicit preset LoRA alongside distinct style LoRA");
+          {
+            const std::vector<std::string_view> args = {"lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1.0"};
+            const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
+            require(eng.loras.size() == 1 && eng.auto_preset_lora_count == 0 && eng.is_auto_preset &&
+                        engine::preset_label(eng) == "default.txt (auto)",
+                    "engine::parse_with_auto_preset records default.txt (auto) and deduplicates Pika to 1 LoRA");
 
-          if (!ec) {
-            std::vector<lora::File> same_link = {
-                {.path = pika_file, .strength = 1.f},
-                {.path = pika_link, .strength = 1.f},
-            };
-            n_auto = 1;
-            engine::dedupe_auto_preset_loras(same_link, n_auto);
-            require(n_auto == 0 && same_link.size() == 1 && same_link[0].path == pika_link,
-                    "dedupe_auto_preset_loras deduplicates equivalent paths via fs::equivalent");
+            const model::Options m_direct = model::parse(eng);
+            require(m_direct.loras.size() == 1 && m_direct.auto_preset_lora_count == 0 &&
+                        m_direct.loras[0].strength == 1.0f && m_direct.is_auto_preset &&
+                        engine::preset_label(m_direct) == "default.txt (auto)" && !m_direct.has_explicit_knots,
+                    "h3::model::parse replay must keep exactly 1 Pika LoRA (not 2) and preserve preset metadata");
+
+            model::Options m_resolved = model::parse(eng, false);
+            const std::string err = capture_stderr([&] { engine::resolve_loras(m_resolved, roots, true); });
+            require(m_resolved.loras.size() == 1 && m_resolved.auto_preset_lora_count == 0 &&
+                        err.find("warning: duplicate LoRA") == std::string::npos,
+                    "resolved auto-preset override leaves 1 LoRA with zero duplicate warning");
           }
 
-          std::vector<lora::File> explicit_dup = {
-              {.path = pika_file, .strength = 1.f},
-              {.path = pika_file, .strength = 1.f},
-          };
-          n_auto = 0;
-          engine::dedupe_auto_preset_loras(explicit_dup, n_auto);
-          require(explicit_dup.size() == 2,
-                  "dedupe_auto_preset_loras does not alter explicit user LoRAs when auto_preset_lora_count == 0");
+          {
+            const std::string abs_arg = "lora=" + pika_file.string() + ":0.5:branch";
+            const std::vector<std::string_view> args = {abs_arg};
+            const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
+            model::Options m = model::parse(eng, false);
+            const std::string err = capture_stderr([&] { engine::resolve_loras(m, roots, true); });
+            require(m.loras.size() == 1 && m.auto_preset_lora_count == 0 && m.loras[0].strength == 0.5f &&
+                        m.loras[0].apply == lora::Apply::branch &&
+                        err.find("warning: duplicate LoRA") == std::string::npos,
+                    "auto-preset bare Pika overridden by explicit full path keeps user strength/mode silently");
+          }
+          if (!sym_ec) {
+            const std::string sym_arg = "lora=" + pika_link.string() + ":0.75";
+            const std::vector<std::string_view> args = {sym_arg};
+            const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
+            model::Options m = model::parse(eng, false);
+            const std::string err = capture_stderr([&] { engine::resolve_loras(m, roots, true); });
+            require(m.loras.size() == 1 && m.auto_preset_lora_count == 0 && m.loras[0].strength == 0.75f &&
+                        err.find("warning: duplicate LoRA") == std::string::npos,
+                    "auto-preset bare Pika overridden by symlink deduplicates via fs::equivalent silently");
+          }
+
+          {
+            const std::string preset_arg = "preset=" + custom_preset.string();
+            const std::vector<std::string_view> p_args = {preset_arg};
+            const engine::Options eng_p = engine::parse_with_auto_preset(p_args, {}, true, def_preset);
+            const model::Options m_p = model::parse(eng_p);
+            require(!eng_p.preset.empty() && !eng_p.is_auto_preset && engine::preset_label(eng_p) == "custom_preset.txt" &&
+                        !m_p.is_auto_preset && engine::preset_label(m_p) == "custom_preset.txt" && m_p.has_explicit_knots,
+                    "explicit --preset records filename without (auto) suffix");
+
+            const std::vector<std::string_view> c_args = {"checkpoint=base.safetensors"};
+            const engine::Options eng_c = engine::parse_with_auto_preset(c_args, {}, true, def_preset);
+            const model::Options m_c = model::parse(eng_c);
+            require(eng_c.preset.empty() && !eng_c.is_auto_preset && engine::preset_label(eng_c).empty() &&
+                        m_c.preset.empty() && !m_c.is_auto_preset,
+                    "explicit --checkpoint skips auto-preset and leaves preset empty");
+          }
+
+          {
+            const std::string abs_arg = "lora=" + pika_file.string() + ":1.5:branch";
+            const std::vector<std::string_view> args = {
+                "checkpoint=base.safetensors",
+                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.5",
+                abs_arg,
+            };
+            const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
+            model::Options m = model::parse(eng, false);
+            const std::string err = capture_stderr([&] { engine::resolve_loras(m, roots, true); });
+            const std::string want_warn =
+                "warning: duplicate LoRA 'pika_h3_flex_ref2va_v1_bf16.safetensors' skipped (already loaded); "
+                "to increase strength use --lora pika_h3_flex_ref2va_v1_bf16.safetensors:<strength>, e.g. :2.0";
+            require(m.loras.size() == 1 && m.loras[0].strength == 1.5f && m.loras[0].apply == lora::Apply::branch &&
+                        count_substr(err, want_warn) == 1,
+                    "duplicate explicit LoRA keeps last entry and emits exact warning once, got:\n" + err);
+          }
+
+          if (!sym_ec) {
+            const std::string abs_arg = "lora=" + pika_file.string() + ":0.8";
+            const std::string sym_arg = "lora=" + pika_link.string() + ":2.0";
+            const std::vector<std::string_view> args = {
+                "checkpoint=base.safetensors",
+                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.4",
+                abs_arg,
+                sym_arg,
+            };
+            const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
+            model::Options m = model::parse(eng, false);
+            const std::string err = capture_stderr([&] { engine::resolve_loras(m, roots, true); });
+            require(m.loras.size() == 1 && m.loras[0].strength == 2.0f &&
+                        count_substr(err, "warning: duplicate LoRA") == 1,
+                    "3x duplicate LoRA (bare + abs + symlink) keeps last and emits warning once");
+          }
+
+          {
+            const std::vector<std::string_view> args = {
+                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.6",
+                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1.4",
+            };
+            const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
+            model::Options m = model::parse(eng, false);
+            const std::string err = capture_stderr([&] { engine::resolve_loras(m, roots, true); });
+            require(m.loras.size() == 1 && m.loras[0].strength == 1.4f && m.auto_preset_lora_count == 0 &&
+                        count_substr(err, "warning: duplicate LoRA") == 1,
+                    "auto-preset + 2 explicit Pika keeps last explicit and warns once");
+          }
+
+          {
+            const std::vector<std::string_view> auto_style = {"lora=style.safetensors:0.4"};
+            const engine::Options eng1 = engine::parse_with_auto_preset(auto_style, {}, true, def_preset);
+            model::Options m1 = model::parse(eng1, false);
+            const std::string err1 = capture_stderr([&] { engine::resolve_loras(m1, roots, true); });
+            require(m1.loras.size() == 2 && m1.auto_preset_lora_count == 1 &&
+                        err1.find("warning: duplicate LoRA") == std::string::npos,
+                    "auto-preset + distinct style LoRA preserves both with zero warning");
+
+            const std::vector<std::string_view> two_explicit = {
+                "checkpoint=base.safetensors",
+                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1.0",
+                "lora=style.safetensors:0.4",
+            };
+            const engine::Options eng2 = engine::parse_with_auto_preset(two_explicit, {}, true, def_preset);
+            model::Options m2 = model::parse(eng2, false);
+            const std::string err2 = capture_stderr([&] { engine::resolve_loras(m2, roots, true); });
+            require(m2.loras.size() == 2 && m2.auto_preset_lora_count == 0 && m2.loras[0].strength == 1.0f &&
+                        m2.loras[1].strength == 0.4f && err2.find("warning: duplicate LoRA") == std::string::npos,
+                    "two distinct explicit LoRAs preserved untouched with zero warning");
+          }
+
+          {
+            const fs::path log_models = scratch / "silent_probe_models";
+            fs::create_directories(log_models / "diffusion_models");
+            fs::create_directories(log_models / "vae");
+            fs::create_directories(log_models / "loras");
+            fs::create_directories(log_models / "refmods");
+            fs::create_directories(log_models / "text_encoders");
+            const fs::path ckpt_f = log_models / "diffusion_models" / "minimax-h3-test.safetensors";
+            const fs::path vae_f = log_models / "vae" / model::k_vae_fp16_file;
+            const fs::path vae_d = log_models / "vae" / model::k_vae_int8_file;
+            const fs::path aud_f = log_models / "vae" / "minimax_h3_audio_vae_fp32.safetensors";
+            const fs::path lora_f = log_models / "loras" / "test_lora.safetensors";
+            const fs::path ref_f = log_models / "refmods" / "test_rm.safetensors";
+            const fs::path up_f = log_models / "diffusion_models" / "seedvr2_test.safetensors";
+            write_h3_stub(ckpt_f, true);
+            {
+              const std::uint16_t z = 0x3f80;
+              const h3::TensorView tv{h3::Dtype::bf16, {1, 1}, reinterpret_cast<const std::byte*>(&z), sizeof(z)};
+              const std::vector<std::pair<std::string, h3::TensorView>> lt = {
+                  {"blocks.0.attn.qkv_proj.lora_down.weight", tv}};
+              h3::write_safetensors(lora_f, lt);
+            }
+            std::ofstream(vae_f) << "v";
+            std::ofstream(vae_d) << "vd";
+            std::ofstream(aud_f) << "a";
+            std::ofstream(ref_f) << "r";
+            std::ofstream(up_f) << "u";
+            const h3::parse::ModelRoot lroot{log_models, "test"};
+            const std::span<const h3::parse::ModelRoot> lroots(&lroot, 1);
+
+            const std::string silent_rm = capture_stderr([&] {
+              require(h3::parse::resolve_model("minimax-h3-test.safetensors", "diffusion_models", lroots, "checkpoint",
+                                               true, false) == ckpt_f,
+                      "silent resolve_model resolves bare filename");
+              require(engine::resolve_upscaler_path("seedvr2_test.safetensors", lroots, false) == up_f,
+                      "silent resolve_upscaler_path resolves bare filename");
+              require(h3::refmod::resolve_path("test_rm", lroots, false) == ref_f,
+                      "silent refmod::resolve_path resolves bare name");
+              model::Options mo{};
+              model::resolve_vae_paths(mo, lroots, true, false);
+              engine::Options eo{};
+              eo.loras.push_back({.path = "test_lora.safetensors", .strength = 1.f});
+              engine::resolve_loras(eo, lroots, true, false);
+            });
+            require(silent_rm.empty(), "emit_log=false must suppress all model resolution logs, got: " + silent_rm);
+
+            const std::string loud_rm = capture_stderr([&] {
+              (void)h3::parse::resolve_model("minimax-h3-test.safetensors", "diffusion_models", lroots, "checkpoint",
+                                             true, true);
+            });
+            require(count_substr(loud_rm, "model checkpoint=") == 1,
+                    "emit_log=true must emit checkpoint log exactly once, got: " + loud_rm);
+
+            const engine::Family* h3_fam = nullptr;
+            for (const engine::Family& f : engine::families()) {
+              if (std::string_view(f.name) == "h3") h3_fam = &f;
+            }
+            require(h3_fam != nullptr && h3_fam->validate != nullptr, "h3 family available");
+            const std::string val_ckpt = "checkpoint=" + ckpt_f.string();
+            const std::string val_models = "models=" + log_models.string();
+            const std::vector<std::string_view> val_pairs = {
+                val_ckpt, val_models, "lora=test_lora.safetensors:1.0", "refmod=test_rm"};
+            const engine::Options val_opts = engine::parse(val_pairs);
+            const std::string val_stderr = capture_stderr([&] { h3_fam->validate(val_opts); });
+            require(val_stderr.find("model ") == std::string::npos && val_stderr.find("anyflow2") == std::string::npos,
+                    "h3 validate_options must emit zero model/anyflow2 logs, got: " + val_stderr);
+
+            const CliResult dry_auto = run_h3(
+                h3_bin, {"render", "--prompt", "hi", "--models", log_models.string(), "--dry-run"});
+            require(dry_auto.code == 0, "--dry-run auto preset succeeded: " + dry_auto.output);
+            require(dry_auto.output.find("model ") == std::string::npos,
+                    "--dry-run must not leak model logs to stderr/stdout: " + dry_auto.output);
+            const auto dry_auto_j = nlohmann::json::parse(dry_auto.output);
+            require(dry_auto_j.contains("preset") && dry_auto_j.contains("preset_auto") &&
+                        dry_auto_j["preset"].is_string() && dry_auto_j["preset_auto"].is_boolean(),
+                    "--dry-run JSON exposes preset and preset_auto");
+            if (!engine::find_default_preset(h3_bin.parent_path()).empty()) {
+              require(!dry_auto_j["preset"].get<std::string>().empty() && dry_auto_j["preset_auto"].get<bool>(),
+                      "--dry-run auto-loads default.txt when installed");
+            }
+
+            const CliResult dry_explicit = run_h3(
+                h3_bin,
+                {"render", "--prompt", "hi", "--preset", custom_preset.string(), "--models", log_models.string(),
+                 "--dry-run"});
+            require(dry_explicit.code == 0, "--dry-run explicit preset succeeded: " + dry_explicit.output);
+            const auto dry_exp_j = nlohmann::json::parse(dry_explicit.output);
+            require(dry_exp_j["preset"].get<std::string>().find("custom_preset.txt") != std::string::npos &&
+                        !dry_exp_j["preset_auto"].get<bool>(),
+                    "--dry-run explicit --preset reports path with preset_auto=false");
+
+            const CliResult dry_ckpt = run_h3(
+                h3_bin,
+                {"render", "--prompt", "hi", "--checkpoint", ckpt_f.string(), "--models", log_models.string(),
+                 "--dry-run"});
+            require(dry_ckpt.code == 0, "--dry-run explicit checkpoint succeeded: " + dry_ckpt.output);
+            const auto dry_ckpt_j = nlohmann::json::parse(dry_ckpt.output);
+            require(dry_ckpt_j["preset"].get<std::string>().empty() && !dry_ckpt_j["preset_auto"].get<bool>(),
+                    "--dry-run explicit --checkpoint clears preset and preset_auto");
+          }
+
+          {
+            const fs::path doc_cache = scratch / "doc_cache";
+            const fs::path doc_spill = scratch / "doc_spill";
+            fs::create_directories(doc_cache / "w4a4");
+            fs::create_directories(doc_cache / "nvfp4");
+            fs::create_directories(doc_cache / "text-w4a16");
+            fs::create_directories(doc_cache / "prompts");
+            fs::create_directories(doc_spill);
+            std::ofstream(doc_cache / "nvfp4" / "k1.safetensors") << std::string(1024, 'a');
+            std::ofstream(doc_cache / "text-w4a16" / "t1.bin") << std::string(2048, 'b');
+            std::ofstream(doc_cache / "prompts" / "p1.bin") << std::string(512, 'c');
+
+            check::EnvGuard g_tc("TELA_CACHE", doc_cache.string()),
+                            g_sd("TELA_SPILL_DIR", doc_spill.string()),
+                            g_rb("TELA_RAM_BUDGET", "12gb"),
+                            g_vb("TELA_VRAM_BUDGET", "16gb"),
+                            g_pc("TELA_PRELOAD_CODECS", "on");
+
+            const cli::DoctorReport drep = cli::collect_doctor_report(0, scratch / "no_models_here");
+            require(drep.os_name == (h3::os::k_is_windows ? "windows" : "linux"), "doctor reports OS");
+            require(drep.spill_dir == doc_spill && drep.spill_writable && drep.spill_free_bytes > 0,
+                    "doctor probes spill_dir writable and free bytes");
+            require(drep.ram_budget_bytes == (std::size_t(12) << 30), "doctor reports TELA_RAM_BUDGET");
+            require(drep.env_overrides.count("TELA_RAM_BUDGET") == 1 &&
+                        drep.env_overrides.count("TELA_VRAM_BUDGET") == 1 &&
+                        drep.env_overrides.count("TELA_SPILL_DIR") == 1 &&
+                        drep.env_overrides.count("TELA_PRELOAD_CODECS") == 1,
+                    "doctor captures all active env overrides");
+            require(drep.cache_subdirs.size() >= 3, "doctor scans additional cache subdirs");
+            const auto djson = cli::doctor::to_json(drep);
+            require(djson["host"]["os"] == drep.os_name &&
+                        djson["host"].contains("effective_available_bytes") &&
+                        djson["host"].contains("pin_free_bytes") &&
+                        djson["host"].contains("allow_pin") &&
+                        djson["host"]["ram_budget_bytes"] == (std::size_t(12) << 30) &&
+                        djson["host"].contains("unified") &&
+                        djson["host"]["env"]["TELA_RAM_BUDGET"] == "12gb" &&
+                        djson["spill"]["dir"] == doc_spill.string() &&
+                        djson["spill"]["writable"] == true &&
+                        djson["assets"].contains("presets") &&
+                        djson["cache"].contains("subdirs") &&
+                        djson["gpu"].contains("unified"),
+                    "doctor JSON includes all upgraded diagnostics");
+
+            cli::DoctorReport rich = drep;
+            rich.cuda_ok = true;
+            rich.gpu_name = "RTX 4090";
+            rich.cc = 89;
+            rich.driver_version = 12080;
+            rich.runtime_version = 12080;
+            rich.support_status = "supported";
+            rich.vram_free_bytes = 20ull << 30;
+            rich.vram_total_bytes = 24ull << 30;
+            rich.models_dir = scratch;
+            rich.models_free_bytes = 50ull << 30;
+            rich.roots = {{scratch, "explicit", true}};
+            rich.missing_components = {"text_encoders", "vae"};
+            rich.presets = {"default.txt", "viggle-remake.txt"};
+            rich.codec_gazer = true;
+            const std::string rich_txt = cli::format_doctor_text(rich, false);
+            require(rich_txt.find("driver=12.8/rt=12.8") != std::string::npos &&
+                        rich_txt.find("te=0 vae=0 lora=0") != std::string::npos &&
+                        rich_txt.find("missing=text_encoders,vae") != std::string::npos &&
+                        rich_txt.find("free=50.0 GB") != std::string::npos &&
+                        rich_txt.find("codec_gazer=on") != std::string::npos &&
+                        rich_txt.find("os=" + rich.os_name) != std::string::npos &&
+                        rich_txt.find("TELA_RAM_BUDGET=12.0 GB") != std::string::npos &&
+                        rich_txt.find("spill") != std::string::npos &&
+                        rich_txt.find("presets=[default.txt, viggle-remake.txt]") != std::string::npos &&
+                        rich_txt.find("nvfp4=1") != std::string::npos,
+                    "doctor text renders all upgraded diagnostics cleanly:\n" + rich_txt);
+
+            const CliResult hlp_env = run_h3(h3_bin, {"--help"});
+            require(hlp_env.code == 0 && hlp_env.output.find("TELA_RAM_BUDGET") != std::string::npos &&
+                        hlp_env.output.find("TELA_SPILL_DIR") != std::string::npos,
+                    "--help env lists TELA_RAM_BUDGET and TELA_SPILL_DIR");
+          }
         }
 
         const fs::path aud_a = scratch / "voice1.wav", aud_b = scratch / "voice2.wav";

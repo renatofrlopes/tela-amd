@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -84,10 +85,99 @@ inline std::vector<std::string_view> split(std::string_view text, char separator
   }
 }
 
+inline std::vector<std::string_view> split_colon_modifiers(std::string_view value) {
+  std::vector<std::string_view> tokens;
+  std::size_t start = 0;
+  for (std::size_t i = 0; i < value.size(); ++i) {
+    if (value[i] != ':') continue;
+    const bool drive_at_start = (i == 1 && std::isalpha(static_cast<unsigned char>(value[0])) != 0);
+    const bool drive_after_eq =
+        (i >= 2 && value[i - 2] == '=' && std::isalpha(static_cast<unsigned char>(value[i - 1])) != 0);
+    if (drive_at_start || drive_after_eq) continue;
+    tokens.push_back(value.substr(start, i - start));
+    start = i + 1;
+  }
+  tokens.push_back(value.substr(start));
+  return tokens;
+}
+
 inline bool toggle(std::string_view key, std::string_view value, bool allow_true_false = true) {
   if (value.empty() || value == "on" || value == "1" || (allow_true_false && value == "true")) return true;
   if (value == "off" || value == "0" || (allow_true_false && value == "false")) return false;
   fail(key, value, "on or off");
+}
+
+struct TimeWindowMs {
+  int start_ms = -1;
+  int end_ms = -1;
+
+  bool operator==(const TimeWindowMs&) const noexcept = default;
+};
+
+inline bool try_parse_time_ms(std::string_view token, int& out_ms) noexcept {
+  if (token.size() < 2) return false;
+  const char last = token.back();
+  if (last != 's' && last != 'S') return false;
+  const bool is_ms = token.size() >= 3 && (token[token.size() - 2] == 'm' || token[token.size() - 2] == 'M');
+  if (is_ms) {
+    const std::string_view digits = token.substr(0, token.size() - 2);
+    if (digits.empty() ||
+        !std::all_of(digits.begin(), digits.end(), [](unsigned char c) { return std::isdigit(c) != 0; }))
+      return false;
+    int ms = 0;
+    const auto [stop, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), ms);
+    if (ec != std::errc{} || stop != digits.data() + digits.size() || ms < 0) return false;
+    out_ms = ms;
+    return true;
+  }
+  const std::string_view num = token.substr(0, token.size() - 1);
+  const unsigned char c0 = static_cast<unsigned char>(num.front());
+  if (!std::isdigit(c0) && c0 != '.') return false;
+  if (!std::all_of(num.begin(), num.end(), [](unsigned char c) { return std::isdigit(c) != 0 || c == '.'; }))
+    return false;
+  double sec = 0.0;
+  const auto [stop, ec] = std::from_chars(num.data(), num.data() + num.size(), sec);
+  if (ec != std::errc{} || stop != num.data() + num.size() || !std::isfinite(sec) || sec < 0.0) return false;
+  const double ms_d = std::round(sec * 1000.0);
+  if (!std::isfinite(ms_d) || ms_d < 0.0 || ms_d > double(std::numeric_limits<int>::max())) return false;
+  out_ms = int(ms_d);
+  return true;
+}
+
+inline bool looks_like_time_window(std::string_view text) noexcept {
+  if (text.empty() || text.find('-') == std::string_view::npos) return false;
+  bool has_digit = false;
+  for (unsigned char c : text) {
+    if (std::isdigit(c) != 0) {
+      has_digit = true;
+      continue;
+    }
+    if (c == '.' || c == '-' || c == '+' || c == 's' || c == 'S' || c == 'm' || c == 'M') continue;
+    return false;
+  }
+  return has_digit;
+}
+
+inline bool try_time_window_ms(std::string_view range, TimeWindowMs& out) noexcept {
+  const std::size_t dash = range.find('-');
+  if (dash == std::string_view::npos || range.find('-', dash + 1) != std::string_view::npos) return false;
+  int start_ms = -1, end_ms = -1;
+  if (!try_parse_time_ms(range.substr(0, dash), start_ms) || !try_parse_time_ms(range.substr(dash + 1), end_ms))
+    return false;
+  if (start_ms < 0 || end_ms <= start_ms) return false;
+  out = {start_ms, end_ms};
+  return true;
+}
+
+inline TimeWindowMs time_window_ms(std::string_view key, std::string_view value, std::string_view range) {
+  const std::vector<std::string_view> parts = split(range, '-');
+  if (parts.size() != 2 || parts[0].empty() || parts[1].empty())
+    fail(key, value, "wanted START-END with explicit 's' or 'ms' units (e.g. 0.4s-2.8s or 400ms-2800ms)");
+  int start_ms = -1, end_ms = -1;
+  if (!try_parse_time_ms(parts[0], start_ms) || !try_parse_time_ms(parts[1], end_ms))
+    fail(key, value, "wanted START-END with explicit 's' or 'ms' units (e.g. 0.4s-2.8s or 400ms-2800ms)");
+  if (end_ms <= start_ms) fail(key, value, "wanted 0 <= START < END");
+  return {start_ms, end_ms};
 }
 
 template <class T = float>
@@ -97,9 +187,43 @@ inline T positive(std::string_view key, std::string_view value, std::string_view
   return parsed;
 }
 
+inline std::size_t utf8_char_len(std::string_view s, std::size_t i) noexcept {
+  const auto b0 = static_cast<unsigned char>(s[i]);
+  if (b0 < 0x80u) return 1;
+  const std::size_t len = (b0 >= 0xC2u && b0 <= 0xDFu) ? 2 : (b0 >= 0xE0u && b0 <= 0xEFu) ? 3
+                                                           : (b0 >= 0xF0u && b0 <= 0xF4u) ? 4 : 0;
+  if (len == 0 || i + len > s.size()) return 0;
+  for (std::size_t k = 1; k < len; ++k) {
+    if ((static_cast<unsigned char>(s[i + k]) & 0xC0u) != 0x80u) return 0;
+  }
+  const auto b1 = static_cast<unsigned char>(s[i + 1]);
+  if ((b0 == 0xE0u && b1 < 0xA0u) || (b0 == 0xEDu && b1 >= 0xA0u) ||
+      (b0 == 0xF0u && b1 < 0x90u) || (b0 == 0xF4u && b1 >= 0x90u))
+    return 0;
+  return len;
+}
+
+inline bool is_valid_utf8(std::string_view s) noexcept {
+  for (std::size_t i = 0; i < s.size();) {
+    const std::size_t n = utf8_char_len(s, i);
+    if (n == 0) return false;
+    i += n;
+  }
+  return true;
+}
+
+inline std::filesystem::path path_from_utf8(std::string_view s) {
+  return std::filesystem::path(std::u8string_view(reinterpret_cast<const char8_t*>(s.data()), s.size()));
+}
+
+inline std::string utf8_from_path(const std::filesystem::path& p) {
+  const std::u8string u8 = p.u8string();
+  return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
 inline void set_path(std::filesystem::path& target, std::string_view key, std::string_view value) {
   if (value.empty()) fail(key, value, "is empty");
-  target = value;
+  target = path_from_utf8(value);
 }
 
 inline void set_opt_path(std::filesystem::path& target, std::string_view key, std::string_view value) {
@@ -189,7 +313,7 @@ inline bool has_drive_prefix(std::string_view s) noexcept {
 
 inline bool is_bare_filename(const std::filesystem::path& p) {
   if (p.empty() || p.is_absolute() || p.has_parent_path() || p.has_root_name()) return false;
-  const std::string s = p.string();
+  const std::string s = utf8_from_path(p);
   return s != "." && s != ".." && s.find('\\') == std::string::npos && !has_drive_prefix(s);
 }
 
@@ -212,9 +336,9 @@ inline std::filesystem::path expand_env_path(std::string_view raw) {
   if (s == "~") return os::home_dir();
   if (s.size() >= 2 && s[0] == '~' && (s[1] == '/' || s[1] == '\\')) {
     if (const std::filesystem::path home = os::home_dir(); !home.empty())
-      return home / std::filesystem::path(s.substr(2));
+      return home / path_from_utf8(s.substr(2));
   }
-  return std::filesystem::path(s);
+  return path_from_utf8(s);
 }
 
 inline std::filesystem::path normalize_comfy_models(const std::filesystem::path& p) {
@@ -265,43 +389,48 @@ inline std::vector<ModelRoot> model_search_roots(const std::filesystem::path& ex
 
 inline std::filesystem::path resolve_model(const std::filesystem::path& spec, std::string_view folder,
                                            std::span<const ModelRoot> roots, std::string_view role,
-                                           bool required = true) {
+                                           bool required = true, bool emit_log = true) {
   namespace fs = std::filesystem;
   if (spec.empty() || !is_bare_filename(spec)) {
-    if (!spec.empty()) log("model", std::string(role) + "=" + spec.string() + " [path]");
+    if (!spec.empty() && emit_log) log("model", std::string(role) + "=" + utf8_from_path(spec) + " [path]");
     return spec;
   }
   std::error_code ec;
   fs::path hit;
   const char* hit_src = nullptr;
   std::string shadows, tried;
+  const fs::path sub = path_from_utf8(folder);
   for (const ModelRoot& r : roots) {
-    const fs::path cand = r.dir / folder / spec;
+    const fs::path cand = r.dir / sub / spec;
     if (fs::exists(cand, ec) && !ec) {
       if (hit.empty()) { hit = cand; hit_src = r.source; }
-      else { if (!shadows.empty()) shadows += ", "; shadows += cand.string(); }
+      else { if (!shadows.empty()) shadows += ", "; shadows += utf8_from_path(cand); }
     } else {
       if (!tried.empty()) tried += ", ";
-      tried += cand.string() + " [" + r.source + "]";
+      tried += utf8_from_path(cand) + " [" + r.source + "]";
     }
   }
   if (!hit.empty()) {
-    log("model", std::string(role) + "=" + hit.string() + " [" + hit_src + "]" +
-                     (shadows.empty() ? "" : " (shadows " + shadows + ")"));
+    if (emit_log) {
+      log("model", std::string(role) + "=" + utf8_from_path(hit) + " [" + hit_src + "]" +
+                       (shadows.empty() ? "" : " (shadows " + shadows + ")"));
+    }
     return hit;
   }
-  if (!required) return roots.empty() ? spec : roots.front().dir / folder / spec;
-  throw std::runtime_error(std::string(role) + " '" + spec.string() + "' not found" +
+  if (!required) return roots.empty() ? spec : roots.front().dir / sub / spec;
+  throw std::runtime_error(std::string(role) + " '" + utf8_from_path(spec) + "' not found" +
                            (tried.empty() ? " (set TELA_MODELS or pass --models)" : " (searched: " + tried + ")"));
 }
 
 inline std::filesystem::path find_first_file(std::span<const ModelRoot> roots, std::string_view folder,
                                              std::span<const std::string_view> names) {
   std::error_code ec;
+  const std::filesystem::path sub = path_from_utf8(folder);
   for (const std::string_view name : names) {
+    const std::filesystem::path leaf = path_from_utf8(name);
     for (const ModelRoot& rt : roots) {
       if (rt.dir.empty()) continue;
-      const std::filesystem::path cand = rt.dir / folder / name;
+      const std::filesystem::path cand = rt.dir / sub / leaf;
       if (std::filesystem::is_regular_file(cand, ec) && !ec) return cand;
     }
   }
@@ -317,13 +446,13 @@ inline std::filesystem::path resolve_models_dir(const std::filesystem::path& exp
 
 inline std::filesystem::path default_cache_dir() {
   namespace fs = std::filesystem;
-  if (const std::string env = os::env_var("TELA_CACHE"); !env.empty()) return fs::path(env);
+  if (const std::string env = os::env_var("TELA_CACHE"); !env.empty()) return path_from_utf8(env);
   if (const fs::path home = os::home_dir(); !home.empty()) return home / ".cache" / "h3";
   return fs::temp_directory_path() / "h3";
 }
 
 inline std::filesystem::path default_spill_dir() {
-  if (const std::string env = os::env_var("TELA_SPILL_DIR"); !env.empty()) return std::filesystem::path(env);
+  if (const std::string env = os::env_var("TELA_SPILL_DIR"); !env.empty()) return path_from_utf8(env);
   return default_cache_dir() / "spill";
 }
 

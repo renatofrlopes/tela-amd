@@ -59,8 +59,9 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
     if (!lora::can_branch_down(br, fc1.out_features())) return false;
     int n_active = 0;
     for (const lora::Factors& f : br) {
-      if (f.rank <= 0 || f.scale == 0.f) continue;
-      if (f.rank % 8 != 0 || ++n_active > k_max_fused_branches) return false;
+      if (f.scale == 0.f) continue;
+      if (f.kind != lora::AdapterKind::lora || f.lora.rank <= 0) continue;
+      if (f.lora.rank % 8 != 0 || ++n_active > k_max_fused_branches) return false;
     }
     return true;
   };
@@ -73,7 +74,9 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
   const bool sq_format_ok = swiglu_shape_ok && fc1.format == linear::Format::int4 &&
                             fc1.w.group_size == fc2.w.group_size && fc2.w.lora_down != nullptr &&
                             fc1.w.bias == nullptr;
-  const bool sq_capable = sq_int8 || (sq_format_ok && ((sq_128 && !fc1.has_branch()) || (sq_256 && branch_fusable(fc1.branch))));
+  const bool sq_capable =
+      mlp.swiglu_quant &&
+      (sq_int8 || (sq_format_ok && ((sq_128 && !fc1.has_branch()) || (sq_256 && branch_fusable(fc1.branch)))));
   const bool sq_fusable = sq_capable && !c.tap.active() && (sq_int8 || sq_256 || !fc2.has_branch());
   const bool nvfp4_br_swiglu =
       swiglu_shape_ok && fc1.format == linear::Format::nvfp4 && branch_fusable(fc1.branch);
@@ -94,8 +97,11 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
        (!fuse_qnorm || emit_norm || detail::needs_qnorm_tmp(fc1.format, fc1.path, fc1.w)));
   const bool fuse_fc2_gate =
       (out_mode == detail::OutMode::add_gate) && linear::is_quantized(fc2.format) && gate_out->is_ranged();
+  const bool fuse_fc2_add_h =
+      (out_mode == detail::OutMode::add_h) && (fc2.format == linear::Format::bf16) && !fc2.has_branch() &&
+      hooks.post_fc2 == nullptr;
   const bool need_y_tmp =
-      (out_mode == detail::OutMode::add_h) || (out_mode == detail::OutMode::add_gate && !fuse_fc2_gate);
+      (out_mode == detail::OutMode::add_h && !fuse_fc2_add_h) || (out_mode == detail::OutMode::add_gate && !fuse_fc2_gate);
 
   const int end_row = r0_base + total_rows;
   for (int r0 = r0_base; r0 < end_row;) {
@@ -118,8 +124,11 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
         mlp.act == Activation::swiglu && !use_fused_swiglu &&
         (c.tap.active() || fc2.format == linear::Format::int4 ||
          (fc2.format == linear::Format::nvfp4 && (fc2.has_branch() || chunk_post_fc2)));
+    const bool fuse_gelu_tanh = mlp.act == Activation::gelu_tanh && fc2.format == linear::Format::int8 &&
+                                !c.tap.active() && !fc2.has_branch() && !chunk_post_fc2;
     const linear::Input fc2_in_kind =
         (mlp.act == Activation::swiglu && !use_fused_swiglu && !need_sw_strip) ? linear::Input::swiglu
+        : fuse_gelu_tanh                                                       ? linear::Input::gelu_tanh
                                                                                : linear::Input::plain;
 
     auto norm_tmp = need_norm_tmp ? c.alloc<__nv_bfloat16>(n, in_cols) : Tensor<__nv_bfloat16>{};
@@ -177,13 +186,15 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
       if (sq_emit_act) fc2_plain = act_buf;
     } else if (use_fused_swiglu) {
       if (c.record_perf) {
-        const char* sq_reason = c.tap.active()                         ? "hessian_capture"
+        const char* sq_reason = !mlp.swiglu_quant                      ? "user"
+                                : c.tap.active()                       ? "hessian_capture"
                                 : fc2.has_branch()                     ? "branch_lora"
                                 : chunk_post_fc2                       ? "ref_lora"
                                 : (fc1.format != linear::Format::int4) ? "mode"
                                                                        : "group_rank";
-        perf::state().swiglu_quant.hit(
-            false, sq_reason, fc1.format == linear::Format::int4 && !c.tap.active() && (sq_256 || !fc2.has_branch()) && !chunk_post_fc2);
+        perf::state().swiglu_quant.hit(false, sq_reason,
+                                       mlp.swiglu_quant && fc1.format == linear::Format::int4 && !c.tap.active() &&
+                                           (sq_256 || !fc2.has_branch()) && !chunk_post_fc2);
       }
       if (fc1.format == linear::Format::nvfp4 && fc1.has_branch()) {
         linear::SwiGLUBranch br[k_max_fused_branches]{};
@@ -217,13 +228,13 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                           chunk_r0, n, fc1_out, nullptr, fc1_in.plain, linear::Input::plain, c.stream);
       if (mlp.act == Activation::swiglu) {
         if (need_sw_strip) {
-          if (!branch_act) lora::swiglu_strip(fc1_out.data, 0, n, fc2.in_features(), act_buf.data, c.stream);
+          if (!branch_act) norm::swiglu_strip(fc1_out.data, 0, n, fc2.in_features(), act_buf.data, c.stream);
           fc2_plain = act_buf;
         } else {
           fc2_plain = fc1_out;
         }
       } else {
-        run_activation_inplace(mlp.act, fc1_out, c.stream);
+        if (!fuse_gelu_tanh) run_activation_inplace(mlp.act, fc1_out, c.stream);
         fc2_plain = fc1_out;
       }
       if (c.tap.active() && fc2_in_kind == linear::Input::plain)

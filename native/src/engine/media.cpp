@@ -2,6 +2,8 @@
 
 #include "core/os.h"
 #include "core/parse.h"
+#include "engine/inpaint.h"
+#include "models/common/fit.h"
 
 #include <algorithm>
 #include <array>
@@ -526,35 +528,43 @@ void check_file(const fs::path& file, const char* what) {
 }
 
 Clip read_clip(const fs::path& video, int max_frames, double target_fps) {
-  if (!std::isfinite(target_fps) || target_fps <= 0.0) fail("target_fps must be positive and finite");
+  if (!std::isfinite(target_fps) || target_fps < 0.0) fail("target_fps must be finite and non-negative");
   const ClipProbe info = probe_clip(video);
+  const bool keep_native_fps = (target_fps == 0.0);
+  const double eff_fps = keep_native_fps ? info.fps : target_fps;
   Clip clip;
   clip.width = info.width;
   clip.height = info.height;
-  clip.fps = target_fps;
+  clip.fps = eff_fps;
 
   std::future<std::vector<float>> audio_fut;
   if (info.has_audio) {
     audio_fut = std::async(std::launch::async, [&] { return read_stereo_pcm(video); });
   }
-  const int src_limit = max_frames > 0 ? int(std::ceil(max_frames * info.fps / target_fps)) + 2 : 0;
+  const int src_limit =
+      max_frames > 0 ? (keep_native_fps ? max_frames : int(std::ceil(max_frames * info.fps / eff_fps)) + 2) : 0;
   int source_frames = 0;
   std::vector<std::uint8_t> source = read_rgb(video, clip.width, clip.height, &source_frames, src_limit);
-  std::vector<int> picked = pick_frames(source_frames, info.fps, target_fps);
-  if (max_frames > 0 && int(picked.size()) > max_frames) picked.resize(static_cast<std::size_t>(max_frames));
-  bool is_identity = int(picked.size()) == source_frames;
-  for (int k = 0; is_identity && k < source_frames; ++k)
-    if (picked[k] != k) is_identity = false;
-  if (is_identity) {
+  if (keep_native_fps) {
     clip.frames = std::move(source);
     clip.count = source_frames;
   } else {
-    const std::size_t frame_bytes = std::size_t(clip.width) * clip.height * 3;
-    clip.frames.reserve(picked.size() * frame_bytes);
-    for (const int i : picked) {
-      clip.frames.insert(clip.frames.end(), source.begin() + std::size_t(i) * frame_bytes,
-                         source.begin() + std::size_t(i + 1) * frame_bytes);
-      ++clip.count;
+    std::vector<int> picked = pick_frames(source_frames, info.fps, eff_fps);
+    if (max_frames > 0 && int(picked.size()) > max_frames) picked.resize(static_cast<std::size_t>(max_frames));
+    bool is_identity = int(picked.size()) == source_frames;
+    for (int k = 0; is_identity && k < source_frames; ++k)
+      if (picked[k] != k) is_identity = false;
+    if (is_identity) {
+      clip.frames = std::move(source);
+      clip.count = source_frames;
+    } else {
+      const std::size_t frame_bytes = std::size_t(clip.width) * clip.height * 3;
+      clip.frames.reserve(picked.size() * frame_bytes);
+      for (const int i : picked) {
+        clip.frames.insert(clip.frames.end(), source.begin() + std::size_t(i) * frame_bytes,
+                           source.begin() + std::size_t(i + 1) * frame_bytes);
+        ++clip.count;
+      }
     }
   }
   if (info.has_audio) {
@@ -608,7 +618,8 @@ void write_clip(const h3_outputs& out, const fs::path& mp4, const VideoEncodeOpt
   const std::string fps_str = (std::abs(fps - std::round(fps)) < 1e-6)
                                   ? std::to_string(static_cast<long long>(std::llround(fps)))
                                   : std::format("{:.6g}", fps);
-  const fs::path sound = fs::path(mp4).concat(".f32");
+  fs::path sound = mp4;
+  sound.concat(".f32");
   const bool is_sound = out.audio_samples > 0;
   Args args = {"ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", std::to_string(out.width) + "x" + std::to_string(out.height), "-r", fps_str, "-i", "-"};
   if (is_sound) {
@@ -662,7 +673,8 @@ void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const V
   validate_video_encode(encode);
   if (inputs.empty()) fail("concat_clips: no input clips");
   if (!mp4.parent_path().empty()) fs::create_directories(mp4.parent_path());
-  const fs::path list_file = fs::path(mp4).concat(".concat.txt");
+  fs::path list_file = mp4;
+  list_file.concat(".concat.txt");
   std::string body;
   for (const fs::path& p : inputs) {
     const std::string abs = fs::absolute(p).string();
@@ -737,6 +749,35 @@ bool convert_openai_rgba_mask(const fs::path& src, const fs::path& dst) {
   }
   write_png_fast(rgb.data(), w, h, dst);
   return true;
+}
+
+ControlFrames fit_control_frames(const std::uint8_t* src_rgb, int src_frames, int src_w, int src_h,
+                                 int target_frames, int target_w, int target_h) {
+  if (!src_rgb || src_frames <= 0 || src_w <= 0 || src_h <= 0 || target_frames <= 0 || target_w <= 0 || target_h <= 0)
+    throw std::invalid_argument("controlnet: invalid control frame dimensions");
+  const int used = std::min(src_frames, target_frames);
+  std::vector<std::uint8_t> rgb = vae::fit_cover(src_rgb, used, src_w, src_h, target_w, target_h);
+  const int held_last = std::max(0, target_frames - src_frames);
+  if (held_last > 0) {
+    const std::size_t frame_bytes = std::size_t(target_w) * std::size_t(target_h) * 3;
+    rgb.resize(frame_bytes * std::size_t(target_frames));
+    const std::uint8_t* last = rgb.data() + frame_bytes * std::size_t(used - 1);
+    for (int f = used; f < target_frames; ++f)
+      std::memcpy(rgb.data() + frame_bytes * std::size_t(f), last, frame_bytes);
+  }
+  return {std::move(rgb), src_w, src_h, src_frames, target_w, target_h, target_frames, held_last};
+}
+
+ControlFrames load_control_frames(const std::filesystem::path& path, int target_frames, int target_w, int target_h,
+                                  double target_fps) {
+  check_file(path, "control");
+  if (inpaint::is_image_path(path)) {
+    const Picture pic = read_picture(path);
+    return fit_control_frames(pic.rgb.data(), 1, pic.width, pic.height, target_frames, target_w, target_h);
+  }
+  const Clip clip = read_clip(path, target_frames, target_fps);
+  if (clip.count <= 0) throw std::runtime_error("controlnet: " + parse::utf8_from_path(path) + " has no frames");
+  return fit_control_frames(clip.frames.data(), clip.count, clip.width, clip.height, target_frames, target_w, target_h);
 }
 
 }

@@ -6,6 +6,7 @@
 #include "kernels/attn/attn.h"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/buffers.h"
+#include "kernels/conv/conv1d.h"
 #include "kernels/flash/flash.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/linear.h"
@@ -959,8 +960,8 @@ void bench_vae_hbm(BenchCtx& ctx) {
     fill_f32(d_x.ptr, (act_b * n_slots) / 4, 0.25f, ctx.stream);
     fill_f32(d_alpha.ptr, cols, 1.5f, ctx.stream);
     auto t = measure_kernel_3way(n_slots, ctx.stream, [&](int slot, cudaStream_t s) {
-      audio_vae::launch_snake({d_x.as<float>(slot * act_b), rows, cols, pad},
-                              {d_y.as<float>(slot * act_b), rows, cols, pad}, d_alpha.as<float>(), s);
+      kernels::snake1d({d_x.as<float>(slot * act_b), rows, cols, pad, audio_vae::k_streams}, d_alpha.as<float>(),
+                       {d_y.as<float>(slot * act_b), rows, cols, pad, audio_vae::k_streams}, s);
     });
     ctx.record_hbm("audio_vae::snake", "2x65536x128", 2ull * audio_vae::k_streams * rows * cols * 4, t);
   }
@@ -1049,8 +1050,8 @@ void bench_dit_gemm(BenchCtx& ctx, const ShapeCase& sc) {
     fill_bf16(d_a1.ptr, std::size_t(k_dit_rank) * k, 0.02f, ctx.stream);
     fill_bf16(d_b1.ptr, std::size_t(n) * k_dit_rank, 0.02f, ctx.stream);
     const std::array<lora::Factors, 2> stack = {{
-        {d_a0.as<__nv_bfloat16>(), d_b0.as<__nv_bfloat16>(), k_dit_rank, n, 1.0f, 0},
-        {d_a1.as<__nv_bfloat16>(), d_b1.as<__nv_bfloat16>(), k_dit_rank, n, 1.0f, 0},
+        lora::Factors::make_lora(d_a0.as<__nv_bfloat16>(), d_b0.as<__nv_bfloat16>(), k_dit_rank, n, 1.0f, 1.0f, 1.0f),
+        lora::Factors::make_lora(d_a1.as<__nv_bfloat16>(), d_b1.as<__nv_bfloat16>(), k_dit_rank, n, 1.0f, 1.0f, 1.0f),
     }};
     const std::size_t sc_b = align256(lora::branch_scratch_bytes(stack, m, k, linear::Input::plain, true, n));
     const std::size_t x_b = align256(std::size_t(m) * k * 2), h_b = align256(std::size_t(m) * n * 2);
