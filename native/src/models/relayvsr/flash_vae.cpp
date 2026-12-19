@@ -447,6 +447,7 @@ void RelayFlashVae::run_decode_frame(const __nv_bfloat16* lr_padded_dev, int con
   auto x = ctx.alloc<__nv_bfloat16>(rows, cfg_.dim);
   {
     auto enc_sc = ctx.scope();
+    const int stride4 = cfg_.latent_stride / 4;
     const int h1 = h_lq / 2, w1 = w_lq / 2;
     const int h2 = h1 / 2, w2 = w1 / 2;
     auto c0 = ctx.alloc<__nv_bfloat16>(h1 * w1, 64);
@@ -490,7 +491,7 @@ void RelayFlashVae::run_decode_frame(const __nv_bfloat16* lr_padded_dev, int con
     p4.c_in = 128;
     p4.c_out = 128;
     p4.kt = 1;
-    p4.stride = 2;
+    p4.stride = stride4;
     p4.pad_top = 1;
     p4.pad_left = 1;
     p4.pad_t = 0;
@@ -513,10 +514,12 @@ void RelayFlashVae::run_decode_frame(const __nv_bfloat16* lr_padded_dev, int con
     norm::silu(h.data, std::size_t(rows) * cfg_.spatial_head_dim, stream);
     w_.residual_proj.forward(ctx, h, r);
     if (out_u8_dev != nullptr) {
-      ops::fused_residual_bicubic_x2_u8(r.data, lr_padded_dev, out_u8_dev, h_lat, w_lat, out_h, out_w, detail, stream);
+      ops::fused_residual_bicubic_u8(r.data, lr_padded_dev, out_u8_dev, h_lat, w_lat, out_h, out_w, detail,
+                                     cfg_.upscale_factor, stream);
     }
     if (out_f32_dev != nullptr) {
-      ops::fused_residual_bicubic_x2_f32(r.data, lr_padded_dev, out_f32_dev, h_lat, w_lat, out_h, out_w, detail, stream);
+      ops::fused_residual_bicubic_f32(r.data, lr_padded_dev, out_f32_dev, h_lat, w_lat, out_h, out_w, detail,
+                                      cfg_.upscale_factor, stream);
     }
   }
 }
@@ -606,7 +609,7 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, const std::uint8_t
 
   auto retire_d2h_slot = [&](int slot) {
     if (!d2h_busy[slot]) return;
-    d2h_done[slot].sync();
+    gpu::sync_download(d2h_done[slot]);
     d2h_busy[slot] = false;
     const int pf = pending_frame[slot];
     pending_frame[slot] = -1;
@@ -635,7 +638,7 @@ void RelayFlashVae::decode(const __nv_bfloat16* z0_fhwc_host, const std::uint8_t
       if (async_u8) {
         const int islot = in_buf_idx;
         if (in_busy[islot]) {
-          in_consumed[islot].sync();
+          gpu::sync_stage(in_consumed[islot]);
           in_busy[islot] = false;
         }
         std::memcpy(in_pin[islot], src_u8, in_frame_bytes);

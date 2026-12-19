@@ -71,14 +71,17 @@ constexpr int gram_floats = head_dim * k_gram_stride;
 #endif
 
 template <bool from_samples>
-__global__ void __launch_bounds__(k_gram_threads) factor_kernel(const Source src, const __nv_bfloat16* q_samples, const Domain domain, __nv_bfloat16* factor) {
+__global__ void __launch_bounds__(k_gram_threads)
+    factor_kernel(const Source src, const __nv_bfloat16* q_samples, const Domain domain, __nv_bfloat16* factor) {
   extern __shared__ __align__(16) float smem[];
   float* m = smem;
-  float* batch = smem + gram_floats;
+  float* batch = smem + gram_floats;  // tela-amd: gram_floats (packed under HIP)
+  float* mean = batch + 32 * head_dim;
   __shared__ float ridge, diagonal;
   const int h = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int count = domain.video_tokens / k_leaf;
   const int i = threadIdx.x >> 3, group = threadIdx.x & 7;
+  float sum_col = 0.f;
 #pragma unroll
   for (int quarter = 0; quarter < 4; ++quarter)
 #pragma unroll
@@ -90,7 +93,9 @@ __global__ void __launch_bounds__(k_gram_threads) factor_kernel(const Source src
     if (first + warp < count) {
       float x[4];
       if constexpr (from_samples) {
-        unpack_bf16x4(*reinterpret_cast<const uint2*>(q_samples + (std::size_t(first + warp) * domain.heads + h) * head_dim + 4 * lane), x);
+        unpack_bf16x4(
+            *reinterpret_cast<const uint2*>(q_samples + (std::size_t(first + warp) * domain.heads + h) * head_dim + 4 * lane),
+            x);
       } else {
         load_head_row(src.q, src.q_norm, src, domain.rows[domain.samples[first + warp]], h, lane, x);
       }
@@ -98,6 +103,9 @@ __global__ void __launch_bounds__(k_gram_threads) factor_kernel(const Source src
     }
     __syncthreads();
     const int n_rows = min(32, count - first);
+    if (threadIdx.x < head_dim) {
+      for (int r = 0; r < n_rows; ++r) sum_col += batch[r * head_dim + threadIdx.x];
+    }
     for (int quarter = 0; quarter < 4; ++quarter) {
       float p0 = 0.f, p1 = 0.f, p2 = 0.f, p3 = 0.f;
       for (int r = 0; r < n_rows; ++r) {
@@ -118,13 +126,21 @@ __global__ void __launch_bounds__(k_gram_threads) factor_kernel(const Source src
     __syncthreads();
   }
   const float inv_count = 1.f / float(count);
+  if (threadIdx.x < head_dim) mean[threadIdx.x] = sum_col * inv_count;
+  __syncthreads();
+  const float mi = mean[i];
 #pragma unroll
-  for (int quarter = 0; quarter < 4; ++quarter)
+  for (int quarter = 0; quarter < 4; ++quarter) {
+    const int col = quarter * 32 + group * 4;
+    const float4 mj = *reinterpret_cast<const float4*>(mean + col);
+    const float mjv[4] = {mj.x, mj.y, mj.z, mj.w};
 #pragma unroll
-    for (int e = 0; e < 4; ++e) {
-      const int col = quarter * 32 + group * 4 + e;
-      if (gram_kept(i, col)) m[gram_at(i, col)] *= inv_count;
-    }
+    for (int e = 0; e < 4; ++e)
+      if (gram_kept(i, col + e)) m[gram_at(i, col + e)] = fmaf(-mi, mjv[e], m[gram_at(i, col + e)] * inv_count);
+  }
+  __syncthreads();
+  if (threadIdx.x < head_dim)
+    m[gram_at(threadIdx.x, threadIdx.x)] = fmaxf(m[gram_at(threadIdx.x, threadIdx.x)], 0.f);
   __syncthreads();
   if (threadIdx.x == 0) {
     float trace = 0.f;
@@ -149,7 +165,8 @@ __global__ void __launch_bounds__(k_gram_threads) factor_kernel(const Source src
   }
   if (row < head_dim)
     for (int j = 0; j < head_dim; j += 2) {
-      const __nv_bfloat162 pair = __floats2bfloat162_rn(j <= row ? m[gram_at(row, j)] : 0.f, j + 1 <= row ? m[gram_at(row, j + 1)] : 0.f);
+      const __nv_bfloat162 pair = __floats2bfloat162_rn(j <= row ? m[gram_at(row, j)] : 0.f,
+                                                        j + 1 <= row ? m[gram_at(row, j + 1)] : 0.f);
       *reinterpret_cast<__nv_bfloat162*>(&factor[(std::size_t(h) * head_dim + row) * head_dim + j]) = pair;
     }
 }
@@ -290,7 +307,9 @@ void fit_factor(const Source& src, const Domain& domain, __nv_bfloat16* factor, 
 
 namespace detail {
 
-std::size_t factor_smem_bytes() noexcept { return (gram_floats + 32 * head_dim) * sizeof(float); }  // tela-amd: gram_floats
+std::size_t factor_smem_bytes() noexcept {
+  return (gram_floats + 32 * head_dim + head_dim) * sizeof(float);  // tela-amd: gram_floats
+}
 
 std::size_t project_smem_bytes() noexcept {
   return k_project_tri_blocks * 16 * 16 * sizeof(__nv_bfloat16) +

@@ -419,6 +419,8 @@ void set(tela_engine& e, const char* const* options, int count) {
     target = probed->family;
     primary_spec = probed->spec;
     validate_control(next, primary_spec, true);
+    validate_dials(next, primary_spec);
+    validate_prompt_refs(next, primary_spec);
     if (target->validate) target->validate(next);
   } else {
     try {
@@ -444,6 +446,8 @@ void set(tela_engine& e, const char* const* options, int count) {
           "checkpoint");
     }
     validate_control(next, primary_spec, true);
+    validate_dials(next, primary_spec);
+    validate_prompt_refs(next, primary_spec);
     if (target->validate) target->validate(next);
     resolved_up = resolve_and_validate_upscaler(next, primary_spec);
   }

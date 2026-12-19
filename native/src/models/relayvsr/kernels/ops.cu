@@ -16,38 +16,53 @@ namespace tela::models::relayvsr::ops {
 namespace {
 
 constexpr int k_threads = 256;
-constexpr int k_unshuffle = 8;
-constexpr int k_unshuffle_cols = 3 * k_unshuffle * k_unshuffle;
 constexpr int k_flash_res_cols = 768;
 constexpr float k_bf16_tiny = 1.17549435e-38f;
 
 __device__ __forceinline__ float silu_f32(float v) { return v / (1.0f + __expf(-v)); }
 
-__global__ void u8_to_lq_unshuffle8_kernel(const std::uint8_t* __restrict__ rgb_u8,
-                                           __nv_bfloat16* __restrict__ out_rows, int frames, int h_in, int w_in,
-                                           int h_lat, int w_lat) {
-  const std::size_t num_rows = std::size_t(frames) * h_lat * w_lat;
-  const std::size_t total = num_rows * k_unshuffle_cols;
+template <int Unshuffle, int Upsample>
+__global__ void u8_to_lq_kernel(const std::uint8_t* __restrict__ rgb_u8, __nv_bfloat16* __restrict__ out_rows,
+                                int frames, int h_in, int w_in, int h_lat, int w_lat) {
+  constexpr int k_cols = 3 * Unshuffle * Unshuffle;
+  const std::size_t total = std::size_t(frames) * h_lat * w_lat * k_cols;
   const std::size_t idx = std::size_t(blockIdx.x) * k_threads + threadIdx.x;
   if (idx >= total) return;
 
-  const std::size_t row = idx / k_unshuffle_cols;
-  const int col = int(idx - row * k_unshuffle_cols);
-  const int c = col >> 6;
-  const int rem_c = col & 63;
-  const int dy = rem_c >> 3;
-  const int dx = rem_c & 7;
+  const std::size_t row = idx / k_cols;
+  const int col = int(idx - row * k_cols);
+  const int c = col / (Unshuffle * Unshuffle);
+  const int rem_c = col - c * (Unshuffle * Unshuffle);
+  const int dy = rem_c / Unshuffle;
+  const int dx = rem_c - dy * Unshuffle;
 
   const int lx = int(row % w_lat);
   const std::size_t rem_r = row / w_lat;
   const int ly = int(rem_r % h_lat);
   const int f = int(rem_r / h_lat);
+  const std::uint8_t* plane = rgb_u8 + std::size_t(f) * h_in * w_in * 3;
 
-  const int sy = min(ly * 8 + dy, h_in - 1);
-  const int sx = min(lx * 8 + dx, w_in - 1);
-  const std::uint8_t px = rgb_u8[((std::size_t(f) * h_in + sy) * w_in + sx) * 3 + c];
-  const float val = float(px) * (2.0f / 255.0f) - 1.0f;
-  out_rows[idx] = __float2bfloat16_rn(val);
+  float val;
+  if constexpr (Upsample == 1) {
+    const int sy = min(ly * Unshuffle + dy, h_in - 1);
+    const int sx = min(lx * Unshuffle + dx, w_in - 1);
+    val = float(plane[(std::size_t(sy) * w_in + sx) * 3 + c]);
+  } else {
+    const float fy = fmaf(float(ly * Unshuffle + dy) + 0.5f, 1.0f / float(Upsample), -0.5f);
+    const float fx = fmaf(float(lx * Unshuffle + dx) + 0.5f, 1.0f / float(Upsample), -0.5f);
+    const float y0f = floorf(fy), x0f = floorf(fx);
+    const float wy = fy - y0f, wx = fx - x0f;
+    const int y0 = min(max(int(y0f), 0), h_in - 1), y1 = min(max(int(y0f) + 1, 0), h_in - 1);
+    const int x0 = min(max(int(x0f), 0), w_in - 1), x1 = min(max(int(x0f) + 1, 0), w_in - 1);
+    const float v00 = float(plane[(std::size_t(y0) * w_in + x0) * 3 + c]);
+    const float v01 = float(plane[(std::size_t(y0) * w_in + x1) * 3 + c]);
+    const float v10 = float(plane[(std::size_t(y1) * w_in + x0) * 3 + c]);
+    const float v11 = float(plane[(std::size_t(y1) * w_in + x1) * 3 + c]);
+    const float top = fmaf(v01 - v00, wx, v00);
+    const float bot = fmaf(v11 - v10, wx, v10);
+    val = fmaf(bot - top, wy, top);
+  }
+  out_rows[idx] = __float2bfloat16_rn(fmaf(val, 2.0f / 255.0f, -1.0f));
 }
 
 __global__ void __launch_bounds__(k_threads)
@@ -487,14 +502,26 @@ __global__ void __launch_bounds__(128, 4)
   }
 }
 
-__device__ __forceinline__ void eval_bicubic_x2_pixel(const __nv_bfloat16* __restrict__ lr_padded, int h_lq, int w_lq,
-                                                      int y, int x, float (&out_rgb)[3]) {
-  constexpr float k_w_even[4] = {-9.0f / 256.0f, 67.0f / 256.0f, 225.0f / 256.0f, -27.0f / 256.0f};
-  constexpr float k_w_odd[4] = {-27.0f / 256.0f, 225.0f / 256.0f, 67.0f / 256.0f, -9.0f / 256.0f};
-  const bool y_odd = (y & 1) != 0;
-  const bool x_odd = (x & 1) != 0;
-  const int ky0 = (y >> 1) - (y_odd ? 1 : 2);
-  const int kx0 = (x >> 1) - (x_odd ? 1 : 2);
+// Keys cubic, a = -0.75: at Scale 2 both phases are ieee-exact dyadic, matching the x2 table they replace.
+template <int Scale>
+__device__ __forceinline__ int bicubic_taps(int p, float (&w)[4]) {
+  constexpr float k_a = -0.75f;
+  const float src = fmaf(float(p) + 0.5f, 1.0f / float(Scale), -0.5f);
+  const float base = floorf(src);
+  const float t = src - base, u = 1.0f - t, t1 = t + 1.0f;
+  w[0] = ((k_a * t1 - 5.0f * k_a) * t1 + 8.0f * k_a) * t1 - 4.0f * k_a;
+  w[1] = ((k_a + 2.0f) * t - (k_a + 3.0f)) * t * t + 1.0f;
+  w[2] = ((k_a + 2.0f) * u - (k_a + 3.0f)) * u * u + 1.0f;
+  w[3] = 1.0f - w[0] - w[1] - w[2];
+  return int(base) - 1;
+}
+
+template <int Scale>
+__device__ __forceinline__ void eval_bicubic_pixel(const __nv_bfloat16* __restrict__ lr_padded, int h_lq, int w_lq,
+                                                   int y, int x, float (&out_rgb)[3]) {
+  float wy4[4], wx4[4];
+  const int ky0 = bicubic_taps<Scale>(y, wy4);
+  const int kx0 = bicubic_taps<Scale>(x, wx4);
 
   int xs[4];
 #pragma unroll
@@ -504,42 +531,44 @@ __device__ __forceinline__ void eval_bicubic_x2_pixel(const __nv_bfloat16* __res
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
     const int sy = min(max(ky0 + i, 0), h_lq - 1);
-    const float wy = y_odd ? k_w_odd[i] : k_w_even[i];
     const __nv_bfloat16* row_ptr = lr_padded + std::size_t(sy) * w_lq * 3;
     float row_acc[3] = {0.0f, 0.0f, 0.0f};
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const float wx = x_odd ? k_w_odd[j] : k_w_even[j];
       const __nv_bfloat16* px = row_ptr + std::size_t(xs[j]) * 3;
-      row_acc[0] = fmaf(__bfloat162float(px[0]), wx, row_acc[0]);
-      row_acc[1] = fmaf(__bfloat162float(px[1]), wx, row_acc[1]);
-      row_acc[2] = fmaf(__bfloat162float(px[2]), wx, row_acc[2]);
+      row_acc[0] = fmaf(__bfloat162float(px[0]), wx4[j], row_acc[0]);
+      row_acc[1] = fmaf(__bfloat162float(px[1]), wx4[j], row_acc[1]);
+      row_acc[2] = fmaf(__bfloat162float(px[2]), wx4[j], row_acc[2]);
     }
-    acc[0] = fmaf(row_acc[0], wy, acc[0]);
-    acc[1] = fmaf(row_acc[1], wy, acc[1]);
-    acc[2] = fmaf(row_acc[2], wy, acc[2]);
+    acc[0] = fmaf(row_acc[0], wy4[i], acc[0]);
+    acc[1] = fmaf(row_acc[1], wy4[i], acc[1]);
+    acc[2] = fmaf(row_acc[2], wy4[i], acc[2]);
   }
   out_rgb[0] = acc[0];
   out_rgb[1] = acc[1];
   out_rgb[2] = acc[2];
 }
 
+// smem halo is 16 / Scale + 4: the cta's 16x16 tile plus the cubic's two taps each side, or s_lr overruns.
+template <int Scale>
 __global__ void __launch_bounds__(256)
-    fused_residual_bicubic_x2_u8_kernel(const __nv_bfloat16* __restrict__ res_tokens,
-                                        const __nv_bfloat16* __restrict__ lr_padded,
-                                        std::uint8_t* __restrict__ out_rgb_u8, int h_lat, int w_lat, int out_h,
-                                        int out_w, float detail) {
-  __shared__ float s_lr[12][12][3];
-  const int h_lq = h_lat * 8;
-  const int w_lq = w_lat * 8;
+    fused_residual_bicubic_u8_kernel(const __nv_bfloat16* __restrict__ res_tokens,
+                                     const __nv_bfloat16* __restrict__ lr_padded,
+                                     std::uint8_t* __restrict__ out_rgb_u8, int h_lat, int w_lat, int out_h,
+                                     int out_w, float detail) {
+  constexpr int k_stride = 16 / Scale;
+  constexpr int k_halo = k_stride + 4;
+  __shared__ float s_lr[k_halo][k_halo][3];
+  const int h_lq = h_lat * k_stride;
+  const int w_lq = w_lat * k_stride;
   const int tile_x0 = int(blockIdx.x) * 16;
   const int tile_y0 = int(blockIdx.y) * 16;
-  const int kx_base = (tile_x0 >> 1) - 2;
-  const int ky_base = (tile_y0 >> 1) - 2;
+  const int kx_base = tile_x0 / Scale - 2;
+  const int ky_base = tile_y0 / Scale - 2;
   const int tid = int(threadIdx.y) * 16 + int(threadIdx.x);
-  if (tid < 144) {
-    const int sy_l = tid / 12;
-    const int sx_l = tid - sy_l * 12;
+  if (tid < k_halo * k_halo) {
+    const int sy_l = tid / k_halo;
+    const int sx_l = tid - sy_l * k_halo;
     const int sy = min(max(ky_base + sy_l, 0), h_lq - 1);
     const int sx = min(max(kx_base + sx_l, 0), w_lq - 1);
     const __nv_bfloat16* px = lr_padded + (std::size_t(sy) * w_lq + sx) * 3;
@@ -553,28 +582,23 @@ __global__ void __launch_bounds__(256)
   const int y = tile_y0 + int(threadIdx.y);
   if (x >= out_w || y >= out_h) return;
 
-  constexpr float k_w_even[4] = {-9.0f / 256.0f, 67.0f / 256.0f, 225.0f / 256.0f, -27.0f / 256.0f};
-  constexpr float k_w_odd[4] = {-27.0f / 256.0f, 225.0f / 256.0f, 67.0f / 256.0f, -9.0f / 256.0f};
-  const bool y_odd = (y & 1) != 0;
-  const bool x_odd = (x & 1) != 0;
-  const int ly0 = ((int(threadIdx.y) >> 1) + (y_odd ? 1 : 0));
-  const int lx0 = ((int(threadIdx.x) >> 1) + (x_odd ? 1 : 0));
+  float wy4[4], wx4[4];
+  const int ly0 = bicubic_taps<Scale>(y, wy4) - ky_base;
+  const int lx0 = bicubic_taps<Scale>(x, wx4) - kx_base;
 
   float rgb[3] = {0.0f, 0.0f, 0.0f};
 #pragma unroll
   for (int i = 0; i < 4; ++i) {
-    const float wy = y_odd ? k_w_odd[i] : k_w_even[i];
     float row_acc[3] = {0.0f, 0.0f, 0.0f};
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const float wx = x_odd ? k_w_odd[j] : k_w_even[j];
-      row_acc[0] = fmaf(s_lr[ly0 + i][lx0 + j][0], wx, row_acc[0]);
-      row_acc[1] = fmaf(s_lr[ly0 + i][lx0 + j][1], wx, row_acc[1]);
-      row_acc[2] = fmaf(s_lr[ly0 + i][lx0 + j][2], wx, row_acc[2]);
+      row_acc[0] = fmaf(s_lr[ly0 + i][lx0 + j][0], wx4[j], row_acc[0]);
+      row_acc[1] = fmaf(s_lr[ly0 + i][lx0 + j][1], wx4[j], row_acc[1]);
+      row_acc[2] = fmaf(s_lr[ly0 + i][lx0 + j][2], wx4[j], row_acc[2]);
     }
-    rgb[0] = fmaf(row_acc[0], wy, rgb[0]);
-    rgb[1] = fmaf(row_acc[1], wy, rgb[1]);
-    rgb[2] = fmaf(row_acc[2], wy, rgb[2]);
+    rgb[0] = fmaf(row_acc[0], wy4[i], rgb[0]);
+    rgb[1] = fmaf(row_acc[1], wy4[i], rgb[1]);
+    rgb[2] = fmaf(row_acc[2], wy4[i], rgb[2]);
   }
 
   if (detail != 0.0f && res_tokens != nullptr) {
@@ -595,16 +619,17 @@ __global__ void __launch_bounds__(256)
   }
 }
 
-__global__ void fused_residual_bicubic_x2_f32_kernel(const __nv_bfloat16* __restrict__ res_tokens,
-                                                     const __nv_bfloat16* __restrict__ lr_padded,
-                                                     float* __restrict__ out_chw_f32, int h_lat, int w_lat, int out_h,
-                                                     int out_w, float detail) {
+template <int Scale>
+__global__ void fused_residual_bicubic_f32_kernel(const __nv_bfloat16* __restrict__ res_tokens,
+                                                  const __nv_bfloat16* __restrict__ lr_padded,
+                                                  float* __restrict__ out_chw_f32, int h_lat, int w_lat, int out_h,
+                                                  int out_w, float detail) {
   const int x = int(blockIdx.x) * 16 + int(threadIdx.x);
   const int y = int(blockIdx.y) * 16 + int(threadIdx.y);
   if (x >= out_w || y >= out_h) return;
 
   float rgb[3];
-  eval_bicubic_x2_pixel(lr_padded, h_lat * 8, w_lat * 8, y, x, rgb);
+  eval_bicubic_pixel<Scale>(lr_padded, h_lat * (16 / Scale), w_lat * (16 / Scale), y, x, rgb);
 
   if (detail != 0.0f && res_tokens != nullptr) {
     const int ly = y >> 4;
@@ -625,13 +650,18 @@ __global__ void fused_residual_bicubic_x2_f32_kernel(const __nv_bfloat16* __rest
 
 }
 
-void u8_to_lq_unshuffle8(const std::uint8_t* rgb_u8, __nv_bfloat16* out_rows, int frames, int h_in, int w_in, int h_lat,
-                         int w_lat, cudaStream_t stream) {
-  TELA_CHECK(rgb_u8 && out_rows && frames > 0 && h_in > 0 && w_in > 0 && h_lat > 0 && w_lat > 0,
-           "relayvsr::u8_to_lq_unshuffle8: invalid args");
-  const std::size_t total = std::size_t(frames) * h_lat * w_lat * k_unshuffle_cols;
-  u8_to_lq_unshuffle8_kernel<<<blocks_for(total, k_threads), k_threads, 0, stream>>>(rgb_u8, out_rows, frames, h_in,
-                                                                                     w_in, h_lat, w_lat);
+void u8_to_lq(const std::uint8_t* rgb_u8, __nv_bfloat16* out_rows, int frames, int h_in, int w_in, int h_lat,
+              int w_lat, int upscale_factor, cudaStream_t stream) {
+  TELA_CHECK(rgb_u8 && out_rows && frames > 0 && h_in > 0 && w_in > 0 && h_lat > 0 && w_lat > 0 &&
+                 (upscale_factor == 2 || upscale_factor == 4),
+             "relayvsr::u8_to_lq: invalid args");
+  const int unshuffle = 4 * upscale_factor;
+  const std::size_t total = std::size_t(frames) * h_lat * w_lat * 3 * unshuffle * unshuffle;
+  const unsigned grid = blocks_for(total, k_threads);
+  if (upscale_factor == 2)
+    u8_to_lq_kernel<8, 1><<<grid, k_threads, 0, stream>>>(rgb_u8, out_rows, frames, h_in, w_in, h_lat, w_lat);
+  else
+    u8_to_lq_kernel<16, 4><<<grid, k_threads, 0, stream>>>(rgb_u8, out_rows, frames, h_in, w_in, h_lat, w_lat);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -781,28 +811,37 @@ void qkv_rope_norm_hd64(const __nv_bfloat16* qkv_in, const __nv_bfloat16* key_no
   CUDA_CHECK(cudaGetLastError());
 }
 
-void fused_residual_bicubic_x2_u8(const __nv_bfloat16* res_tokens, const __nv_bfloat16* lr_padded,
-                                  std::uint8_t* out_rgb_u8, int h_lat, int w_lat, int out_h, int out_w, float detail,
-                                  cudaStream_t stream) {
+void fused_residual_bicubic_u8(const __nv_bfloat16* res_tokens, const __nv_bfloat16* lr_padded,
+                               std::uint8_t* out_rgb_u8, int h_lat, int w_lat, int out_h, int out_w, float detail,
+                               int upscale_factor, cudaStream_t stream) {
   TELA_CHECK(lr_padded && out_rgb_u8 && h_lat > 0 && w_lat > 0 && out_h > 0 && out_w > 0 && out_h <= h_lat * 16 &&
-               out_w <= w_lat * 16,
-           "relayvsr::fused_residual_bicubic_x2_u8: invalid args");
+                 out_w <= w_lat * 16 && (upscale_factor == 2 || upscale_factor == 4),
+             "relayvsr::fused_residual_bicubic_u8: invalid args");
   const dim3 block(16, 16);
   const dim3 grid(static_cast<unsigned>((out_w + 15) / 16), static_cast<unsigned>((out_h + 15) / 16));
-  fused_residual_bicubic_x2_u8_kernel<<<grid, block, 0, stream>>>(res_tokens, lr_padded, out_rgb_u8, h_lat, w_lat,
-                                                                  out_h, out_w, detail);
+  if (upscale_factor == 2)
+    fused_residual_bicubic_u8_kernel<2>
+        <<<grid, block, 0, stream>>>(res_tokens, lr_padded, out_rgb_u8, h_lat, w_lat, out_h, out_w, detail);
+  else
+    fused_residual_bicubic_u8_kernel<4>
+        <<<grid, block, 0, stream>>>(res_tokens, lr_padded, out_rgb_u8, h_lat, w_lat, out_h, out_w, detail);
   CUDA_CHECK(cudaGetLastError());
 }
 
-void fused_residual_bicubic_x2_f32(const __nv_bfloat16* res_tokens, const __nv_bfloat16* lr_padded, float* out_chw_f32,
-                                   int h_lat, int w_lat, int out_h, int out_w, float detail, cudaStream_t stream) {
+void fused_residual_bicubic_f32(const __nv_bfloat16* res_tokens, const __nv_bfloat16* lr_padded, float* out_chw_f32,
+                                int h_lat, int w_lat, int out_h, int out_w, float detail, int upscale_factor,
+                                cudaStream_t stream) {
   TELA_CHECK(lr_padded && out_chw_f32 && h_lat > 0 && w_lat > 0 && out_h > 0 && out_w > 0 && out_h <= h_lat * 16 &&
-               out_w <= w_lat * 16,
-           "relayvsr::fused_residual_bicubic_x2_f32: invalid args");
+                 out_w <= w_lat * 16 && (upscale_factor == 2 || upscale_factor == 4),
+             "relayvsr::fused_residual_bicubic_f32: invalid args");
   const dim3 block(16, 16);
   const dim3 grid(static_cast<unsigned>((out_w + 15) / 16), static_cast<unsigned>((out_h + 15) / 16));
-  fused_residual_bicubic_x2_f32_kernel<<<grid, block, 0, stream>>>(res_tokens, lr_padded, out_chw_f32, h_lat, w_lat,
-                                                                   out_h, out_w, detail);
+  if (upscale_factor == 2)
+    fused_residual_bicubic_f32_kernel<2>
+        <<<grid, block, 0, stream>>>(res_tokens, lr_padded, out_chw_f32, h_lat, w_lat, out_h, out_w, detail);
+  else
+    fused_residual_bicubic_f32_kernel<4>
+        <<<grid, block, 0, stream>>>(res_tokens, lr_padded, out_chw_f32, h_lat, w_lat, out_h, out_w, detail);
   CUDA_CHECK(cudaGetLastError());
 }
 

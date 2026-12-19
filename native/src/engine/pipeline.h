@@ -66,6 +66,8 @@ struct ModelSpec {
   bool is_upscaler = false;
   bool supports_image = true;
   bool supports_controlnet = false;
+  bool supports_dials = false;
+  bool supports_prompt_refs = false;
   std::size_t min_vram_bytes = 0;
 };
 
@@ -115,11 +117,7 @@ struct Pipeline {
                          tela_progress_fn fn, void* ctx) = 0;
   virtual RenderResult render(const tela_inputs& in, cudaStream_t stream, tela_progress_fn fn, void* ctx) = 0;
   virtual void free_vram(cudaStream_t stream) = 0;
-  virtual void release_vram(cudaStream_t stream) noexcept {
-    try {
-      free_vram(stream);
-    } catch (...) {}
-  }
+  virtual void release_vram(cudaStream_t stream) noexcept = 0;
   virtual void set_cancel_flag(const std::atomic<bool>* flag) noexcept { (void)flag; }
   virtual std::size_t held_bytes() const noexcept { return 0; }  // tela-amd: device bytes held between renders
   virtual std::size_t vram_mapped_bytes() const noexcept { return 0; }

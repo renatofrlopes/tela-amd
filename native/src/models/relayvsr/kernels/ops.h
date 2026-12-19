@@ -8,8 +8,8 @@
 
 namespace tela::models::relayvsr::ops {
 
-void u8_to_lq_unshuffle8(const std::uint8_t* rgb_u8, __nv_bfloat16* out_rows, int frames, int h_in, int w_in, int h_lat,
-                         int w_lat, cudaStream_t stream);
+void u8_to_lq(const std::uint8_t* rgb_u8, __nv_bfloat16* out_rows, int frames, int h_in, int w_in, int h_lat,
+              int w_lat, int upscale_factor, cudaStream_t stream);
 
 void rms_norm_silu(const __nv_bfloat16* x, const __nv_bfloat16* weight, __nv_bfloat16* out, int rows, int cols,
                    float eps, cudaStream_t stream);
@@ -57,12 +57,13 @@ void qkv_rope_norm_hd64(const __nv_bfloat16* qkv_in, const __nv_bfloat16* key_no
                         const float2* rope, __nv_bfloat16* q_out, __nv_bfloat16* k_raw_out, __nv_bfloat16* k_rot_out,
                         __nv_bfloat16* v_out, int rows, int q_heads, int kv_heads, float eps, cudaStream_t stream);
 
-void fused_residual_bicubic_x2_u8(const __nv_bfloat16* res_tokens, const __nv_bfloat16* lr_padded,
-                                  std::uint8_t* out_rgb_u8, int h_lat, int w_lat, int out_h, int out_w, float detail,
-                                  cudaStream_t stream);
+void fused_residual_bicubic_u8(const __nv_bfloat16* res_tokens, const __nv_bfloat16* lr_padded,
+                               std::uint8_t* out_rgb_u8, int h_lat, int w_lat, int out_h, int out_w, float detail,
+                               int upscale_factor, cudaStream_t stream);
 
-void fused_residual_bicubic_x2_f32(const __nv_bfloat16* res_tokens, const __nv_bfloat16* lr_padded, float* out_chw_f32,
-                                   int h_lat, int w_lat, int out_h, int out_w, float detail, cudaStream_t stream);
+void fused_residual_bicubic_f32(const __nv_bfloat16* res_tokens, const __nv_bfloat16* lr_padded, float* out_chw_f32,
+                                int h_lat, int w_lat, int out_h, int out_w, float detail, int upscale_factor,
+                                cudaStream_t stream);
 
 void fill_normal_f32(float* out, std::size_t count, std::uint64_t seed, cudaStream_t stream);
 

@@ -26,6 +26,7 @@ constexpr std::int64_t k_fallback_model_created = 1700000000;
 std::string normalize_key(std::string_view key) {
   std::string out = ascii_lower(key);
   std::replace(out.begin(), out.end(), '_', '-');
+  if (out == "dials") out = "dial";
   return out;
 }
 
@@ -346,18 +347,25 @@ ParsedRef parse_ref_spec(const std::string& spec) {
   std::optional<SizeSpec> size;
   std::uint64_t window_mask = 0;
   std::optional<int> short_edge;
+  bool prompt_only = false;
   const std::size_t sep = spec.find_last_of("/\\");
   while (true) {
     const std::size_t colon = path_str.rfind(':');
     if (colon == std::string::npos || (sep != std::string::npos && colon <= sep)) break;
     const std::string_view suffix = std::string_view(path_str).substr(colon + 1);
+    const std::string suffix_low = ascii_lower(suffix);
+    if (suffix_low == "prompt") {
+      if (prompt_only) throw BadRequest("--ref specifies duplicate :prompt suffix in '" + spec + "'", "refs");
+      prompt_only = true;
+      path_str.erase(colon);
+      continue;
+    }
     if (const std::optional<SizeSpec> parsed_sz = parse_size(suffix)) {
       if (size || short_edge) throw BadRequest("--ref specifies duplicate size suffix in '" + spec + "'", "refs");
       size = *parsed_sz;
       path_str.erase(colon);
       continue;
     }
-    const std::string suffix_low = ascii_lower(suffix);
     if (suffix_low == "match" || suffix_low == "max") {
       if (size || short_edge) throw BadRequest("--ref specifies duplicate size suffix in '" + spec + "'", "refs");
       short_edge = suffix_low == "max" ? k_ref_max_short_edge : 0;
@@ -372,8 +380,20 @@ ParsedRef parse_ref_spec(const std::string& spec) {
     }
     break;
   }
+  const std::string_view base =
+      sep == std::string::npos ? std::string_view(path_str) : std::string_view(path_str).substr(sep + 1);
+  const std::size_t base_colon = base.rfind(':');
+  const std::size_t base_dot = base.rfind('.');
+  if (base_colon != std::string_view::npos &&
+      !(sep == std::string::npos && base_colon == 1 && parse::has_drive_prefix(path_str)) &&
+      (base_dot == std::string_view::npos || base_colon > base_dot)) {
+    throw BadRequest("--ref '" + spec + "': unknown modifier ':" + std::string(base.substr(base_colon + 1)) +
+                         "' (expected :<size>, :match, :max, :w<spec>, or :prompt)",
+                     "refs");
+  }
   const fs::path p = parse::path_from_utf8(path_str);
-  const std::string ext = ascii_lower(parse::utf8_from_path(p.extension()));
+  const std::string ext =
+      (base_dot != std::string_view::npos && base_dot > 0 && base != "..") ? ascii_lower(base.substr(base_dot)) : "";
   const std::optional<RefKind> kind = classify_media_ext(ext);
   if (!kind)
     throw BadRequest("unsupported --ref extension '" + ext + "' in '" + spec +
@@ -396,14 +416,24 @@ ParsedRef parse_ref_spec(const std::string& spec) {
     throw BadRequest("--ref '" + spec + "': the :match and :max size suffixes apply to image refs only", "refs");
   if (window_mask != 0 && *kind == RefKind::audio)
     throw BadRequest("--ref '" + spec + "': audio refs do not take a window scope", "refs");
-  return ParsedRef{*kind, p, mp, window_mask, short_edge.value_or(0)};
+  if (prompt_only && *kind == RefKind::audio)
+    throw BadRequest("--ref '" + spec + "': :prompt does not apply to standalone audio refs", "refs");
+  return ParsedRef{*kind, p, mp, window_mask, short_edge.value_or(0), prompt_only};
 }
 
 void RefBundle::add(const std::string& spec) {
   const ParsedRef r = parse_ref_spec(spec);
-  if (r.kind == RefKind::video) guides.push_back({r.path, r.mp, r.window_mask});
-  else if (r.kind == RefKind::image) sheets.push_back({r.path, r.mp, r.window_mask, r.short_edge});
+  if (r.kind == RefKind::video) guides.push_back({r.path, r.mp, r.window_mask, r.prompt_only});
+  else if (r.kind == RefKind::image) sheets.push_back({r.path, r.mp, r.window_mask, r.short_edge, r.prompt_only});
   else audios.push_back(r.path);
+}
+
+bool RefBundle::has_prompt_refs() const noexcept {
+  for (const SheetRef& s : sheets)
+    if (s.prompt_only) return true;
+  for (const GuideRef& g : guides)
+    if (g.prompt_only) return true;
+  return false;
 }
 
 void apply_size_spec(const std::string& value, int& width, int& height, std::vector<std::string>& options, const char* label) {
@@ -461,9 +491,47 @@ bool serves_preloaded_codecs(const std::vector<std::string>& engine_options) {
   return true;
 }
 
-void write_output_media(const tela_outputs& outputs, const fs::path& path, const engine::VideoEncodeOptions& encode, double fps) {
-  if (is_image_output_ext(path)) engine::write_image(outputs, path);
-  else engine::write_clip(outputs, path, encode, fps);
+void write_output_media(const tela_outputs& outputs, const fs::path& path, const engine::VideoEncodeOptions& encode,
+                        double fps, std::string_view metadata_json) {
+  if (is_image_output_ext(path)) engine::write_image(outputs, path, metadata_json);
+  else engine::write_clip(outputs, path, encode, fps, metadata_json);
+}
+
+MetadataMode parse_metadata_mode(std::string_view raw) {
+  const std::string low = ascii_lower(parse::trim(raw));
+  if (low == "none") return MetadataMode::none;
+  if (low == "sidecar") return MetadataMode::sidecar;
+  if (low == "embed") return MetadataMode::embed;
+  throw BadRequest("--metadata must be none, sidecar, or embed, got '" + std::string(raw) + "'", "metadata");
+}
+
+fs::path metadata_sidecar_path(const fs::path& output_path) {
+  fs::path p = output_path;
+  if (ascii_lower(parse::utf8_from_path(p.extension())) == ".json") p.concat(".json");
+  else p.replace_extension(".json");
+  return p;
+}
+
+void write_metadata_sidecar(const fs::path& output_path, const RenderSpec& spec) {
+  const fs::path dst = metadata_sidecar_path(output_path);
+  fs::path tmp = dst;
+  tmp.concat(".tmp." + std::to_string(os::process_id()) + "." + std::to_string(random_seed()));
+  const std::string body = spec_to_json(spec).dump(2) + "\n";
+  std::FILE* fp = os::open_file_write(tmp);
+  if (!fp) throw std::runtime_error("cannot write metadata sidecar: " + parse::utf8_from_path(dst));
+  try {
+    const bool ok = std::fwrite(body.data(), 1, body.size(), fp) == body.size();
+    if (ok) os::sync_file(fp, tmp);
+    const bool closed = std::fclose(fp) == 0;
+    fp = nullptr;
+    if (!ok || !closed) throw std::runtime_error("cannot write metadata sidecar: " + parse::utf8_from_path(dst));
+    os::atomic_replace(tmp, dst);
+  } catch (...) {
+    if (fp) std::fclose(fp);
+    std::error_code ec;
+    fs::remove(tmp, ec);
+    throw;
+  }
 }
 
 std::vector<tela_picture> make_sheet_views(const std::vector<engine::Picture>& sheets, const std::vector<SheetRef>& refs) {
@@ -529,6 +597,20 @@ RefBundle parse_refs(const std::vector<std::string>& refs) {
   RefBundle out;
   for (const std::string& r : refs) out.add(r);
   return out;
+}
+
+std::string prompt_refs_value(const RefBundle& refs) {
+  std::string out;
+  auto push = [&](char tag, std::size_t idx) {
+    if (!out.empty()) out.push_back(',');
+    out.push_back(tag);
+    out += std::to_string(idx);
+  };
+  for (std::size_t i = 0; i < refs.sheets.size(); ++i)
+    if (refs.sheets[i].prompt_only) push('s', i);
+  for (std::size_t i = 0; i < refs.guides.size(); ++i)
+    if (refs.guides[i].prompt_only) push('g', i);
+  return out.empty() ? std::string("none") : out;
 }
 
 LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_target_fps) {
@@ -754,6 +836,7 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
   for (const auto& [raw_key, val] : j.items()) {
     if (val.is_null()) continue;
     const std::string norm = normalize_key(raw_key);
+    if (norm == "tela-version") continue;
     if (norm == "prompt") {
       if (!val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);
       has_prompt = true;
@@ -799,6 +882,85 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
     throw BadRequest("missing required string field 'prompt'", "prompt");
 }
 
+nlohmann::json spec_to_json(const RenderSpec& spec) {
+  nlohmann::json j = nlohmann::json::object();
+  j["tela_version"] = TELA_VERSION;
+  j["prompt"] = spec.prompt;
+  if (!spec.prompt_neg.empty()) j["prompt_neg"] = spec.prompt_neg;
+  if (!spec.model.empty()) j["model"] = spec.model;
+  std::string skip_mp_opt;
+  if (!spec.size.empty()) {
+    const std::optional<SizeSpec> parsed = parse_size(spec.size);
+    if ((spec.width <= 0 && spec.height <= 0) ||
+        (parsed && parsed->is_wh && parsed->w == spec.width && parsed->h == spec.height)) {
+      j["size"] = spec.size;
+      if (parsed && !parsed->is_wh) skip_mp_opt = "megapixels=" + parsed->mp_text;
+    }
+  }
+  if (spec.width > 0) j["width"] = spec.width;
+  if (spec.height > 0) j["height"] = spec.height;
+  if (spec.frames > 0) j["frames"] = spec.frames;
+  if (spec.seconds) j["seconds"] = *spec.seconds;
+  if (spec.cfg > 0.0f) j["cfg"] = spec.cfg;
+  j["seed"] = spec.seed;
+  if (!spec.refs.empty()) j["refs"] = spec.refs;
+  if (!spec.options.empty()) {
+    nlohmann::json opts = nlohmann::json::array();
+    for (const std::string& o : spec.options) {
+      if (!skip_mp_opt.empty() && o == skip_mp_opt) { skip_mp_opt.clear(); continue; }
+      opts.push_back(o);
+    }
+    if (!opts.empty()) j["options"] = std::move(opts);
+  }
+  if (spec.has_crf || spec.video_encode.crf != engine::k_default_video_crf) j["crf"] = spec.video_encode.crf;
+  if (!spec.video_encode.pix_fmt.empty() && spec.video_encode.pix_fmt != "yuv420p")
+    j["pix_fmt"] = spec.video_encode.pix_fmt;
+  return j;
+}
+
+RenderSpec load_spec_file(const fs::path& path) {
+  std::error_code ec;
+  if (!fs::is_regular_file(path, ec))
+    throw std::runtime_error("cannot read --from file: " + parse::utf8_from_path(path));
+  const std::string ext = ascii_lower(parse::utf8_from_path(path.extension()));
+  std::optional<std::string> raw;
+  if (ext == ".json") {
+    constexpr std::size_t k_max_meta_bytes = 4u << 20;
+    if (const auto sz = fs::file_size(path, ec); !ec && sz > k_max_meta_bytes)
+      throw std::runtime_error("--from JSON exceeds 4 MiB limit: " + parse::utf8_from_path(path));
+    std::ifstream in(path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot read --from file: " + parse::utf8_from_path(path));
+    std::string text((std::istreambuf_iterator<char>(in)), {});
+    if (text.starts_with("\xEF\xBB\xBF")) text.erase(0, 3);
+    raw = std::move(text);
+  } else if (ext == ".png") {
+    raw = engine::read_png_metadata(path);
+  } else if (ext == ".safetensors") {
+    const Safetensors st(path);
+    if (const auto it = st.metadata().find("tela"); it != st.metadata().end() && !it->second.empty())
+      raw = it->second;
+  } else if (ext == ".mp4" || ext == ".mov" || ext == ".mkv" || ext == ".webm" || ext == ".avi" || ext == ".jpg" ||
+             ext == ".jpeg" || ext == ".webp") {
+    raw = engine::read_media_comment(path);
+  } else {
+    throw std::runtime_error("unsupported --from extension '" + ext +
+                             "' (expected .png, .json, .mp4, .mov, .mkv, .jpg, .webp, or .safetensors)");
+  }
+  if (!raw || raw->empty())
+    throw std::runtime_error("no embedded tela metadata found in " + parse::utf8_from_path(path) +
+                             " (re-render with --metadata embed or pass a .json sidecar)");
+  nlohmann::json doc;
+  try {
+    doc = nlohmann::json::parse(*raw);
+  } catch (const std::exception& e) {
+    throw std::runtime_error("invalid tela metadata JSON in " + parse::utf8_from_path(path) + ": " + e.what());
+  }
+  RenderSpec spec;
+  parse_spec_json(doc, spec, SpecPolicy::local_fs, nullptr, nullptr, false);
+  spec.out.clear();
+  return spec;
+}
+
 void validate_spec_geometry(const RenderSpec& spec) {
   if (spec.frames < 0) throw BadRequest("'frames' must be non-negative", "frames");
   if ((spec.width > 0) != (spec.height > 0)) throw BadRequest("both 'width' and 'height' must be set together", "size");
@@ -835,7 +997,11 @@ void preflight_validate_options(std::span<const std::string> opts, const engine:
       }
     }
     const engine::ModelSpec* eff_spec = spec ? spec : (probed_spec ? &*probed_spec : nullptr);
-    if (eff_spec) engine::validate_control(parsed, *eff_spec, true);
+    if (eff_spec) {
+      engine::validate_control(parsed, *eff_spec, true);
+      engine::validate_dials(parsed, *eff_spec);
+      engine::validate_prompt_refs(parsed, *eff_spec);
+    }
     if (target && target->validate) { target->validate(parsed); return; }
     std::exception_ptr first_err;
     bool ran_any = false;
@@ -1024,7 +1190,8 @@ nlohmann::json scan_diffusion_models(std::span<const parse::ModelRoot> roots, st
                      {{"image", e.spec.supports_image},
                       {"video", e.spec.supports_video},
                       {"audio", e.spec.supports_audio},
-                      {"controlnet", e.spec.supports_controlnet}}},
+                      {"controlnet", e.spec.supports_controlnet},
+                      {"dials", e.spec.supports_dials}}},
                     {"default_fps", e.spec.default_fps}});
   }
   return {{"object", "list"}, {"data", std::move(data)}};

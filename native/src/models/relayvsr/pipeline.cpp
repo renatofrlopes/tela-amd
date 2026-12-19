@@ -53,7 +53,7 @@ struct ConfigurePlan {
 class RelayVsrPipeline final : public engine::Pipeline {
  public:
   RelayVsrPipeline() = default;
-  ~RelayVsrPipeline() noexcept override { release_vram_impl(); }
+  ~RelayVsrPipeline() noexcept override { release_vram_impl(nullptr); }
 
   engine::ModelSpec spec() const override {
     engine::ModelSpec ms;
@@ -106,12 +106,7 @@ class RelayVsrPipeline final : public engine::Pipeline {
     plan.arch = *arch_opt;
     plan.target_format = resolve_weight_format(plan.arch, plan.opts);
 
-    if (plan.opts.scale && std::fabs(*plan.opts.scale - float(plan.arch.upscale_factor)) > 1e-3f) {
-      throw parse::ValidationError(
-          "relayvsr: requested scale x" + std::to_string(*plan.opts.scale) +
-              " does not match checkpoint upscale_factor x" + std::to_string(plan.arch.upscale_factor),
-          "upscaler");
-    }
+    check_scale_match(plan.opts, plan.arch.upscale_factor);
 
     plan.vae_path = resolve_vae_path(base, plan.opts, plan.arch.upscale_factor);
     if (plan.vae_path.empty()) {
@@ -145,12 +140,12 @@ class RelayVsrPipeline final : public engine::Pipeline {
       return;
     }
 
-    release_vram_impl();
+    release_vram_impl(stream);
     configured_ = false;
     bool committed = false;
     ScopeGuard rollback([&] {
       if (!committed) {
-        release_vram_impl();
+        release_vram_impl(stream);
         configured_ = false;
       }
     });
@@ -357,14 +352,12 @@ class RelayVsrPipeline final : public engine::Pipeline {
 
   void free_vram(cudaStream_t stream) override {
     gpu::DeviceGuard dg(device_);
+    if (stream) gpu::sync_setup(stream);
     dit_.free_vram(stream);
     vae_.release_vram();
   }
 
-  void release_vram(cudaStream_t stream) noexcept override {
-    (void)stream;
-    release_vram_impl();
-  }
+  void release_vram(cudaStream_t stream) noexcept override { release_vram_impl(stream); }
 
   std::size_t vram_mapped_bytes() const noexcept override {
     return dit_.vram_mapped_bytes() + vae_.vram_mapped_bytes();
@@ -380,8 +373,9 @@ class RelayVsrPipeline final : public engine::Pipeline {
   }
 
  private:
-  void release_vram_impl() noexcept {
+  void release_vram_impl(cudaStream_t stream) noexcept {
     gpu::NothrowDeviceGuard dg(device_);
+    if (stream) gpu::drain_teardown(stream);
     dit_.release_vram();
     vae_.release_vram();
   }

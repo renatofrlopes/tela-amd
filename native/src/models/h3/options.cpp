@@ -35,7 +35,7 @@ float parse_drop(std::string_view key, std::string_view value, std::string_view 
 }
 
 struct ParseState {
-  bool has_loras = false;
+  engine::RepeatState seen;
   bool has_knots = false;
   bool has_refmods = false;
   bool in_auto_preset = false;
@@ -388,7 +388,7 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
 
   const std::filesystem::path prev_ckpt = options.checkpoint;
   const std::size_t extra_before = options.extra.size();
-  if (engine::apply_option(options, norm, value, state.has_loras)) {
+  if (engine::apply_option(options, norm, value, state.seen)) {
     const bool pushed_extra = options.extra.size() > extra_before;
     if (pushed_extra) {
       for (std::size_t i = extra_before; i < options.extra.size(); ++i) apply_h3_extra(options, options.extra[i], state);
@@ -412,6 +412,8 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
       if (!state.in_auto_preset) options.has_explicit_knots = true;
     } else if (norm == "megapixels") {
       options.pack.megapixels = options.megapixels;
+    } else if (norm == "prompt-refs") {
+      options.pack.prompt_refs = options.prompt_refs;
     }
     return;
   }
@@ -674,7 +676,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
   bool saved_has_knots = false;
   for (const engine::OptionEvent& ev : common.history) {
     if (ev.kind == engine::OptionEvent::Kind::call_break) {
-      state.has_loras = false;
+      state.seen = {};
       state.has_knots = false;
       state.has_refmods = false;
     } else if (ev.kind == engine::OptionEvent::Kind::preset_begin) {

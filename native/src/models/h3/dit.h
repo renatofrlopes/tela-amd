@@ -71,6 +71,7 @@ struct Request {
   int stop_after_step = 0;
   std::vector<layout::Layout> extra_layouts;
   std::vector<float> control_latent;
+  std::vector<float> dial_shift;
   engine::ControlSchedule control;
 
   bool use_no_kf_layout(float sigma) const noexcept {
@@ -175,7 +176,7 @@ struct Buffers {
   __nv_bfloat16* text_rope = nullptr;
   std::int32_t* text_order = nullptr;
   norm::Range* text_range = nullptr;
-  float *zeros = nullptr, *ones = nullptr;
+  float *zeros = nullptr, *ones = nullptr, *dial_shift = nullptr;
 
   __nv_bfloat16* h = nullptr;
   float *video_rows = nullptr, *audio_rows = nullptr;
@@ -230,6 +231,7 @@ struct Model {
   plan::Resources plan;
   Weights weights;
   std::size_t vram_budget = 0;
+  bool is_oneshot = false;
   int resident_blocks = block_count;
   int branch_resident_blocks = block_count;
   std::vector<lora::Factors> branch_rebase_buf;
@@ -280,6 +282,7 @@ struct W4A4LoadOptions {
   std::size_t vram_budget = 0;
   bool nvfp4_hadamard = false;
   CalibrateProgress on_calibrate;
+  std::vector<float> dial_condition_bias;
 };
 
 bool has_w4a4_blocks(const Safetensors& file);
@@ -324,7 +327,8 @@ struct Modulation {
 float diff_threshold_for_step(const Request& request, int step, bool for_output = false) noexcept;
 Modulation assign_modulation(const Request& request, float sigma, float diff_threshold = -1.f);
 
-void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream);
+void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream,
+                 bool apply_dial = true);
 
 linear::Weight rebase_linear(linear::Weight w, std::uintptr_t old_base, std::uintptr_t new_base);
 Block rebase_block_header(const Block& src, std::uintptr_t old_base, std::uintptr_t new_base);

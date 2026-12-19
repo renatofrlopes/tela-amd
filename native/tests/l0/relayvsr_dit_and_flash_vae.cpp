@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <memory>
 #include <random>
@@ -43,7 +44,7 @@ struct TempFile {
   }
 };
 
-void build_mini_dit(const fs::path& path) {
+void build_mini_dit(const fs::path& path, int upscale) {
   constexpr int D = 256;
   constexpr int FFN = 256;
   constexpr int DEPTH = 2;
@@ -68,7 +69,8 @@ void build_mini_dit(const fs::path& path) {
   };
 
   add_bf16("positive_conditioning", {8, 64});
-  add_bf16("lq_proj_in.conv1.weight", {32, 192, 1, 1});
+  const int lq_c_in = 3 * (4 * upscale) * (4 * upscale);
+  add_bf16("lq_proj_in.conv1.weight", {32, lq_c_in, 1, 1});
   add_bf16("lq_proj_in.conv1.bias", {32}, 0.0f);
   add_bf16("lq_proj_in.norm1.weight", {32}, 1.0f);
   add_bf16("lq_proj_in.conv2.weight", {D, 32, 3, 3});
@@ -104,7 +106,7 @@ void build_mini_dit(const fs::path& path) {
   write_safetensors(path, entries);
 }
 
-void build_mini_flash_vae(const fs::path& path) {
+void build_mini_flash_vae(const fs::path& path, int upscale) {
   constexpr int D = 512;
   constexpr int KV = 128;
   constexpr int HID = 128;
@@ -165,23 +167,25 @@ void build_mini_flash_vae(const fs::path& path) {
     add_f32(bp + "feed_forward.down.weight", {D, HID});
   }
   std::vector<std::pair<std::string, std::string>> meta = {
-      {"config", R"({"upscale_factor":2,"spatial_attention":{"video_window_size":[24,24],"condition_self_window_size":[48,48]}})"}};
+      {"config", R"({"upscale_factor":)" + std::to_string(upscale) +
+                     R"(,"spatial_attention":{"video_window_size":[24,24],"condition_self_window_size":[48,48]}})"}};
   write_safetensors(path, entries, meta);
 }
 
-void test_dit_graph_and_chunked_kv() {
+void check_dit(int upscale) {
   TempFile tf("dit");
-  build_mini_dit(tf.path);
+  build_mini_dit(tf.path, upscale);
   auto st_owner = std::make_shared<const Safetensors>(tf.path);
   const auto arch = probe_arch(*st_owner);
-  require(arch.has_value(), "probe mini dit");
+  require(arch.has_value() && arch->upscale_factor == upscale, "probe mini dit");
+  const std::string tag = "DiT x" + std::to_string(upscale);
 
   gpu::Stream st = gpu::Stream::create();
   RelayDit dit;
   dit.load(st_owner, *arch, linear::Format::int8, 0, {}, st.get());
 
   const int k_frames = 5, h_in = 32, w_in = 48;
-  const auto [h_lat, w_lat] = relay_latent_size(h_in, w_in, 8);
+  const auto [h_lat, w_lat] = relay_latent_size(h_in, w_in, arch->latent_stride);
   const std::size_t z_elems = std::size_t(k_frames) * h_lat * w_lat * 48;
   std::vector<std::uint8_t> kf_rgb(std::size_t(k_frames) * h_in * w_in * 3);
   for (std::size_t i = 0; i < kf_rgb.size(); ++i) kf_rgb[i] = static_cast<std::uint8_t>((i * 29 + 7) & 255);
@@ -218,45 +222,61 @@ void test_dit_graph_and_chunked_kv() {
 
   float max_graph = 0.0f, max_chunk = 0.0f;
   for (std::size_t i = 0; i < z_elems; ++i) {
-    require(std::isfinite(v_e[i]) && std::isfinite(v_g[i]) && std::isfinite(v_c[i]), "dit outputs finite");
+    require(std::isfinite(v_e[i]) && std::isfinite(v_g[i]) && std::isfinite(v_c[i]), tag + " outputs finite");
     max_graph = std::max(max_graph, std::fabs(v_e[i] - v_g[i]));
     max_chunk = std::max(max_chunk, std::fabs(v_e[i] - v_c[i]));
   }
-  require(max_graph == 0.0f, "DiT CUDA Graph bit-exactness");
-  require(max_chunk < 0.05f, "DiT chunked INT8 KV cache parity");
+  require(max_graph == 0.0f, tag + " CUDA Graph bit-exactness");
+  require(max_chunk < 0.05f, tag + " chunked INT8 KV cache parity");
+  std::printf("  %-7s lq %d ch, latent %dx%d\n", tag.c_str(), 3 * (4 * upscale) * (4 * upscale), h_lat,
+              w_lat);
 }
 
-void test_flash_vae_graph_and_windows() {
+void test_dit_graph_and_chunked_kv() {
+  check_dit(2);
+  check_dit(4);
+}
+
+void check_flash_vae(int upscale) {
   TempFile tf("vae");
-  build_mini_flash_vae(tf.path);
+  build_mini_flash_vae(tf.path, upscale);
   const Safetensors vae_st(tf.path);
+  const FlashConfig fc = probe_flash_config(vae_st, upscale);
   gpu::Stream st = gpu::Stream::create();
   RelayFlashVae vae;
-  vae.load(vae_st, 2, st.get());
+  vae.load(vae_st, upscale, st.get());
+  const std::string tag = "Flash VAE x" + std::to_string(upscale);
 
   const int frames = 5, h_in = 32, w_in = 32;
-  const auto [h_lat, w_lat] = relay_latent_size(h_in, w_in, 8);
+  const auto [h_lat, w_lat] = relay_latent_size(h_in, w_in, fc.latent_stride);
   const std::vector<int> kfs = {0, 2, 4};
   std::vector<__nv_bfloat16> z0(kfs.size() * h_lat * w_lat * 48);
   for (std::size_t i = 0; i < z0.size(); ++i) z0[i] = __float2bfloat16_rn(0.05f * float(int(i % 19) - 9));
   std::vector<std::uint8_t> lr(std::size_t(frames) * h_in * w_in * 3);
   for (std::size_t i = 0; i < lr.size(); ++i) lr[i] = static_cast<std::uint8_t>((i * 41 + 13) & 255);
 
-  const std::size_t out_bytes = std::size_t(frames) * (h_in * 2) * (w_in * 2) * 3;
+  const std::size_t out_bytes = std::size_t(frames) * (h_in * upscale) * (w_in * upscale) * 3;
   std::vector<std::uint8_t> out_eager(out_bytes), out_graph(out_bytes);
   vae.decode(z0.data(), lr.data(), frames, h_in, w_in, kfs, 1.0f, plan::CudaGraph::off, out_eager.data(), st.get());
   vae.decode(z0.data(), lr.data(), frames, h_in, w_in, kfs, 1.0f, plan::CudaGraph::on, out_graph.data(), st.get());
   CUDA_CHECK(cudaStreamSynchronize(st.get()));
-  require(out_eager == out_graph, "Flash VAE CUDA Graph bit-exactness across multi-window decode");
+  require(out_eager == out_graph, tag + " CUDA Graph bit-exactness across multi-window decode");
 
-  std::vector<std::uint8_t> out_t1(std::size_t(h_in * 2) * (w_in * 2) * 3);
+  std::vector<std::uint8_t> out_t1(std::size_t(h_in * upscale) * (w_in * upscale) * 3);
   vae.decode(z0.data(), lr.data(), 1, h_in, w_in, {0}, 1.0f, plan::CudaGraph::off, out_t1.data(), st.get());
   CUDA_CHECK(cudaStreamSynchronize(st.get()));
   bool any_nz = false;
   for (std::uint8_t b : out_t1) {
     if (b != 0) any_nz = true;
   }
-  require(any_nz, "Flash VAE T=1 single-image output non-zero");
+  require(any_nz, tag + " T=1 single-image output non-zero");
+  std::printf("  %-13s lr %dx%d, latent %dx%d -> out %dx%d\n", tag.c_str(), h_in, w_in, h_lat, w_lat,
+              h_in * upscale, w_in * upscale);
+}
+
+void test_flash_vae_graph_and_windows() {
+  check_flash_vae(2);
+  check_flash_vae(4);
 }
 
 }

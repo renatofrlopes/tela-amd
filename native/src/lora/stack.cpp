@@ -738,6 +738,12 @@ Stack open(std::span<const File> files, std::span<const Linear> linears, KeyPoli
     }
 
     if (st.matched_adapters == 0 && !claimed_by_policy) {
+      if (policy.unmatched_hint) {
+        for (const std::string& name : map.names()) {
+          if (const std::string_view hint = policy.unmatched_hint(policy.ctx, name); !hint.empty())
+            throw std::runtime_error(file.path.string() + ": '" + name + "' is " + std::string(hint));
+        }
+      }
       throw std::runtime_error(file.path.string() + ": 0 adapter tensors matched the model (skipped " +
                                std::to_string(st.skipped_tensors) + " tensors" +
                                (st.skipped_samples.empty() ? "" : (", e.g. " + join_samples(st.skipped_samples))) +

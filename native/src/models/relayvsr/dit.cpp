@@ -357,7 +357,7 @@ void RelayDit::run_chunk(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw
       auto u_sc = ctx.scope();
       auto unshuf = ctx.alloc<__nv_bfloat16>(lq_rows, lq_c_in);
       const std::uint8_t* kf_slice = kf_rgb_u8_dev + std::size_t(start) * h_in * w_in * 3;
-      ops::u8_to_lq_unshuffle8(kf_slice, unshuf.data, fc, h_in, w_in, h_lat, w_lat, stream);
+      ops::u8_to_lq(kf_slice, unshuf.data, fc, h_in, w_in, h_lat, w_lat, arch_.upscale_factor, stream);
       fixed_.lq_conv1.forward(ctx, unshuf, c1_out);
     }
     ops::rms_norm_silu(c1_out.data, fixed_.lq_norm1, c1_out.data, lq_rows, arch_.lq_hidden1, k_dit_norm_eps, stream);

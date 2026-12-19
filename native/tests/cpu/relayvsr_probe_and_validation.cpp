@@ -213,9 +213,15 @@ void test_non_poisoning_probe() {
   write_synthetic_dit(bad_quant, "", 2, true, R"({"format":"asym_w4a8_int8","convrot":true,"convrot_groupsize":256})");
   require(!error_of([&] { (void)probe_arch(Safetensors(bad_quant)); }).empty(), "reject unsupported int8 format");
 
-  const fs::path bad_x4 = td.dir / "relayvsr_x4.safetensors";
-  write_synthetic_dit(bad_x4, "", 4, false);
-  require(!error_of([&] { (void)probe_arch(Safetensors(bad_x4)); }).empty(), "reject unsupported x4 for v1");
+  const fs::path dit_x4 = td.dir / "relayvsr_x4.safetensors";
+  write_synthetic_dit(dit_x4, "", 4, false);
+  const auto arch_x4 = probe_arch(Safetensors(dit_x4));
+  require(arch_x4.has_value() && arch_x4->upscale_factor == 4 && arch_x4->latent_stride == 4,
+          "x4 RelayVSR probe (latent stride 4)");
+
+  const fs::path dit_x8 = td.dir / "relayvsr_x8.safetensors";
+  write_synthetic_dit(dit_x8, "", 8, false);
+  require(!error_of([&] { (void)probe_arch(Safetensors(dit_x8)); }).empty(), "reject unsupported x8");
 }
 
 void test_flash_vae_metadata_and_validation() {
@@ -228,8 +234,17 @@ void test_flash_vae_metadata_and_validation() {
 
   const fs::path vae_x4 = td.dir / "flash_x4.safetensors";
   write_synthetic_flash_vae(vae_x4, R"({"upscale_factor":4})");
+  const FlashConfig fc4 = probe_flash_config(Safetensors(vae_x4), 4);
+  require(fc4.upscale_factor == 4 && fc4.latent_stride == 4, "valid x4 Flash VAE metadata (latent stride 4)");
   require(!error_of([&] { (void)probe_flash_config(Safetensors(vae_x4), 2); }).empty(),
           "x4 Flash VAE must fail fast against x2 DiT");
+  require(!error_of([&] { (void)probe_flash_config(Safetensors(vae_ok), 4); }).empty(),
+          "x2 Flash VAE must fail fast against x4 DiT");
+
+  const fs::path vae_x8 = td.dir / "flash_x8.safetensors";
+  write_synthetic_flash_vae(vae_x8, R"({"upscale_factor":8})");
+  require(!error_of([&] { (void)probe_flash_config(Safetensors(vae_x8), 8); }).empty(),
+          "reject unsupported x8 Flash VAE");
 
   const fs::path vae_nometa = td.dir / "flash_nometa.safetensors";
   write_synthetic_flash_vae(vae_nometa, "");
@@ -246,9 +261,15 @@ void test_options_and_aliases() {
   write_synthetic_dit(dit_p, "", 2, true);
   write_synthetic_flash_vae(vae_p, R"({"upscale_factor":2})");
 
+  const fs::path dit_x4_p = td.dir / "diffusion_models" / "relayvsr_x4_lightx2v_int8_convrot.safetensors";
+  const fs::path vae_x4_p = td.dir / "vae" / "relayvsr_flash_vae_x4_fp32.safetensors";
+  write_synthetic_dit(dit_x4_p, "", 4, true);
+  write_synthetic_flash_vae(vae_x4_p, R"({"upscale_factor":4})");
+
   const parse::ModelRoot root{td.dir, "test"};
   require(resolve_alias("relayvsr", {&root, 1}) == dit_p, "relayvsr alias");
   require(resolve_alias("relayvsr-x2", {&root, 1}) == dit_p, "relayvsr-x2 alias");
+  require(resolve_alias("relayvsr-x4", {&root, 1}) == dit_x4_p, "relayvsr-x4 alias");
   require(resolve_alias("seedvr2", {&root, 1}).empty(), "non-relayvsr alias returns empty");
 
   engine::Options base;
@@ -261,11 +282,22 @@ void test_options_and_aliases() {
   require(opts.detail == 0.75f && opts.interval == 10 && opts.seed && *opts.seed == 123, "parsed modifiers");
   require(opts.quant && *opts.quant == linear::Format::int8, "quant int8");
   require(resolve_vae_path(base, opts, 2) == vae_p, "auto-discovered Flash VAE");
+  require(resolve_vae_path(base, opts, 4) == vae_x4_p, "auto-discovered x4 Flash VAE");
   validate(base);
 
   engine::Options bad_scale = base;
   bad_scale.upscaler = engine::parse_upscaler_spec("upscaler", "relayvsr:x4");
   require(!error_of([&] { validate(bad_scale); }).empty(), "reject x4 on x2 checkpoint");
+
+  engine::Options x4 = base;
+  x4.checkpoint = dit_x4_p;
+  x4.upscaler = engine::parse_upscaler_spec("upscaler", "relayvsr:x4");
+  validate(x4);
+  const Options x4_opts = tela::models::relayvsr::parse(x4);
+  require(x4_opts.scale && *x4_opts.scale == 4.0f, "scale x4 on x4 checkpoint");
+  engine::Options x2_on_x4 = x4;
+  x2_on_x4.upscaler = engine::parse_upscaler_spec("upscaler", "relayvsr:x2");
+  require(!error_of([&] { validate(x2_on_x4); }).empty(), "reject x2 on x4 checkpoint");
 
   engine::Options bad_param = base;
   bad_param.upscaler = engine::parse_upscaler_spec("upscaler", "relayvsr:bogus=1");

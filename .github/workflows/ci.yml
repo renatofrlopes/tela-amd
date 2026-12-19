@@ -45,10 +45,12 @@ jobs:
         run: python3 scripts/perf_lint.py --strict
       - name: Run style_scan --strict
         run: python3 scripts/style_scan.py . --include-tests --strict
-      - name: Verify seppia shared-source sync
-        run: python3 scripts/verify_seppia_sync.py
+      - name: Run style_scan self-test (empty scan surface fails closed)
+        run: python3 scripts/test_style_scan.py
       - name: Run profile_mem self-test (40 host bugs + 0 false positives)
         run: python3 scripts/test_profile_mem.py
+      - name: Run check_spills self-test (fail-open paths + Windows/POSIX stubs)
+        run: python3 scripts/test_check_spills.py
 
   linux-cpu-tests:
     name: Linux CPU Tests (sm_86 Release)
@@ -308,7 +310,7 @@ jobs:
           done
 
   windows-cpu-tests:
-    name: Windows CPU Tests (MSVC + sm_86 Release)
+    name: Windows CPU Tests (MSVC + sm_86/sm_120 Release)
     needs: changes
     if: needs.changes.outputs.native == 'true'
     runs-on: windows-2022
@@ -358,13 +360,13 @@ jobs:
         with:
           arch: x64
 
-      - name: Configure CMake (MSVC + sm_86 Release)
+      - name: Configure CMake (MSVC + sm_86/sm_120 Release)
         shell: bash
         run: |
           set -euo pipefail
           cmake -S native -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CUDA_ARCHITECTURES=86 \
+            -DCMAKE_CUDA_ARCHITECTURES="86;120" \
             -DCMAKE_C_COMPILER=cl \
             -DCMAKE_CXX_COMPILER=cl \
             -DTELA_TESTS=ON

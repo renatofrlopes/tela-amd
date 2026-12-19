@@ -44,8 +44,13 @@ constexpr BlockTailMap k_block_linear_tails[] = {
     {".norm1.linear", ".adaln_proj.linear", 0, false, true},
 };
 
+bool is_h3_dial_tensor(std::string_view name) noexcept {
+  return name.find("dials_shift") != std::string_view::npos || name == k_dial_bias_names[0] ||
+         name == k_dial_bias_names[1] || name.ends_with(".condition_proj.diff_b");
+}
+
 bool is_dit_overlay_tensor_name(std::string_view name) noexcept {
-  if (name.starts_with("dwd_") || lora::parse_adapter_key(name).has_value()) return false;
+  if (name.starts_with("dwd_") || is_h3_dial_tensor(name) || lora::parse_adapter_key(name).has_value()) return false;
   const std::string_view bare = lora::strip_prefixes(name);
   if (bare == "adaln_t_table" || bare == "rope.inv_freq" || bare == "time_embedder.table") return true;
   static constexpr std::string_view k_prefixes[] = {
@@ -73,14 +78,6 @@ std::optional<lora::Alias> policy_alias(const void*, std::string_view raw_key) {
 bool policy_overlay(const void*, std::string_view name) { return is_h3_overlay_tensor(name); }
 bool policy_external(const void*, std::string_view name) { return is_h3_basis_tensor(name); }
 
-bool eq_sep(std::string_view input, std::string_view dotted, bool under) noexcept {
-  if (!under) return input == dotted;
-  if (input.size() != dotted.size()) return false;
-  for (std::size_t i = 0; i < dotted.size(); ++i)
-    if (input[i] != (dotted[i] == '.' ? '_' : dotted[i])) return false;
-  return true;
-}
-
 }
 
 std::optional<lora::Alias> h3_lora_alias(std::string_view raw_key) {
@@ -94,7 +91,7 @@ std::optional<lora::Alias> h3_lora_alias(std::string_view raw_key) {
     }
   }
   for (const TopAlias& a : k_top_linear_aliases)
-    if (eq_sep(bare, a.diffusers, under)) return lora::Alias{std::string(a.canonical), 0, false};
+    if (lora::eq_sep(bare, a.diffusers, under)) return lora::Alias{std::string(a.canonical), 0, false};
 
   const char sep = under ? '_' : '.';
   const std::string_view blk_pfx = under ? "transformer_blocks_" : "transformer_blocks.";
@@ -114,7 +111,7 @@ std::optional<lora::Alias> h3_lora_alias(std::string_view raw_key) {
   if (dot == std::string_view::npos || dot == 0) return std::nullopt;
   const std::string_view idx = rest.substr(0, dot), tail = rest.substr(dot);
   for (const BlockTailMap& t : k_block_linear_tails) {
-    if (!eq_sep(tail, t.diffusers, under)) continue;
+    if (!lora::eq_sep(tail, t.diffusers, under)) continue;
     std::string target;
     target.reserve(out_prefix.size() + idx.size() + t.canonical.size());
     target.append(out_prefix).append(idx).append(t.canonical);
@@ -211,7 +208,13 @@ bool is_h3_basis_tensor(std::string_view tensor_name) noexcept {
   return false;
 }
 
-lora::KeyPolicy lora_policy() noexcept { return {nullptr, &policy_alias, &policy_overlay, &policy_external}; }
+std::string_view policy_unmatched_hint(const void*, std::string_view name) {
+  return is_h3_dial_tensor(name) ? "a MiniMax-H3 dial tensor; pass this file to --dial instead of --lora" : "";
+}
+
+lora::KeyPolicy lora_policy() noexcept {
+  return {nullptr, &policy_alias, &policy_overlay, &policy_external, &policy_unmatched_hint};
+}
 
 bool has_dit_overlay_tensors(const std::filesystem::path& path) {
   return any_tensor_name(path, is_dit_overlay_tensor_name);

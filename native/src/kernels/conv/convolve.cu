@@ -29,8 +29,7 @@ struct Epilogue {
   const float* bias;
   const __half* residual;
   __half* y;
-  float* out_moments;
-  int rows_per_item, rows_per_frame, rows, k, out_groups;
+  int rows_per_item, rows_per_frame, rows, k;
 };
 
 #if defined(TELA_HIP)
@@ -169,34 +168,9 @@ __global__ void __launch_bounds__(igemm::threads) implicit_gemm_kernel(const voi
   }
 }
 
-// Moments of fp16 outputs.
-__global__ void __launch_bounds__(256) conv_moments_kernel(Epilogue e) {
-  const int frame = blockIdx.x, g = blockIdx.y, per_group = e.k / e.out_groups;
-  const std::size_t count = std::size_t(e.rows_per_frame) * per_group;
-  float sum = 0.f, sq = 0.f;
-  for (std::size_t i = threadIdx.x; i < count; i += blockDim.x) {
-    const int r = int(i / per_group), c = g * per_group + int(i % per_group);
-    const float v = __half2float(e.y[(std::size_t(frame) * e.rows_per_frame + r) * e.k + c]);
-    sum += v;
-    sq = fmaf(v, v, sq);
-  }
-  __shared__ float s_sum[256], s_sq[256];
-  s_sum[threadIdx.x] = sum, s_sq[threadIdx.x] = sq;
-  __syncthreads();
-  for (int off = blockDim.x / 2; off > 0; off >>= 1) {
-    if (int(threadIdx.x) < off) s_sum[threadIdx.x] += s_sum[threadIdx.x + off], s_sq[threadIdx.x] += s_sq[threadIdx.x + off];
-    __syncthreads();
-  }
-  if (threadIdx.x == 0) {
-    const std::size_t base = std::size_t(frame) * e.out_groups + g;
-    e.out_moments[base * 2] = s_sum[0];
-    e.out_moments[base * 2 + 1] = s_sq[0];
-  }
-}
-
 template <Format format, bool Fp16Acc = false>
 void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, const __half* residual, __half* y,
-              float* out_moments, int out_groups, cudaStream_t stream) {
+              cudaStream_t stream) {
   const Shape in = x.shape;
   TELA_CHECK(in.c == w.c, "convolve: channels must match");
   TELA_CHECK(stride_t > 0 && stride_hw > 0 && in.d >= w.t && in.h >= w.r && in.w >= w.s,
@@ -210,16 +184,11 @@ void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, cons
   TELA_CHECK(in.c % chunk == 0, "convolve: input channels must be a multiple of " + std::to_string(chunk));
   TELA_CHECK(reinterpret_cast<std::uintptr_t>(x.codes) % 16 == 0 && reinterpret_cast<std::uintptr_t>(w.codes) % 16 == 0,
            "convolve: x and w codes must be 16-byte aligned");
-  const Epilogue e{x.scale, w.scale, w.bias, residual, y, out_moments, z * p * q, p * q, in.n * z * p * q, w.k, out_groups};
+  const Epilogue e{x.scale, w.scale, w.bias, residual, y, z * p * q, p * q, in.n * z * p * q, w.k};
   const dim3 grid(unsigned((e.rows + igemm::bm - 1) / igemm::bm), unsigned((w.k + igemm::bn - 1) / igemm::bn));
   implicit_gemm_kernel<format><<<grid, igemm::threads, 0, stream>>>(x.codes, w.codes, in, w.t, w.r, w.s, stride_t,
                                                                      stride_hw, z, p, q, e);
   CUDA_CHECK(cudaGetLastError());
-  if (out_moments != nullptr && out_groups > 0) {
-    TELA_CHECK(w.k % out_groups == 0, "convolve: out_moments requires k divisible by out_groups");
-    conv_moments_kernel<<<dim3(unsigned(in.n * z), unsigned(out_groups)), 256, 0, stream>>>(e);
-    CUDA_CHECK(cudaGetLastError());
-  }
 }
 
 #else
@@ -250,7 +219,6 @@ struct Operands<Format::int8, false, LegacySm75> {
   using Math = cutlass::arch::OpMultiplyAddSaturate;
 };
 
-
 template <Format format, bool Fp16Acc, int block_m, int block_n, int block_k, int warp_m, int warp_n, int stages,
           bool LegacySm75 = false>
 struct Tile {
@@ -275,7 +243,7 @@ struct Tile {
 };
 
 // Epilogue reuses freed mainloop smem as 16 x (warp_n + 4) FP32 slices (+4 float pad avoids bank conflicts) for coalesced uint4 FP16 stores.
-template <Format format, class Tile, bool EmitMoments>
+template <Format format, class Tile>
 __global__ void __launch_bounds__(Tile::threads) convolve_kernel(typename Tile::Kernel::Params params, Epilogue epilogue) {
   // Turing tiles and sm_80+ tiles are mutually exclusive per arch: compiling the dead one only inflates the
   // cubin (LegacySm75 tiles spill ~1.9 KB of stack on sm_120, Sm80 tiles spill on sm_75).
@@ -341,50 +309,6 @@ __global__ void __launch_bounds__(Tile::threads) convolve_kernel(typename Tile::
   const int global_col = warp_col0 + local_c;
   const bool col_valid = global_col < epilogue.k;
 
-  int cur_frame = -1;
-  float sum0 = 0.f, sq0 = 0.f, sum1 = 0.f, sq1 = 0.f;
-  const int per_group = EmitMoments ? (epilogue.k / epilogue.out_groups) : 8;
-  const int g0 = EmitMoments ? (global_col / per_group) : 0;
-  const bool split_group = EmitMoments && (per_group == 4);
-  auto flush_moments = [&]() {
-    if constexpr (EmitMoments) {
-      if (cur_frame >= 0) {
-
-        const unsigned active = __activemask();
-        if (active == 0xffffffffu) {
-          if constexpr (vecs_per_row <= 16) {
-#pragma unroll
-            for (int off = 16; off >= vecs_per_row; off >>= 1) {
-              const int peer_f = __shfl_xor_sync(0xffffffffu, cur_frame, off);
-              const float ps0 = __shfl_xor_sync(0xffffffffu, sum0, off);
-              const float pq0 = __shfl_xor_sync(0xffffffffu, sq0, off);
-              const float ps1 = split_group ? __shfl_xor_sync(0xffffffffu, sum1, off) : 0.f;
-              const float pq1 = split_group ? __shfl_xor_sync(0xffffffffu, sq1, off) : 0.f;
-              if (peer_f == cur_frame) {
-                if ((lane & off) == 0) {
-                  sum0 += ps0; sq0 += pq0;
-                  if (split_group) { sum1 += ps1; sq1 += pq1; }
-                } else {
-                  sum0 = sq0 = sum1 = sq1 = 0.f;
-                }
-              }
-            }
-          }
-        }
-        const std::size_t base = std::size_t(cur_frame) * epilogue.out_groups;
-        if (sum0 != 0.f || sq0 != 0.f) {
-          atomicAdd(&epilogue.out_moments[(base + g0) * 2], sum0);
-          atomicAdd(&epilogue.out_moments[(base + g0) * 2 + 1], sq0);
-        }
-        if (split_group && (sum1 != 0.f || sq1 != 0.f)) {
-          atomicAdd(&epilogue.out_moments[(base + g0 + 1) * 2], sum1);
-          atomicAdd(&epilogue.out_moments[(base + g0 + 1) * 2 + 1], sq1);
-        }
-        sum0 = sq0 = sum1 = sq1 = 0.f;
-      }
-    }
-  };
-
 #pragma unroll
   for (int m = 0; m < tiles_m; ++m) {
     const int m_row0 = warp_row0 + m * 16;
@@ -433,37 +357,11 @@ __global__ void __launch_bounds__(Tile::threads) convolve_kernel(typename Tile::
 #pragma unroll
           for (int i = 0; i < 4; ++i) oh2[i] = __float22half2_rn({vals[2 * i], vals[2 * i + 1]});
           *reinterpret_cast<uint4*>(epilogue.y + at) = out_vec;
-          if constexpr (EmitMoments) {
-            const int frame = row / epilogue.rows_per_frame;
-            if (frame != cur_frame) {
-              flush_moments();
-              cur_frame = frame;
-            }
-            if (split_group) {
-              const float2 f0 = __half22float2(oh2[0]), f1 = __half22float2(oh2[1]);
-              const float2 f2 = __half22float2(oh2[2]), f3 = __half22float2(oh2[3]);
-              sum0 += (f0.x + f0.y) + (f1.x + f1.y);
-              sq0 = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, sq0))));
-              sum1 += (f2.x + f2.y) + (f3.x + f3.y);
-              sq1 = fmaf(f2.x, f2.x, fmaf(f2.y, f2.y, fmaf(f3.x, f3.x, fmaf(f3.y, f3.y, sq1))));
-            } else {
-#pragma unroll
-              for (int i = 0; i < 4; ++i) {
-                const float2 fi = __half22float2(oh2[i]);
-                sum0 += fi.x + fi.y;
-                sq0 = fmaf(fi.x, fi.x, fmaf(fi.y, fi.y, sq0));
-              }
-            }
-          }
         }
       }
     }
     __syncwarp();
   }
-  if constexpr (EmitMoments) {
-    if (col_valid) flush_moments();
-  }
-
   } else {
     (void)params;
     (void)epilogue;
@@ -471,7 +369,7 @@ __global__ void __launch_bounds__(Tile::threads) convolve_kernel(typename Tile::
 
 template <Format format, class Tile>
 void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const __half* residual, __half* y,
-            float* out_moments, int out_groups, cudaStream_t stream) {
+            cudaStream_t stream) {
   using Kernel = typename Tile::Kernel;
   using Element = typename Tile::Element;
   const Shape in = x.shape;
@@ -502,30 +400,20 @@ void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const 
       typename Kernel::EpilogueOutputOp::Params(1.f, 0.f));
   const typename Kernel::Params params(arguments);
 
-  const bool emit = out_moments != nullptr && out_groups > 0;
-  if (emit) {
-    TELA_CHECK(w.k % out_groups == 0 && (w.k / out_groups == 4 || (w.k / out_groups) % 8 == 0),
-             "convolve: out_moments requires k/out_groups == 4 or a multiple of 8");
-    CUDA_CHECK(cudaMemsetAsync(out_moments, 0, moments_bytes(in.n * z, out_groups), stream));
-  }
-  const Epilogue epilogue{x.scale, w.scale, w.bias, residual, y, out_moments, z * p * q, p * q, in.n * z * p * q, w.k, out_groups};
+  const Epilogue epilogue{x.scale, w.scale, w.bias, residual, y, z * p * q, p * q, in.n * z * p * q, w.k};
   constexpr int main_smem = int(sizeof(typename Kernel::SharedStorage));
   constexpr int epi_smem = int(Kernel::Mma::WarpCount::kCount) * 16 * (Kernel::WarpShape::kN + 4) * int(sizeof(float));
   constexpr int smem = main_smem > epi_smem ? main_smem : epi_smem;
   typename Kernel::ThreadblockSwizzle swizzle;
-  if (emit) {
-    if constexpr (smem > 49152) kernels::configure_smem<convolve_kernel<format, Tile, true>>(smem);
-    convolve_kernel<format, Tile, true><<<swizzle.get_grid_shape(params.grid_tiled_shape), Tile::threads, smem, stream>>>(params, epilogue);
-  } else {
-    if constexpr (smem > 49152) kernels::configure_smem<convolve_kernel<format, Tile, false>>(smem);
-    convolve_kernel<format, Tile, false><<<swizzle.get_grid_shape(params.grid_tiled_shape), Tile::threads, smem, stream>>>(params, epilogue);
-  }
+  if constexpr (smem > 49152) kernels::configure_smem<convolve_kernel<format, Tile>>(smem);
+  convolve_kernel<format, Tile>
+      <<<swizzle.get_grid_shape(params.grid_tiled_shape), Tile::threads, smem, stream>>>(params, epilogue);
   CUDA_CHECK(cudaGetLastError());
 }
 
 template <Format format, bool Fp16Acc = false>
 void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, const __half* residual, __half* y,
-              float* out_moments, int out_groups, cudaStream_t stream) {
+              cudaStream_t stream) {
   constexpr int bk = format == Format::int8 ? 64 : 32;
   const Shape in = x.shape;
   const int z = (in.d - w.t) / stride_t + 1, p = (in.h - w.r) / stride_hw + 1, q = (in.w - w.s) / stride_hw + 1;
@@ -536,10 +424,10 @@ void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, cons
   auto run = [&]<int bm, int bn, int wm, int wn, int stages>() {
     if (legacy_sm75) {
       launch<format, Tile<format, Fp16Acc, bm, bn, bk, wm, wn, 2, true>>(
-          x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
+          x, w, stride_t, stride_hw, residual, y, stream);
       return;
     }
-    launch<format, Tile<format, Fp16Acc, bm, bn, bk, wm, wn, stages, false>>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
+    launch<format, Tile<format, Fp16Acc, bm, bn, bk, wm, wn, stages, false>>(x, w, stride_t, stride_hw, residual, y, stream);
   };
 
   if (k < 64 || (m <= 256 && k >= 1024 && wide)) return run.template operator()<32, 64, 32, 32, 3>();
@@ -686,16 +574,6 @@ __global__ void prepare_weight_rot_kernel(const __half* w, const __half* bias, i
   }
 }
 
-__global__ void finalize_moments_kernel(const float* __restrict__ moments, int groups, double inv_n, double eps,
-                                        float2* __restrict__ out) {
-  const int frame = blockIdx.x, g = threadIdx.x;
-  if (g >= groups) return;
-  const std::size_t idx = std::size_t(frame) * groups + g;
-  const double mean = double(moments[idx * 2]) * inv_n;
-  const double var = fmax(0.0, double(moments[idx * 2 + 1]) * inv_n - mean * mean);
-  out[idx] = make_float2(float(mean), float(1.0 / sqrt(var + eps)));
-}
-
 constexpr bool is_int8_format(Format format) { return format == Format::int8 || format == Format::int8_rot; }
 
 }
@@ -736,27 +614,15 @@ void prepare_weight(Format format, const __half* w, const __half* bias, int k, i
   CUDA_CHECK(cudaGetLastError());
 }
 
-std::size_t moments_bytes(int frames, int groups) {
-  return round_up(std::size_t(frames) * groups * 2 * sizeof(float), std::size_t(256));
-}
-
-void finalize_moments(const float* moments, int frames, int groups, int count_per_group, float eps, float* out,
-                      cudaStream_t stream) {
-  if (frames <= 0 || groups <= 0) return;
-  finalize_moments_kernel<<<unsigned(frames), unsigned(groups), 0, stream>>>(
-      moments, groups, 1.0 / double(count_per_group), double(eps), reinterpret_cast<float2*>(out));
-  CUDA_CHECK(cudaGetLastError());
-}
-
 void convolve(Path path, Format format, const Input& x, const Weight& w, int stride_t, int stride_hw,
-              const __half* residual, __half* y, cudaStream_t stream, float* out_moments, int out_groups) {
+              const __half* residual, __half* y, cudaStream_t stream) {
   TELA_CHECK(path == Path::base || path == Path::fast, "convolve: unsupported path " + std::to_string(int(path)));
   if (is_int8_format(format))
-    dispatch<Format::int8, false>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
+    dispatch<Format::int8, false>(x, w, stride_t, stride_hw, residual, y, stream);
   else if (path == Path::fast)
-    dispatch<Format::fp16, true>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
+    dispatch<Format::fp16, true>(x, w, stride_t, stride_hw, residual, y, stream);
   else
-    dispatch<Format::fp16, false>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
+    dispatch<Format::fp16, false>(x, w, stride_t, stride_hw, residual, y, stream);
 }
 
 }

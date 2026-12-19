@@ -66,8 +66,8 @@ std::optional<ArchConfig> probe_arch(const Safetensors& st) {
   const int unshuffle = isqrt_exact(c_in / 3);
   if (unshuffle <= 0 || (unshuffle % 4) != 0) bad_ckpt(st, "invalid lq_proj_in.conv1 pixel_unshuffle factor");
   cfg.upscale_factor = unshuffle / 4;
-  if (cfg.upscale_factor != 2) {
-    bad_ckpt(st, "RelayVSR x" + std::to_string(cfg.upscale_factor) + " is not supported yet (supported: x2)");
+  if (cfg.upscale_factor != 2 && cfg.upscale_factor != 4) {
+    bad_ckpt(st, "RelayVSR x" + std::to_string(cfg.upscale_factor) + " is not supported (supported: x2, x4)");
   }
   cfg.latent_stride = 16 / cfg.upscale_factor;
   cfg.lq_hidden1 = static_cast<int>(conv1_w.shape[0]);
@@ -171,8 +171,8 @@ FlashConfig probe_flash_config(const Safetensors& st, int expected_upscale_facto
     bad_ckpt(st, "Flash VAE upscale_factor (x" + std::to_string(cfg.upscale_factor) +
                      ") does not match DiT upscale_factor (x" + std::to_string(expected_upscale_factor) + ")");
   }
-  if (cfg.upscale_factor != 2) {
-    bad_ckpt(st, "Flash VAE upscale_factor x" + std::to_string(cfg.upscale_factor) + " is not supported yet");
+  if (cfg.upscale_factor != 2 && cfg.upscale_factor != 4) {
+    bad_ckpt(st, "Flash VAE upscale_factor x" + std::to_string(cfg.upscale_factor) + " is not supported");
   }
   cfg.latent_stride = 16 / cfg.upscale_factor;
 
@@ -266,10 +266,18 @@ Options parse(const engine::Options& base) {
       opts.quant = quant::parse_dit_quant(v);
     } else {
       fail("upscaler", k + "=" + v,
-           "unsupported RelayVSR modifier '" + k + "' (allowed: x2, detail=, interval=, vae=, quant=, seed=)");
+           "unsupported RelayVSR modifier '" + k + "' (allowed: x2, x4, detail=, interval=, vae=, quant=, seed=)");
     }
   }
   return opts;
+}
+
+void check_scale_match(const Options& opts, int upscale_factor) {
+  if (!opts.scale || std::fabs(*opts.scale - float(upscale_factor)) <= 1e-3f) return;
+  throw parse::ValidationError("relayvsr: requested scale x" + std::to_string(int(*opts.scale + 0.5f)) +
+                                   " does not match checkpoint upscale_factor x" + std::to_string(upscale_factor) +
+                                   " (use --upscaler relayvsr-x2 or relayvsr-x4 to pick the matching weights)",
+                               "upscaler");
 }
 
 linear::Format resolve_weight_format(const ArchConfig& arch, const Options& opts) {
@@ -340,12 +348,7 @@ void validate(const engine::Options& base) {
       if (arch) {
         upscale_factor = arch->upscale_factor;
         (void)resolve_weight_format(*arch, opts);
-        if (opts.scale && std::fabs(*opts.scale - float(upscale_factor)) > 1e-3f) {
-          throw parse::ValidationError(
-              "relayvsr: requested scale x" + std::to_string(*opts.scale) +
-                  " does not match checkpoint upscale_factor x" + std::to_string(upscale_factor),
-              "upscaler");
-        }
+        check_scale_match(opts, upscale_factor);
       }
     }
     const fs::path vae_path = resolve_vae_path(base, opts, upscale_factor, false);

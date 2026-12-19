@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <string_view>
 
 namespace tela::model {
@@ -27,5 +28,10 @@ inline constexpr float shift_video = 12.f;
 inline constexpr float shift_audio = 3.f;
 inline constexpr std::string_view k_video_basis_stem = "proj_out.basis_proj";
 inline constexpr std::string_view k_audio_basis_stem = "audio_proj_out.basis_proj";
+inline constexpr std::string_view k_dial_family = "minimax_h3";
+inline constexpr std::array<std::string_view, 2> k_dial_shift_names = {
+    "diffusion_model.token_refiner.dials_shift", "token_refiner.dials_shift"};
+inline constexpr std::array<std::string_view, 2> k_dial_bias_names = {
+    "diffusion_model.condition_proj.diff_b", "condition_proj.diff_b"};
 
 }

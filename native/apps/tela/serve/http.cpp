@@ -3,6 +3,7 @@
 #include "studio_serve.h"  // tela-amd
 #include "studio_store.h"  // tela-amd
 
+#include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "serve/auth.h"
@@ -150,6 +151,8 @@ void relay_progress(void* raw, const tela_progress_event* ev) {
 
 RenderResult execute_render(ServerState& st, const RenderSpec& job, const ProgressFn& on_progress) {
   const auto t0 = Clock::now();
+  if (output_needs_ffmpeg(parse::path_from_utf8(job.out)))
+    engine::require_media_tool("ffmpeg", "the served output " + job.out);
   const RefBundle refs = parse_refs(job.refs);
   check_audio_ref_mode(refs.audios.size(), job.options);
 
@@ -170,7 +173,8 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
     if (auto p = probe_cached(ckpt_path); p && p->family)
       target_family = p->spec.family ? std::string(p->spec.family) : std::string(p->family->name);
   }
-  const std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
+  std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
+  if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
   engine::VideoEncodeOptions encode = st.video_encode;
   if (job.has_crf) encode.crf = job.video_encode.crf;
   if (!job.video_encode.pix_fmt.empty()) encode.pix_fmt = job.video_encode.pix_fmt;

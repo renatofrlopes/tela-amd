@@ -60,6 +60,14 @@ void apply_lora(Options& opts, std::string_view key, std::string_view value, boo
   opts.loras.push_back(file);
 }
 
+void apply_dial(Options& opts, std::string_view key, std::string_view value, bool& has_dials) {
+  const dial::Spec spec = dial::parse_spec(value, key);
+  if (!has_dials) opts.dials.clear();
+  has_dials = true;
+  if (spec.clear) opts.dials.clear();
+  else opts.dials.push_back(spec);
+}
+
 void apply_quant(Options& opts, std::string_view value) {
   const std::size_t eq = value.find('=');
   if (eq == std::string_view::npos || eq == 0 || eq + 1 == value.size() ||
@@ -101,9 +109,28 @@ void apply_quant(Options& opts, std::string_view value) {
   }
 }
 
-void apply_pair(Options& opts, std::string_view pair, bool& has_loras);
+void apply_prompt_refs(Options& opts, std::string_view key, std::string_view value) {
+  opts.prompt_refs = {};
+  const std::string_view trimmed = trim(value);
+  const std::string low = ascii_lower(trimmed);
+  if (trimmed.empty() || low == "none" || low == "off") return;
+  for (const std::string_view raw_tok : split(trimmed, ',')) {
+    const std::string_view tok = trim(raw_tok);
+    if (tok.size() < 2) fail(key, value, "wanted none or comma-separated s<index>/g<index> entries");
+    const char tag = tok[0] == 'S' ? 's' : (tok[0] == 'G' ? 'g' : tok[0]);
+    if (tag != 's' && tag != 'g') fail(key, value, "wanted s<index> or g<index> entries");
+    const int idx = number<int>(key, value, tok.substr(1));
+    if (idx < 0) fail(key, value, "indices must be 0 or more");
+    std::vector<int>& dst = (tag == 's') ? opts.prompt_refs.sheets : opts.prompt_refs.guides;
+    if (std::find(dst.begin(), dst.end(), idx) == dst.end()) dst.push_back(idx);
+  }
+  std::sort(opts.prompt_refs.sheets.begin(), opts.prompt_refs.sheets.end());
+  std::sort(opts.prompt_refs.guides.begin(), opts.prompt_refs.guides.end());
+}
 
-void apply_preset(Options& opts, std::string_view value, bool& has_loras, bool is_auto) {
+void apply_pair(Options& opts, std::string_view pair, RepeatState& seen);
+
+void apply_preset(Options& opts, std::string_view value, RepeatState& seen, bool is_auto) {
   const std::filesystem::path path = resolve_preset_path(value);
   const std::vector<std::pair<int, std::string>> lines = read_preset_lines(value);
   const auto begin_kind = is_auto ? OptionEvent::Kind::auto_preset_begin : OptionEvent::Kind::preset_begin;
@@ -111,7 +138,7 @@ void apply_preset(Options& opts, std::string_view value, bool& has_loras, bool i
   opts.history.push_back({begin_kind, parse::utf8_from_path(path)});
   for (const auto& [line, p] : lines) {
     try {
-      apply_pair(opts, p, has_loras);
+      apply_pair(opts, p, seen);
     } catch (const std::runtime_error& error) {
       throw std::runtime_error(std::string(value) + ":" + std::to_string(line) + ": " + error.what());
     }
@@ -122,23 +149,23 @@ void apply_preset(Options& opts, std::string_view value, bool& has_loras, bool i
   opts.history.push_back({end_kind, {}});
 }
 
-void apply_pair(Options& opts, std::string_view pair, bool& has_loras) {
+void apply_pair(Options& opts, std::string_view pair, RepeatState& seen) {
   auto [norm, value, has_eq] = split_pair(pair);
   if (norm == "reset") {
     if (value.empty() || value == "on" || value == "1" || value == "true") {
       opts = Options{};
       opts.has_reset = true;
-      has_loras = false;
+      seen = {};
     } else {
       fail(norm, value, "on");
     }
     return;
   }
   if (norm == "preset") {
-    apply_preset(opts, value, has_loras, false);
+    apply_preset(opts, value, seen, false);
     return;
   }
-  const bool handled = apply_option(opts, norm, value, has_loras);
+  const bool handled = apply_option(opts, norm, value, seen);
   std::string raw = has_eq ? (norm + "=" + std::string(value)) : std::move(norm);
   opts.history.push_back({OptionEvent::Kind::pair, handled ? std::move(raw) : raw});
   if (!handled) opts.extra.push_back(std::move(raw));
@@ -184,7 +211,7 @@ std::vector<std::pair<int, std::string>> read_preset_lines(std::string_view valu
   return out;
 }
 
-bool apply_option(Options& opts, std::string_view norm, std::string_view value, bool& has_loras) {
+bool apply_option(Options& opts, std::string_view norm, std::string_view value, RepeatState& seen) {
   if (norm == "checkpoint") { set_path(opts.checkpoint, norm, value); return true; }
   if (norm == "models") { set_path(opts.models, norm, value); opts.has_explicit_models = true; return true; }
   if (norm == "text-encoder") { set_path(opts.text_encoder, norm, value); opts.has_explicit_text_encoder = true; return true; }
@@ -192,7 +219,8 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
   if (norm == "act-scales") { set_path(opts.act_scales, norm, value); return true; }
   if (norm == "hessians") { set_path(opts.hessians, norm, value); return true; }
   if (norm == "capture-hessians") { set_path(opts.capture_hessians, norm, value); return true; }
-  if (norm == "lora") { apply_lora(opts, norm, value, has_loras); return true; }
+  if (norm == "lora") { apply_lora(opts, norm, value, seen.has_loras); return true; }
+  if (norm == "dial") { apply_dial(opts, norm, value, seen.has_dials); return true; }
   if (norm == "format") {
     static constexpr std::pair<std::string_view, linear::Format> k_formats[] = {
         {"int4", linear::Format::int4}, {"int8", linear::Format::int8}, {"nvfp4", linear::Format::nvfp4},
@@ -300,6 +328,10 @@ bool apply_option(Options& opts, std::string_view norm, std::string_view value, 
     parse::set_opt_path(opts.control, norm, value);
     return true;
   }
+  if (norm == "prompt-refs") {
+    apply_prompt_refs(opts, norm, value);
+    return true;
+  }
   return false;
 }
 
@@ -315,6 +347,7 @@ std::span<const OptionDef> option_defs() noexcept {
       {"hessians", OptionKind::host_path, HttpPolicy::deny},
       {"capture-hessians", OptionKind::host_path, HttpPolicy::deny},
       {"lora", OptionKind::model_asset, HttpPolicy::deny, OptionRole::none, "loras", true},
+      {"dial", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "dials", true, false, true},
       {"format", OptionKind::text, HttpPolicy::deny},
       {"hadamard", OptionKind::flag, HttpPolicy::deny},
       {"device", OptionKind::integer, HttpPolicy::deny},
@@ -341,6 +374,7 @@ std::span<const OptionDef> option_defs() noexcept {
       {"controlnet", OptionKind::model_asset, HttpPolicy::bare_model_id, OptionRole::none, "model_patches", false,
        false, true},
       {"control", OptionKind::media_input, HttpPolicy::upload_only},
+      {"prompt-refs", OptionKind::text, HttpPolicy::deny},
   };
   return k_defs;
 }
@@ -421,8 +455,8 @@ void apply_env_defaults(Options& opts) {
   if (!opts.has_explicit_preload_codecs) opts.is_preload_codecs = parse::default_preload_codecs();
 }
 
-void apply_pairs(Options& opts, std::span<const std::string_view> pairs, bool& has_loras) {
-  for (const std::string_view pair : pairs) apply_pair(opts, pair, has_loras);
+void apply_pairs(Options& opts, std::span<const std::string_view> pairs, RepeatState& seen) {
+  for (const std::string_view pair : pairs) apply_pair(opts, pair, seen);
 }
 
 void dedupe_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_count, bool emit_warnings) {
@@ -473,8 +507,8 @@ void resolve_loras(Options& opts, std::span<const parse::ModelRoot> roots, bool 
 
 Options parse(std::span<const std::string_view> pairs, Options base) {
   if (!pairs.empty() && !base.history.empty()) base.history.push_back({OptionEvent::Kind::call_break, {}});
-  bool has_loras = false;
-  apply_pairs(base, pairs, has_loras);
+  RepeatState seen;
+  apply_pairs(base, pairs, seen);
   dedupe_loras(base.loras, base.auto_preset_lora_count, false);
   return base;
 }
@@ -514,10 +548,10 @@ Options parse_with_auto_preset(std::span<const std::string_view> pairs, Options 
   Options parsed = std::move(base);
   if ((!pairs.empty() || !auto_preset.empty()) && !parsed.history.empty())
     parsed.history.push_back({OptionEvent::Kind::call_break, {}});
-  bool has_loras = false;
-  apply_pairs(parsed, pairs.subspan(0, scan_from), has_loras);
-  if (!auto_preset.empty()) apply_preset(parsed, parse::utf8_from_path(auto_preset), has_loras, true);
-  apply_pairs(parsed, pairs.subspan(scan_from), has_loras);
+  RepeatState seen;
+  apply_pairs(parsed, pairs.subspan(0, scan_from), seen);
+  if (!auto_preset.empty()) apply_preset(parsed, parse::utf8_from_path(auto_preset), seen, true);
+  apply_pairs(parsed, pairs.subspan(scan_from), seen);
   dedupe_loras(parsed.loras, parsed.auto_preset_lora_count, false);
   apply_env_defaults(parsed);
   return parsed;
@@ -588,6 +622,18 @@ void validate_control(const Options& opts, const ModelSpec& spec, bool require_m
   validate_control_schedule(opts.controlnet.schedule);
   if (require_media && !has_media)
     throw ValidationError("controlnet: --controlnet needs --control <image|video>", "control");
+}
+
+void validate_dials(const Options& opts, const ModelSpec& spec) {
+  if (opts.dials.empty() || spec.supports_dials) return;
+  const std::string family = (spec.family && *spec.family) ? std::string(spec.family) : std::string("this model");
+  throw ValidationError("dial: " + family + " does not support --dial", "dial");
+}
+
+void validate_prompt_refs(const Options& opts, const ModelSpec& spec) {
+  if (opts.prompt_refs.empty() || spec.supports_prompt_refs) return;
+  const std::string family = (spec.family && *spec.family) ? std::string(spec.family) : std::string("this model");
+  throw ValidationError("refs: " + family + " does not support :prompt references", "refs");
 }
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& opts) {

@@ -165,8 +165,8 @@ linear::Weight sized_weight(const linear::Weight& w, int rows, int cols) noexcep
   return out;
 }
 
-nn::AdaNorm refiner_norm(const __nv_bfloat16* weight, const Buffers& b) noexcept {
-  return {.weight = weight, .eps = eps, .shift = b.zeros, .scale = b.zeros, .stride = 0,
+nn::AdaNorm refiner_norm(const __nv_bfloat16* weight, const Buffers& b, const float* shift = nullptr) noexcept {
+  return {.weight = weight, .eps = eps, .shift = shift ? shift : b.zeros, .scale = b.zeros, .stride = 0,
           .ranges = b.text_range, .count = 1};
 }
 
@@ -1098,7 +1098,8 @@ void run_block(Model& model, const plan::Position& at, const Modulation& mod, co
   run_block(model, model.weights.blocks[at.block], at, mod, attention, h, stream, h3_layout);
 }
 
-void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream) {
+void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream,
+                 bool apply_dial) {
   using bf16 = __nv_bfloat16;
   const Weights& w = model.weights;
   const Buffers& b = model.buffers;
@@ -1203,7 +1204,7 @@ void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloa
     }
     nn::add_gated(mc, g_one, y_t);
   }
-  refiner_norm(w.refiner_norm, b).forward(ac, x, {text, rows, hidden});
+  refiner_norm(w.refiner_norm, b, (apply_dial && b.dial_shift) ? b.dial_shift : b.zeros).forward(ac, x, {text, rows, hidden});
 }
 
 void evaluate(Model& model, const Request& request, int step, const plan::Settings& attention, const float* x_in,

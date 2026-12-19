@@ -873,12 +873,20 @@ void load(Model& model, const std::filesystem::path& checkpoint, const lora::Sta
     }
     w.condition = detail::load_linear(l, h3_lin.condition(), Format::bf16);
   }
-  if (lora::has_bias_entries(l.stack, lora::Apply::fold, h3_lin.condition().key)) {
+  if (!w4a4.dial_condition_bias.empty() && w4a4.dial_condition_bias.size() != std::size_t(hidden))
+    throw std::runtime_error("dial_condition_bias has " + std::to_string(w4a4.dial_condition_bias.size()) +
+                             " values, expected " + std::to_string(hidden));
+  const bool has_lora_bias = lora::has_bias_entries(l.stack, lora::Apply::fold, h3_lin.condition().key);
+  const bool has_dial_bias = std::any_of(w4a4.dial_condition_bias.begin(), w4a4.dial_condition_bias.end(),
+                                         [](float v) { return v != 0.f; });
+  if (has_lora_bias || has_dial_bias) {
     const detail::ResolvedTensor rb = detail::resolve_tensor(l, "condition_proj.bias");
     expect_float(*rb.file, rb.name, {hidden});
     std::vector<float> f32(hidden);
     read_into(*rb.file, rb.name, f32.data(), hidden);
-    lora::fold_bias(l.stack, lora::Apply::fold, h3_lin.condition().key, f32);
+    if (has_lora_bias) lora::fold_bias(l.stack, lora::Apply::fold, h3_lin.condition().key, f32);
+    if (has_dial_bias)
+      for (int i = 0; i < hidden; ++i) f32[i] += w4a4.dial_condition_bias[std::size_t(i)];
     std::vector<bf16> folded(hidden);
     for (int i = 0; i < hidden; ++i) folded[i] = __float2bfloat16_rn(f32[i]);
     void* to = l.alloc(std::size_t(hidden) * sizeof(bf16));

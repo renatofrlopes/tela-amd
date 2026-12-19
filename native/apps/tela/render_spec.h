@@ -27,6 +27,11 @@ namespace tela::cli {
 using parse::ascii_lower;
 
 enum class SpecPolicy : std::uint8_t { local_fs, http_upload };
+enum class MetadataMode : std::uint8_t { none, sidecar, embed };
+
+inline const char* metadata_mode_name(MetadataMode mode) noexcept {
+  return mode == MetadataMode::sidecar ? "sidecar" : (mode == MetadataMode::embed ? "embed" : "none");
+}
 
 struct BadRequest : std::runtime_error {
   BadRequest(const std::string& message, std::optional<std::string> param_in = std::nullopt, int status_in = 400,
@@ -53,8 +58,8 @@ struct RenderSpec {
 struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };
 // Ref short-edge cap.
 inline constexpr int k_ref_max_short_edge = 2048;
-struct MediaRef { std::filesystem::path path; double mp = 0.0; std::uint64_t window_mask = 0; };
-struct SheetRef { std::filesystem::path path; double mp = 0.0; std::uint64_t window_mask = 0; int short_edge = 0; };
+struct MediaRef { std::filesystem::path path; double mp = 0.0; std::uint64_t window_mask = 0; bool prompt_only = false; };
+struct SheetRef { std::filesystem::path path; double mp = 0.0; std::uint64_t window_mask = 0; int short_edge = 0; bool prompt_only = false; };
 using GuideRef = MediaRef;
 enum class RefKind : std::uint8_t { image, video, audio };
 struct ParsedRef {
@@ -63,6 +68,7 @@ struct ParsedRef {
   double mp = 0.0;
   std::uint64_t window_mask = 0;
   int short_edge = 0;
+  bool prompt_only = false;
 };
 
 struct RefBundle {
@@ -70,6 +76,7 @@ struct RefBundle {
   std::vector<SheetRef> sheets;
   std::vector<std::filesystem::path> audios;
   void add(const std::string& spec);
+  bool has_prompt_refs() const noexcept;
 };
 
 struct LoadedRefs {
@@ -163,9 +170,18 @@ void apply_size_spec(const std::string& value, int& width, int& height, std::vec
                      const char* label = "--size");
 std::string resolve_prompt_text(const std::string& value, std::string_view param = "prompt");
 bool is_image_output_ext(const std::filesystem::path& path);
+inline bool output_needs_ffmpeg(const std::filesystem::path& path) {
+  if (path.empty()) return true;
+  const std::string ext = ascii_lower(parse::utf8_from_path(path.extension()));
+  return ext != ".safetensors" && ext != ".png";
+}
 bool serves_preloaded_codecs(const std::vector<std::string>& engine_options);
 void write_output_media(const tela_outputs& outputs, const std::filesystem::path& path,
-                        const engine::VideoEncodeOptions& encode = {}, double fps = 24.0);
+                        const engine::VideoEncodeOptions& encode = {}, double fps = 24.0,
+                        std::string_view metadata_json = {});
+MetadataMode parse_metadata_mode(std::string_view raw);
+std::filesystem::path metadata_sidecar_path(const std::filesystem::path& output_path);
+void write_metadata_sidecar(const std::filesystem::path& output_path, const RenderSpec& spec);
 
 std::vector<tela_picture> make_sheet_views(const std::vector<engine::Picture>& sheets, const std::vector<SheetRef>& refs);
 std::vector<tela_video> make_guide_views(const std::vector<engine::Clip>& clips, const std::vector<GuideRef>& refs);
@@ -174,6 +190,7 @@ tela_inputs build_inputs(const std::vector<tela_video>& guides, const std::vecto
                        const std::vector<tela_audio_ref>& audios, const std::string& prompt, int width, int height,
                        int frames, std::uint64_t seed, const std::string& prompt_neg = {}, float cfg_scale = 0.0f);
 RefBundle parse_refs(const std::vector<std::string>& refs);
+std::string prompt_refs_value(const RefBundle& refs);
 LoadedRefs load_refs(const RefBundle& refs, int max_clip_frames, double clip_target_fps = 24.0);
 LoadedRefs load_render_refs(const RefBundle& refs, int frames, double clip_target_fps = 24.0);
 void check_audio_ref_mode(std::size_t audio_ref_count, std::span<const std::string> opts);
@@ -192,6 +209,8 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
 void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy policy,
                      const engine::Family* family = nullptr, const MediaResolver* resolver = nullptr,
                      bool require_prompt = true);
+nlohmann::json spec_to_json(const RenderSpec& spec);
+RenderSpec load_spec_file(const std::filesystem::path& path);
 void validate_spec_geometry(const RenderSpec& spec);
 void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* family = nullptr);
 void preflight_validate_options(std::span<const std::string> opts, const engine::Family* family = nullptr,
