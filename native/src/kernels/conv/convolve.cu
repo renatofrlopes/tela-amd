@@ -19,7 +19,7 @@
 #include <string>
 #include <type_traits>
 
-namespace h3::conv {
+namespace tela::conv {
 
 namespace {
 
@@ -198,17 +198,17 @@ template <Format format, bool Fp16Acc = false>
 void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, const __half* residual, __half* y,
               float* out_moments, int out_groups, cudaStream_t stream) {
   const Shape in = x.shape;
-  H3_CHECK(in.c == w.c, "convolve: channels must match");
-  H3_CHECK(stride_t > 0 && stride_hw > 0 && in.d >= w.t && in.h >= w.r && in.w >= w.s,
+  TELA_CHECK(in.c == w.c, "convolve: channels must match");
+  TELA_CHECK(stride_t > 0 && stride_hw > 0 && in.d >= w.t && in.h >= w.r && in.w >= w.s,
            "convolve: invalid stride or spatial extent smaller than filter");
   if constexpr (format == Format::int8) {
-    H3_CHECK(x.scale && w.scale, "convolve: int8 requires x.scale and w.scale");
+    TELA_CHECK(x.scale && w.scale, "convolve: int8 requires x.scale and w.scale");
   }
   const int z = (in.d - w.t) / stride_t + 1, p = (in.h - w.r) / stride_hw + 1, q = (in.w - w.s) / stride_hw + 1;
   if (in.n <= 0 || z <= 0 || p <= 0 || q <= 0 || w.k <= 0) return;
   constexpr int chunk = format == Format::int8 ? 16 : 8;
-  H3_CHECK(in.c % chunk == 0, "convolve: input channels must be a multiple of " + std::to_string(chunk));
-  H3_CHECK(reinterpret_cast<std::uintptr_t>(x.codes) % 16 == 0 && reinterpret_cast<std::uintptr_t>(w.codes) % 16 == 0,
+  TELA_CHECK(in.c % chunk == 0, "convolve: input channels must be a multiple of " + std::to_string(chunk));
+  TELA_CHECK(reinterpret_cast<std::uintptr_t>(x.codes) % 16 == 0 && reinterpret_cast<std::uintptr_t>(w.codes) % 16 == 0,
            "convolve: x and w codes must be 16-byte aligned");
   const Epilogue e{x.scale, w.scale, w.bias, residual, y, out_moments, z * p * q, p * q, in.n * z * p * q, w.k, out_groups};
   const dim3 grid(unsigned((e.rows + igemm::bm - 1) / igemm::bm), unsigned((w.k + igemm::bn - 1) / igemm::bn));
@@ -216,7 +216,7 @@ void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, cons
                                                                      stride_hw, z, p, q, e);
   CUDA_CHECK(cudaGetLastError());
   if (out_moments != nullptr && out_groups > 0) {
-    H3_CHECK(w.k % out_groups == 0, "convolve: out_moments requires k divisible by out_groups");
+    TELA_CHECK(w.k % out_groups == 0, "convolve: out_moments requires k divisible by out_groups");
     conv_moments_kernel<<<dim3(unsigned(in.n * z), unsigned(out_groups)), 256, 0, stream>>>(e);
     CUDA_CHECK(cudaGetLastError());
   }
@@ -461,16 +461,16 @@ void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const 
   using Kernel = typename Tile::Kernel;
   using Element = typename Tile::Element;
   const Shape in = x.shape;
-  H3_CHECK(in.c == w.c && in.c % Tile::alignment == 0 && w.k % 8 == 0,
+  TELA_CHECK(in.c == w.c && in.c % Tile::alignment == 0 && w.k % 8 == 0,
            "convolve: channels must match, input c a multiple of " + std::to_string(Tile::alignment) +
                ", and k a multiple of 8");
-  H3_CHECK(stride_t > 0 && stride_hw > 0 && in.d >= w.t && in.h >= w.r && in.w >= w.s,
+  TELA_CHECK(stride_t > 0 && stride_hw > 0 && in.d >= w.t && in.h >= w.r && in.w >= w.s,
            "convolve: invalid stride or spatial extent smaller than filter");
-  H3_CHECK(reinterpret_cast<std::uintptr_t>(y) % 16 == 0 &&
+  TELA_CHECK(reinterpret_cast<std::uintptr_t>(y) % 16 == 0 &&
                (!residual || reinterpret_cast<std::uintptr_t>(residual) % 16 == 0),
            "convolve: y and residual must be 16-byte aligned");
   if constexpr (format == Format::int8) {
-    H3_CHECK(x.scale && w.scale, "convolve: int8 requires x.scale and w.scale");
+    TELA_CHECK(x.scale && w.scale, "convolve: int8 requires x.scale and w.scale");
   }
   const int z = (in.d - w.t) / stride_t + 1, p = (in.h - w.r) / stride_hw + 1, q = (in.w - w.s) / stride_hw + 1;
   if (in.n <= 0 || z <= 0 || p <= 0 || q <= 0 || w.k <= 0) return;
@@ -490,7 +490,7 @@ void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const 
 
   const bool emit = out_moments != nullptr && out_groups > 0;
   if (emit) {
-    H3_CHECK(w.k % out_groups == 0 && (w.k / out_groups == 4 || (w.k / out_groups) % 8 == 0),
+    TELA_CHECK(w.k % out_groups == 0 && (w.k / out_groups == 4 || (w.k / out_groups) % 8 == 0),
              "convolve: out_moments requires k/out_groups == 4 or a multiple of 8");
     CUDA_CHECK(cudaMemsetAsync(out_moments, 0, moments_bytes(in.n * z, out_groups), stream));
   }
@@ -702,10 +702,10 @@ Weight weight_at(Format format, void* memory, int k, int t, int r, int s, int c)
 
 void prepare_weight(Format format, const __half* w, const __half* bias, int k, int c, int t, int r, int s, int t_begin,
                     const Weight& out, cudaStream_t stream) {
-  H3_CHECK(t_begin >= 0 && t_begin < t && out.k == k && out.r == r && out.s == s && out.t == t - t_begin && out.c >= c,
+  TELA_CHECK(t_begin >= 0 && t_begin < t && out.k == k && out.r == r && out.s == s && out.t == t - t_begin && out.c >= c,
            "prepare_weight: the output weight's extents do not match the stored weight");
   const bool rot_ok = (c >= 16 && c <= 256 && (c & (c - 1)) == 0) || (c > 256 && c % 256 == 0);
-  H3_CHECK(format != Format::int8_rot || (out.c == c && rot_ok),
+  TELA_CHECK(format != Format::int8_rot || (out.c == c && rot_ok),
            "prepare_weight: int8_rot requires power-of-2 channels in [16, 256] or multiple of 256");
   if (k <= 0) return;
   if (format == Format::int8_rot) prepare_weight_rot_kernel<<<k, 256, 0, stream>>>(w, bias, c, t, t_begin, out);
@@ -728,7 +728,7 @@ void finalize_moments(const float* moments, int frames, int groups, int count_pe
 
 void convolve(Path path, Format format, const Input& x, const Weight& w, int stride_t, int stride_hw,
               const __half* residual, __half* y, cudaStream_t stream, float* out_moments, int out_groups) {
-  H3_CHECK(path == Path::base || path == Path::fast, "convolve: unsupported path " + std::to_string(int(path)));
+  TELA_CHECK(path == Path::base || path == Path::fast, "convolve: unsupported path " + std::to_string(int(path)));
   if (is_int8_format(format))
     dispatch<Format::int8, false>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
   else if (path == Path::fast)

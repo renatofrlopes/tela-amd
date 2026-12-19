@@ -8,8 +8,8 @@
 #include <string>
 #include <vector>
 
-using namespace h3;
-using namespace h3::cli::studio;
+using namespace tela;
+using namespace tela::cli::studio;
 namespace fs = std::filesystem;
 using nlohmann::json;
 

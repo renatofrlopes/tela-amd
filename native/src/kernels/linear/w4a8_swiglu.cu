@@ -3,7 +3,7 @@
 #include "kernels/linear/w4a8_wmma.cuh"
 #endif
 
-namespace h3::linear::w4a8 {
+namespace tela::linear::w4a8 {
 namespace {
 
 using namespace detail;

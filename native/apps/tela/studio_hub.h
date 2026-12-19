@@ -1,7 +1,7 @@
 #pragma once
 
 
-#include "h3/engine.h"
+#include "tela/engine.h"
 
 #include <nlohmann/json.hpp>
 
@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-namespace h3::cli::studio {
+namespace tela::cli::studio {
 
 enum class Phase : std::uint8_t {
   idle,
@@ -41,7 +41,7 @@ class Hub {
   bool watching() const;
 
   void begin(std::string output_name);
-  void observe(const h3_progress_event& ev);
+  void observe(const tela_progress_event& ev);
   void finish(const std::string& out_path);
   void fail(std::string message);
   void reloading(bool on);
@@ -58,7 +58,7 @@ class Hub {
   using Clock = std::chrono::steady_clock;
 
   void store_tiles(int tile_w, int tile_h, int count, std::vector<std::uint8_t> rgb);
-  void preview_latent(const h3_progress_event& ev);
+  void preview_latent(const tela_progress_event& ev);
 
   mutable std::mutex mu_;
   std::chrono::milliseconds window_;

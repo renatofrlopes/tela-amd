@@ -18,7 +18,7 @@
 #include <string>
 #include <unordered_map>
 
-namespace h3::linear {
+namespace tela::linear {
 namespace {
 
 void check_lt(hipblasStatus_t status, const char* what) {

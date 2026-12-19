@@ -6,7 +6,7 @@
 
 **Architecture:**
 - The page (plain HTML/CSS/JS, embedded into `tela.exe` at build time) polls new `/studio/*` routes on the existing `ApiRouter`.
-- A `StudioHub` owned by the server turns the engine's `h3_progress_event`s into a small JSON state and a raw RGB preview frame. It is registered only while a page has polled in the last 5 s.
+- A `StudioHub` owned by the server turns the engine's `tela_progress_event`s into a small JSON state and a raw RGB preview frame. It is registered only while a page has polled in the last 5 s.
 - A `StudioStore` keeps uploaded references, per-render sidecars and the history list under `TELA_OUTPUT_DIR`.
 - Two additive ABI exports report GPU capabilities and this engine's own VRAM.
 
@@ -37,7 +37,7 @@
   - `python scripts/perf_lint.py` and `python scripts/style_scan.py . --strict` pass;
   - follow `docs/CODING_STYLE.md`.
 - **Build and test (HIP, Windows):**
-  - build with `native\hip\build.cmd -DH3_TESTS=ON`, or for one target, `cmake --build build\hip --target <t>` from a VS x64 prompt;
+  - build with `native\hip\build.cmd -DTELA_TESTS=ON`, or for one target, `cmake --build build\hip --target <t>` from a VS x64 prompt;
   - run tests with `ctest --test-dir build\hip -R <name> --output-on-failure`.
 
 ## Review Focus
@@ -54,7 +54,7 @@
 
 | File | Responsibility |
 |---|---|
-| `include/h3/engine.h`, `src/engine/c_api.cpp` (modify) | `h3_caps`, `h3_vram_held` exports |
+| `include/tela/engine.h`, `src/engine/c_api.cpp` (modify) | `tela_caps`, `tela_vram_held` exports |
 | `apps/h3/studio_hub.h/.cpp` (create) | watch heartbeat, event → state JSON, latest preview frame |
 | `apps/h3/studio_store.h/.cpp` (create) | ref uploads, sidecars, history list/delete, page state → `RenderJob` |
 | `apps/h3/serve.h`, `apps/h3/serve.cpp` (modify) | `/studio/*` routes, streamed upload, hub relay in `execute_render` |
@@ -69,28 +69,28 @@
 ### Task 1: Engine exports for capabilities and own VRAM
 
 **Files:**
-- Modify: `include/h3/engine.h` (after `h3_free_vram`), `src/engine/c_api.cpp`, `src/engine/engine.cpp`
-- Test: `tests/l0/engine_caps.cpp`, registered in `native/hip/hip.cmake` **and** `CMakeLists.txt` next to the other `h3_add_test(l0 ...)` lines
+- Modify: `include/tela/engine.h` (after `tela_free_vram`), `src/engine/c_api.cpp`, `src/engine/engine.cpp`
+- Test: `tests/l0/engine_caps.cpp`, registered in `native/hip/hip.cmake` **and** `CMakeLists.txt` next to the other `tela_add_test(l0 ...)` lines
 
 **Interfaces:**
 - Produces:
   ```c
   typedef struct h3_cap { const char* part; const char* value; int supported; const char* reason; } h3_cap;
   // Fills up to `capacity` entries; returns the total count. part ∈ {"dit","text","vae-video-dec","attn-dense","attn-sparse"}.
-  H3_API int h3_caps(const h3_engine* engine, h3_cap* out, int capacity);
+  TELA_API int tela_caps(const tela_engine* engine, h3_cap* out, int capacity);
   // Device bytes this engine holds (arena + heap + resident weights), not the whole process or other processes.
-  H3_API size_t h3_vram_held(const h3_engine* engine);
+  TELA_API size_t tela_vram_held(const tela_engine* engine);
   ```
 - `reason` is a static string, for example `"needs sm_120/sm_121"`, and is `""` when supported. Values cover every `--quant` value per part listed in the skill's flag table. Decide support with `gpu::supported(...)` against the engine's `gpu::Facts`.
 
 - [ ] **Step 1: Write the failing test `tests/l0/engine_caps.cpp`.**
-  - `test_caps_cover_all_parts`: open an engine with `h3_open` (no checkpoint needed, so skip with exit 77 if no GPU). Call `h3_caps(e, nullptr, 0)` for the count, then fill a vector. Require at least one entry for each of the 5 parts, and require that `w4a8` for `dit` is supported.
+  - `test_caps_cover_all_parts`: open an engine with `tela_open` (no checkpoint needed, so skip with exit 77 if no GPU). Call `tela_caps(e, nullptr, 0)` for the count, then fill a vector. Require at least one entry for each of the 5 parts, and require that `w4a8` for `dit` is supported.
   - `test_caps_reason_when_unsupported`: require that every entry with `supported == 0` has a non-empty `reason`. When `cc < 120` (read from `gpu::Facts`), require that `dit=nvfp4` and `attn-dense=fp4` are unsupported.
-  - `test_vram_held_nonzero_after_open`: require `h3_vram_held(e) > 0` and `< total` from `cudaMemGetInfo`.
-- [ ] **Step 2: Run it and confirm it fails to link.** Run `cmake --build build\hip --target test_engine_caps`. Expected: unresolved `h3_caps`.
-- [ ] **Step 3: Implement the two exports.** `h3_caps` iterates a static table of (part, value) pairs. `h3_vram_held` sums the engine's arena and heap reservations plus resident weight bytes, using the counters the engine already keeps for `peak_bytes` and residency. Bump nothing in `h3_abi_version`; these are additive like the other v2 exports. Mark the header lines `tela-amd`.
+  - `test_vram_held_nonzero_after_open`: require `tela_vram_held(e) > 0` and `< total` from `cudaMemGetInfo`.
+- [ ] **Step 2: Run it and confirm it fails to link.** Run `cmake --build build\hip --target test_engine_caps`. Expected: unresolved `tela_caps`.
+- [ ] **Step 3: Implement the two exports.** `tela_caps` iterates a static table of (part, value) pairs. `tela_vram_held` sums the engine's arena and heap reservations plus resident weight bytes, using the counters the engine already keeps for `peak_bytes` and residency. Bump nothing in `tela_abi_version`; these are additive like the other v2 exports. Mark the header lines `tela-amd`.
 - [ ] **Step 4: Run it and confirm it passes.** Run `ctest --test-dir build\hip -R engine_caps --output-on-failure`. Expected: PASS on the RX 9070.
-- [ ] **Step 5: Commit.** Message: `engine: add h3_caps and h3_vram_held exports`.
+- [ ] **Step 5: Commit.** Message: `engine: add tela_caps and tela_vram_held exports`.
 
 ---
 
@@ -98,11 +98,11 @@
 
 **Files:**
 - Create: `apps/h3/studio_hub.h`, `apps/h3/studio_hub.cpp`, and add the `.cpp` to `h3-cli` in `CMakeLists.txt:314`
-- Test: `tests/cpu/studio_hub.cpp`, registered with `h3_add_test(cpu studio_hub tests/cpu/studio_hub.cpp h3_engine)` plus the `apps/h3` include and the hub source
+- Test: `tests/cpu/studio_hub.cpp`, registered with `tela_add_test(cpu studio_hub tests/cpu/studio_hub.cpp tela_engine)` plus the `apps/h3` include and the hub source
 
 **Interfaces:**
 - Consumes: `project_latent_rgb`, `select_keyframe_indices`, `resize_rgb` from `apps/h3/preview.h`.
-- Produces (`namespace h3::cli::studio`):
+- Produces (`namespace tela::cli::studio`):
   ```cpp
   enum class Phase : std::uint8_t { idle, waiting, encoding, sampling, decoding, done, failed };
   struct Frame { std::uint64_t seq = 0; int width = 0, height = 0, count = 0; std::vector<std::uint8_t> rgb; };  // count frames side by side
@@ -112,10 +112,10 @@
     void touch();                                   // called by every /studio/* request
     bool watching() const;                          // touched within watch_window
     void begin(std::string output_name);            // phase = waiting (queued on render lock)
-    void observe(const h3_progress_event& ev);      // updates state; on STEP_X0 / DECODE_DONE replaces frame
+    void observe(const tela_progress_event& ev);      // updates state; on STEP_X0 / DECODE_DONE replaces frame
     void finish(const std::string& out_path);       // phase = done
     void fail(std::string message);                 // phase = failed
-    void reloading(bool on);                        // state.reloading: weights reload in h3_set
+    void reloading(bool on);                        // state.reloading: weights reload in tela_set
     nlohmann::json state(std::uint64_t vram_free_mb, std::uint64_t vram_total_mb, std::size_t held_bytes) const;
     Frame frame() const;                            // copy of latest
   };
@@ -140,11 +140,11 @@
 
 **Files:**
 - Create: `apps/h3/studio_store.h`, `apps/h3/studio_store.cpp`, and add them to `h3-cli`
-- Test: `tests/cpu/studio_store.cpp`, registered with `h3_add_test(cpu studio_store ...)`
+- Test: `tests/cpu/studio_store.cpp`, registered with `tela_add_test(cpu studio_store ...)`
 
 **Interfaces:**
 - Consumes: `cli::RenderJob` (`serve.h:79`), `output_name::reserve/Spec/Fields` (`output_name.h:44-86,508`).
-- Produces (`namespace h3::cli::studio`):
+- Produces (`namespace tela::cli::studio`):
   ```cpp
   class Store {
    public:
@@ -239,9 +239,9 @@
 - [ ] **Step 2: Run them and confirm they fail.** Run `cmake --build build\hip --target test_engine_serve && ctest --test-dir build\hip -R engine_serve`. Expected: the new asserts fail.
 - [ ] **Step 3: Implement the routes and the relay.** In `serve.cpp`'s `main`:
   - when studio is enabled, create the hub and store with `output_name::default_dir()`;
-  - set `backend.caps` from `h3_caps`, and `backend.vram_held` from `h3_vram_held`.
+  - set `backend.caps` from `tela_caps`, and `backend.vram_held` from `tela_vram_held`.
   - The relay must not take `render_mu`, which the render thread already holds.
-  - In `execute_render`, wrap the `h3_set` call (options changed) in `hub->reloading(true/false)` when the hub is watching, so the page can show "reloading weights".
+  - In `execute_render`, wrap the `tela_set` call (options changed) in `hub->reloading(true/false)` when the hub is watching, so the page can show "reloading weights".
 - [ ] **Step 4: Run and confirm everything passes.** Run `ctest --test-dir build\hip -R "engine_serve|studio" --output-on-failure`. Expected: PASS, with existing serve tests unchanged.
 - [ ] **Step 5: Commit.** Message: `serve: add /studio routes, streamed uploads and live relay`.
 

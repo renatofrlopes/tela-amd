@@ -21,7 +21,7 @@
 #include "kernels/linear/int4_common.cuh"
 
 
-namespace h3::linear::w4a8::wmma {
+namespace tela::linear::w4a8::wmma {
 
 using namespace detail;
 
@@ -450,4 +450,4 @@ void launch(const Args& args, int grid, cudaStream_t stream) {
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace h3::linear::w4a8::wmma
+}  // namespace tela::linear::w4a8::wmma

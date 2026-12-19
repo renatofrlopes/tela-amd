@@ -23,7 +23,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::cli {
+namespace tela::cli {
 
 namespace serve_detail {
 

@@ -40,7 +40,7 @@
 #include <thread>
 #include <vector>
 
-namespace h3::text_encoder {
+namespace tela::text_encoder {
 
 enum class Nvfp4Mode : std::uint8_t { native, bf16_dequant, emulate };
 
@@ -1613,7 +1613,7 @@ void release_scratch(Encoder& encoder) {
   encoder.d2h_stage.reset();
 }
 
-std::size_t device_bytes(const Encoder& encoder) { return encoder.arena.capacity(); }  // tela-amd: for h3_vram_held
+std::size_t device_bytes(const Encoder& encoder) { return encoder.arena.capacity(); }  // tela-amd: for tela_vram_held
 std::size_t host_allocated_bytes(const Encoder& encoder) noexcept {
   if (encoder.host.region) return encoder.host.region->size();
   if (encoder.host.store && !encoder.host.store.spilled() && encoder.host.store.ram())

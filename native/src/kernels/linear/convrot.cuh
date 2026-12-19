@@ -2,7 +2,7 @@
 
 #include <cuda_runtime.h>  // tela-amd: hipcc does not pre-include the runtime
 
-namespace h3::linear {
+namespace tela::linear {
 
 inline constexpr int k_convrot_group16_smem_stride = 16 * 17;  // 272 floats/half-warp: gcd(17,32)=1 and 272%32=16 -> 0 bank conflicts across warp
 

@@ -39,7 +39,7 @@ Success: a render that today needs a hand-written `tela render ...` line can be 
 ## Anti-goals (failure even if it works)
 
 - **Adding a Python, Node or Electron runtime, or any download step.** The page ships inside `tela.exe`, and tela stays zero-Python.
-- **Slowing down agent or CLI renders.** With no browser connected, a render takes the same time as today: the preview hook stays unregistered (`h3_set_progress` is zero-overhead when NULL).
+- **Slowing down agent or CLI renders.** With no browser connected, a render takes the same time as today: the preview hook stays unregistered (`tela_set_progress` is zero-overhead when NULL).
 - **Letting the UI offer settings the GPU cannot run.** Examples are FP8 or FP4 attention, or NVFP4 weights, on the RX 9070 (cc 8.6 under HIP). These show greyed out, with the reason.
 - **A preview that stalls sampling.** Preview frames are made from the step's x0 on a side path and dropped when the browser is slow. Sampling never waits on the page.
 
@@ -51,7 +51,7 @@ Success: a render that today needs a hand-written `tela render ...` line can be 
   - Must pass `python scripts/perf_lint.py` and `python scripts/style_scan.py . --strict`.
   - Code follows `docs/CODING_STYLE.md`.
 - **Server model:** `apps/h3/serve.cpp` runs a thread per connection (capped by `k_max_workers`). Each request returns a whole `HttpResponse`; there is no streaming response today. Multipart upload parsing and base64 already exist in `serve.h`.
-- **The engine ABI already provides what the preview and HUD need** (`include/h3/engine.h`, `h3_progress_event`):
+- **The engine ABI already provides what the preview and HUD need** (`include/tela/engine.h`, `tela_progress_event`):
   - stage events: encode, sample, block, step x0, decode, done;
   - `denoised` latent per step;
   - `decoded_rgb` at the end;
@@ -110,7 +110,7 @@ The dark monospace look matches the CLI HUD (see the mockup `layout.html`).
   - clicking a chip inserts its tag at the prompt cursor.
 - **First and last frame slots:** they appear only for FL2VA checkpoints, and using them disables image and video chips, matching the CLI's exclusivity rule.
 - **"Insert template":** drops in the six-section Ref2VA prompt skeleton from the skill.
-- **Render:** sends one request built from the page state. Settings that require a reload (checkpoint, fold LoRAs, weight format) go through `h3_set`. The page shows "reloading weights" while that happens.
+- **Render:** sends one request built from the page state. Settings that require a reload (checkpoint, fold LoRAs, weight format) go through `tela_set`. The page shows "reloading weights" while that happens.
 - **Live preview and HUD:** they update from progress events.
   - On `STEP_X0` the server projects the latent to RGB with the existing `preview.cpp` helpers: one image for a still, up to the keyframe count for video.
   - It keeps only the newest frame set; a slow browser simply misses intermediate steps.
@@ -141,10 +141,10 @@ The dark monospace look matches the CLI HUD (see the mockup `layout.html`).
 - **When the browser counts as connected:** the page counts as connected while a studio poll or stream request arrived in the last 5 s. Only then is the preview hook registered.
   - An agent render that runs while the page is open pays the small preview cost and is shown in the HUD.
   - With the page closed, renders run exactly as today.
-- **Capabilities:** add one additive export to `include/h3/engine.h`, alongside the existing ABI v2 additive exports. It reports which quant and attention types this GPU supports, with a reason for each that it does not. It reads `src/gpu` inside the engine, so the app layer still depends only on the ABI. Trial-and-error through `h3_set` is not used.
+- **Capabilities:** add one additive export to `include/tela/engine.h`, alongside the existing ABI v2 additive exports. It reports which quant and attention types this GPU supports, with a reason for each that it does not. It reads `src/gpu` inside the engine, so the app layer still depends only on the ABI. Trial-and-error through `tela_set` is not used.
 - **Upstream files:** `serve.h` and `serve.cpp` may be changed additively:
   - a studio render path;
-  - a progress callback that carries the full `h3_progress_event`;
+  - a progress callback that carries the full `tela_progress_event`;
   - the `/studio/*` routes.
   - Existing routes and their behaviour stay as they are. Changes are marked `tela-amd`.
 

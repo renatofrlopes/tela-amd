@@ -17,7 +17,7 @@ This fork (`tela-amd`) also builds for **AMD RDNA4 (gfx1201, Radeon RX 9070) on 
 
 Full details: [`native/hip/README.md`](../../native/hip/README.md).
 
-- **Build (Windows):** needs the AMD HIP SDK 7.2 (`HIP_PATH`), VS 2022 Build Tools (C++), and CMake 3.28+. From `native/`, run `hip\build.cmd`; add `-DH3_TESTS=ON` for the `l0` tests. The output is `native/build/hip/tela.exe`. To rebuild only the CLI, run `cmake --build build\hip --target h3-cli` from a VS x64 developer prompt.
+- **Build (Windows):** needs the AMD HIP SDK 7.2 (`HIP_PATH`), VS 2022 Build Tools (C++), and CMake 3.28+. From `native/`, run `hip\build.cmd`; add `-DTELA_TESTS=ON` for the `l0` tests. The output is `native/build/hip/tela.exe`. To rebuild only the CLI, run `cmake --build build\hip --target tela-cli` from a VS x64 developer prompt.
 - **Run:**
   - On a system that also has an AMD iGPU, the iGPU is usually HIP device 0: select the discrete card with `HIP_VISIBLE_DEVICES` (for example `1`).
   - Put `%HIP_PATH%bin` and `ffmpeg` on `PATH`. Without the HIP runtime DLLs on `PATH`, `tela.exe` exits silently (status `0xC0000135`, DLL not found).
@@ -138,6 +138,6 @@ tela --version && tela doctor --json
 
 Environment variables (CLI flags always override env):
 
-- `TELA_MODELS` (`~/.tela/models`), `COMFYUI_MODELS` (`~/ComfyUI/models`, `off` disables), `TELA_CACHE` (`~/.cache/h3`)
+- `TELA_MODELS` (`~/.tela/models`), `COMFYUI_MODELS` (`~/ComfyUI/models`, `off` disables), `TELA_CACHE` (`~/.cache/tela`)
 - `TELA_OUTPUT_DIR` (`~/tela-output`), `TELA_OUTPUT_NAME` (`%date:yyyy-MM-dd%_%counter%_%guide%_%prompt%_s%seed%`), `TELA_OVERWRITE` (`0`)
 - `TELA_CRF` (`16`, `libx264` `0..51`), `TELA_VRAM_BUDGET` (`auto`), `TELA_RAM_BUDGET` (`auto`), `TELA_SPILL_DIR`, `TELA_GPU_LIMIT` (`100`), `TELA_PRELOAD_CODECS` (`off`), `TELA_PREVIEW_PROTO` (`auto`), `TELA_API_KEY` (optional `tela serve` auth key), `NO_COLOR`

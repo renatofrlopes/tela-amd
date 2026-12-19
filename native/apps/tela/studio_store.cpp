@@ -13,7 +13,7 @@
 #include <thread>
 #include <vector>
 
-namespace h3::cli::studio {
+namespace tela::cli::studio {
 
 namespace fs = std::filesystem;
 using nlohmann::json;
