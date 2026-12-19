@@ -463,6 +463,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"spark-min-rows", K::integer, H::allow},
       {"spark-topk", K::number, H::allow},
       {"spark-tau", K::number, H::allow},
+      {"spark-reblock-reuse", K::flag, H::allow},
       {"step-cache", K::text, H::allow},
       {"step-cache-thresh", K::number, H::allow},
       {"step-cache-alpha", K::number, H::allow},

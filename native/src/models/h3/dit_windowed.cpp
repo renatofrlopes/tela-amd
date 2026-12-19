@@ -873,7 +873,7 @@ void prepare_phase2_state(Model& model, const Request& base, std::span<const Con
 
   const int spark_warmup = plan::warmup_steps(ctx.win_attn, ctx.eval_count);
   const int p2_spark_steps = ctx.eval_count - std::max(ctx.seq_evals, spark_warmup);
-  if (ctx.win_attn.variant == plan::Variant::spark && p2_spark_steps >= 2) {
+  if (ctx.win_attn.variant == plan::Variant::spark && ctx.win_attn.reblock_reuse && p2_spark_steps >= 2) {
     std::size_t total_bytes = 0;
     for (const ContextWindow& w : windows) {
       const int sp = plan::spark::sparse_rows(w.layout.plan);

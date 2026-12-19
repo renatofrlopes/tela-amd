@@ -82,20 +82,6 @@ constexpr std::size_t k_max_cached_algos = 1024;
 constexpr int k_max_heuristics = 16;
 constexpr int k_max_devices = 64;
 
-int device_sm(int dev) {
-  static std::atomic<int> cache[k_max_devices]{};
-  if (dev >= 0 && dev < k_max_devices) {
-    const int hit = cache[dev].load(std::memory_order_relaxed);
-    if (hit != 0) return hit;
-  }
-  int major = 0, minor = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-  const int sm = major * 10 + minor;
-  if (dev >= 0 && dev < k_max_devices) cache[dev].store(sm, std::memory_order_relaxed);
-  return sm;
-}
-
 bool is_fp8(cudaDataType t) {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 11080
   return t == CUDA_R_8F_E4M3 || t == CUDA_R_8F_E5M2;
@@ -217,6 +203,45 @@ bool select_algo(cublasLtHandle_t lt, int sm, const DenseGemm& g, const Descs& d
 
 }
 
+namespace {
+
+int resolve_device(int dev) {
+  if (dev >= 0) return dev;
+  int cur = 0;
+  CUDA_CHECK(cudaGetDevice(&cur));
+  return cur;
+}
+
+}  // namespace
+
+int device_sm(int dev) {
+  static std::atomic<int> cache[k_max_devices]{};
+  dev = resolve_device(dev);
+  if (dev >= 0 && dev < k_max_devices) {
+    const int hit = cache[dev].load(std::memory_order_relaxed);
+    if (hit != 0) return hit;
+  }
+  int major = 0, minor = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+  const int sm = major * 10 + minor;
+  if (dev >= 0 && dev < k_max_devices) cache[dev].store(sm, std::memory_order_relaxed);
+  return sm;
+}
+
+int device_smem_optin_bytes(int dev) {
+  static std::atomic<int> cache[k_max_devices]{};
+  dev = resolve_device(dev);
+  if (dev >= 0 && dev < k_max_devices) {
+    const int hit = cache[dev].load(std::memory_order_relaxed);
+    if (hit != 0) return hit;
+  }
+  int bytes = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+  if (dev >= 0 && dev < k_max_devices) cache[dev].store(bytes, std::memory_order_relaxed);
+  return bytes;
+}
+
 std::size_t device_l2_bytes(int dev) {
   if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
   static std::atomic<std::size_t> cache[k_max_devices]{};
@@ -244,6 +269,10 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
 
   int device = 0;
   CUDA_CHECK(cudaGetDevice(&device));
+  if (device_sm(device) < 80 && g.ab_type == CUDA_R_16BF && g.cd_type == CUDA_R_16BF) {
+    sm75_bf16_dense_gemm(g, stream);
+    return true;
+  }
   const cublasLtHandle_t lt = lt_handle(device);
   const std::size_t ws_bytes = g.workspace != nullptr ? g.workspace_bytes : 0;
   const AlgoKey key{device, g.m, g.n, g.k, g.batches, ldw, ldx, ldy, g.stride_w, g.stride_x, g.stride_y, int(g.ab_type),
@@ -258,8 +287,10 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
     auto created = std::make_unique<CachedEntry>();
     Descs& d = created->d;
     const int sm = device_sm(device);
-    const cudaDataType scale_type = (g.compute == CUBLAS_COMPUTE_16F) ? CUDA_R_16F : CUDA_R_32F;
-    check_lt(cublasLtMatmulDescCreate(&d.op, g.compute, scale_type), "cublasLtMatmulDescCreate");
+    const cublasComputeType_t eff_compute =
+        (sm < 80 && g.compute == CUBLAS_COMPUTE_32F_FAST_TF32) ? CUBLAS_COMPUTE_32F : g.compute;
+    const cudaDataType scale_type = (eff_compute == CUBLAS_COMPUTE_16F) ? CUDA_R_16F : CUDA_R_32F;
+    check_lt(cublasLtMatmulDescCreate(&d.op, eff_compute, scale_type), "cublasLtMatmulDescCreate");
     const cublasOperation_t op_w = g.trans_w ? CUBLAS_OP_T : CUBLAS_OP_N;
     const cublasOperation_t op_x = g.trans_x ? CUBLAS_OP_T : CUBLAS_OP_N;
     check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_w, sizeof(op_w)), "TRANSA");

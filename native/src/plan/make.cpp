@@ -257,9 +257,13 @@ bool should_skip_step(const Settings& settings, int step, int steps, float last_
   return false;
 }
 
+bool wants_reblock_cache(const Settings& settings) noexcept {
+  return settings.variant == Variant::spark && settings.reblock_reuse;
+}
+
 Resources open(const Settings& settings) {
   Resources resources;
-  if (settings.variant == Variant::spark) resources.reblock_cache = std::make_unique<ReblockCache>();
+  if (wants_reblock_cache(settings)) resources.reblock_cache = std::make_unique<ReblockCache>();
   if (settings.reuse_blocks != 0 || settings.ref_cache != RefCache::off) {
     resources.cache = std::make_unique<ReuseCache>();
     if (settings.reuse_adaptive) resources.adaptive_boundaries = std::make_unique<AdaptiveBoundary>();
@@ -309,7 +313,7 @@ void begin(const Settings& settings, const plan::Layout& layout, const ModelDims
   if (settings.variant == Variant::spark) {
     if (spark_rows_in_range(layout)) {
       spark::begin(layout, dims.heads, static_cast<char*>(state) + used, stream, ref_active);
-      if (prepare_reblock) {
+      if (prepare_reblock && settings.reblock_reuse) {
         if (!resources.reblock_cache) resources.reblock_cache = std::make_unique<ReblockCache>();
         resources.reblock_cache->prepare(dims.blocks, spark::sparse_rows(layout), dims.heads);
       }
@@ -447,6 +451,8 @@ bool set(Settings& settings, std::string_view key, std::string_view value, int m
     const float v = number<float>(key, value, value);
     if (!(v > 0.f && v < std::numeric_limits<float>::infinity())) fail(key, value, "must be positive and finite");
     settings.tau = v;
+  } else if (k == "spark-reblock-reuse") {
+    settings.reblock_reuse = parse_on_off(key, value);
   } else if (k == "step-cache") {
     if (value == "off") {
       settings.step_cache = StepCache::off;

@@ -14,7 +14,7 @@ struct StageBuf128 {
 
 // 50,176 B SMEM (0 spills): sub-tile 0 writes SwiGLU into sX0; sub-tile 1 reuses offset 0 for sX1 before quantize + fc2.lora_down.
 constexpr std::size_t kSwiGLUQuantSmem = 2 * sizeof(StageBuf128) + kBM * 64 * sizeof(__nv_bfloat16);
-static_assert(kSwiGLUQuantSmem == 50176);
+static_assert(kSwiGLUQuantSmem == k_swiglu_quant128_smem_bytes);
 
 __device__ __forceinline__ void swiglu_quant_subtile(const SwiGLUQuantArgs<std::uint8_t>& a, std::uint8_t* smem_raw,
                                                      int bm, int bn_grp, int sub) {
@@ -297,11 +297,13 @@ struct MainSmemSQ256 {
 
 #if defined(TELA_HIP)
 constexpr std::size_t kSwiGLUQuant256Smem = kSwiGLU256Smem;
-static_assert(sizeof(MainSmemSQ256) == 50176 && sizeof(MainSmemSQ256) <= kSwiGLUQuant256Smem);
+static_assert(sizeof(MainSmemSQ256) == 50176 && sizeof(MainSmemSQ256) <= kSwiGLUQuant256Smem &&
+              kSwiGLUQuant256Smem == k_swiglu_quant256_smem_bytes);
 #else
 constexpr std::size_t kSwiGLUQuant256Smem =
     sizeof(MainSmemSQ256) + kBM_SQ256 * 128 * sizeof(__nv_bfloat16) + kBM_SQ256 * sizeof(__half);
-static_assert(sizeof(MainSmemSQ256) == 66560 && kSwiGLUQuant256Smem == 99584 && kSwiGLUQuant256Smem <= 101376);
+static_assert(sizeof(MainSmemSQ256) == 66560 && kSwiGLUQuant256Smem == k_swiglu_quant256_smem_bytes &&
+              kSwiGLUQuant256Smem <= 101376);
 #endif
 
 template <bool HasBranch, bool EmitAct>

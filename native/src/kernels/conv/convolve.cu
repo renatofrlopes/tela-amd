@@ -223,48 +223,52 @@ void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, cons
 }
 
 #else
-template <Format format, bool Fp16Acc = false>
+template <Format format, bool Fp16Acc = false, bool LegacySm75 = false>
 struct Operands;
 
-template <>
-struct Operands<Format::fp16, false> {
+template <bool LegacySm75>
+struct Operands<Format::fp16, false, LegacySm75> {
   using Element = cutlass::half_t;
   using Accumulator = float;
-  using Instruction = cutlass::gemm::GemmShape<16, 8, 16>;
+  using Instruction = std::conditional_t<LegacySm75, cutlass::gemm::GemmShape<16, 8, 8>, cutlass::gemm::GemmShape<16, 8, 16>>;
   using Math = cutlass::arch::OpMultiplyAdd;
 };
 
-template <>
-struct Operands<Format::fp16, true> {
+template <bool LegacySm75>
+struct Operands<Format::fp16, true, LegacySm75> {
   using Element = cutlass::half_t;
   using Accumulator = cutlass::half_t;
-  using Instruction = cutlass::gemm::GemmShape<16, 8, 16>;
+  using Instruction = std::conditional_t<LegacySm75, cutlass::gemm::GemmShape<16, 8, 8>, cutlass::gemm::GemmShape<16, 8, 16>>;
   using Math = cutlass::arch::OpMultiplyAdd;
 };
 
-template <>
-struct Operands<Format::int8, false> {
+template <bool LegacySm75>
+struct Operands<Format::int8, false, LegacySm75> {
   using Element = std::int8_t;
   using Accumulator = std::int32_t;
-  using Instruction = cutlass::gemm::GemmShape<16, 8, 32>;
+  using Instruction = std::conditional_t<LegacySm75, cutlass::gemm::GemmShape<8, 8, 16>, cutlass::gemm::GemmShape<16, 8, 32>>;
   using Math = cutlass::arch::OpMultiplyAddSaturate;
 };
 
 
-template <Format format, bool Fp16Acc, int block_m, int block_n, int block_k, int warp_m, int warp_n, int stages>
+template <Format format, bool Fp16Acc, int block_m, int block_n, int block_k, int warp_m, int warp_n, int stages,
+          bool LegacySm75 = false>
 struct Tile {
-  using Element = typename Operands<format, Fp16Acc>::Element;
-  using Accumulator = typename Operands<format, Fp16Acc>::Accumulator;
+  using Ops = Operands<format, Fp16Acc, LegacySm75>;
+  using Element = typename Ops::Element;
+  using Accumulator = typename Ops::Accumulator;
   using Layout = cutlass::layout::TensorNDHWC;
+  using Arch = std::conditional_t<LegacySm75, cutlass::arch::Sm75, cutlass::arch::Sm80>;
 
   using Output = cutlass::epilogue::thread::LinearCombination<cutlass::half_t, 8, Accumulator, float>;
   using Kernel = typename cutlass::conv::kernel::DefaultConv3dFprop<
       Element, Layout, Element, Layout, cutlass::half_t, Layout, Accumulator, cutlass::arch::OpClassTensorOp,
-      cutlass::arch::Sm80, cutlass::gemm::GemmShape<block_m, block_n, block_k>,
-      cutlass::gemm::GemmShape<warp_m, warp_n, block_k>, typename Operands<format, Fp16Acc>::Instruction, Output,
-      cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<8>, stages, typename Operands<format, Fp16Acc>::Math,
+      Arch, cutlass::gemm::GemmShape<block_m, block_n, block_k>,
+      cutlass::gemm::GemmShape<warp_m, warp_n, block_k>, typename Ops::Instruction, Output,
+      cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<8>, stages, typename Ops::Math,
       cutlass::conv::IteratorAlgorithm::kOptimized>::Kernel;
 
+  static constexpr bool legacy_sm75 = LegacySm75;
   static constexpr int threads = Kernel::kThreadCount;
   static constexpr int alignment = 128 / cutlass::sizeof_bits<Element>::value;
   static_assert(Kernel::WarpCount::kK == 1, "the epilogue reads one K partition per accumulator");
@@ -273,14 +277,20 @@ struct Tile {
 // Epilogue reuses freed mainloop smem as 16 x (warp_n + 4) FP32 slices (+4 float pad avoids bank conflicts) for coalesced uint4 FP16 stores.
 template <Format format, class Tile, bool EmitMoments>
 __global__ void __launch_bounds__(Tile::threads) convolve_kernel(typename Tile::Kernel::Params params, Epilogue epilogue) {
+  // Turing tiles and sm_80+ tiles are mutually exclusive per arch: compiling the dead one only inflates the
+  // cubin (LegacySm75 tiles spill ~1.9 KB of stack on sm_120, Sm80 tiles spill on sm_75).
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
+  constexpr bool k_arch_legacy = true;
+#else
+  constexpr bool k_arch_legacy = false;
+#endif
+  if constexpr (Tile::legacy_sm75 == k_arch_legacy) {
   using Kernel = typename Tile::Kernel;
   using Mma = typename Kernel::Mma;
   constexpr int warp_n = Kernel::WarpShape::kN;
   constexpr int tiles_m = Kernel::WarpShape::kM / 16, tiles_n = warp_n / 8;
   constexpr int smem_stride = warp_n + 4;
   static_assert(warp_n == 32 || warp_n == 64);
-  static_assert(int(sizeof(typename Kernel::SharedStorage)) >=
-                int(Mma::WarpCount::kCount) * 16 * smem_stride * int(sizeof(float)));
 
   extern __shared__ __align__(128) char shared_memory[];
   auto& shared = *reinterpret_cast<typename Kernel::SharedStorage*>(shared_memory);
@@ -453,7 +463,11 @@ __global__ void __launch_bounds__(Tile::threads) convolve_kernel(typename Tile::
   if constexpr (EmitMoments) {
     if (col_valid) flush_moments();
   }
-}
+
+  } else {
+    (void)params;
+    (void)epilogue;
+  }}
 
 template <Format format, class Tile>
 void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const __half* residual, __half* y,
@@ -495,7 +509,9 @@ void launch(const Input& x, const Weight& w, int stride_t, int stride_hw, const 
     CUDA_CHECK(cudaMemsetAsync(out_moments, 0, moments_bytes(in.n * z, out_groups), stream));
   }
   const Epilogue epilogue{x.scale, w.scale, w.bias, residual, y, out_moments, z * p * q, p * q, in.n * z * p * q, w.k, out_groups};
-  constexpr int smem = int(sizeof(typename Kernel::SharedStorage));
+  constexpr int main_smem = int(sizeof(typename Kernel::SharedStorage));
+  constexpr int epi_smem = int(Kernel::Mma::WarpCount::kCount) * 16 * (Kernel::WarpShape::kN + 4) * int(sizeof(float));
+  constexpr int smem = main_smem > epi_smem ? main_smem : epi_smem;
   typename Kernel::ThreadblockSwizzle swizzle;
   if (emit) {
     if constexpr (smem > 49152) kernels::configure_smem<convolve_kernel<format, Tile, true>>(smem);
@@ -516,8 +532,14 @@ void dispatch(const Input& x, const Weight& w, int stride_t, int stride_hw, cons
   const std::size_t m = std::size_t(in.n) * z * p * q;
   const int k = w.k, c = in.c;
   const bool wide = kernels::device_sm_count() >= 100;
+  const bool legacy_sm75 = kernels::device_cc() < 80;
   auto run = [&]<int bm, int bn, int wm, int wn, int stages>() {
-    launch<format, Tile<format, Fp16Acc, bm, bn, bk, wm, wn, stages>>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
+    if (legacy_sm75) {
+      launch<format, Tile<format, Fp16Acc, bm, bn, bk, wm, wn, 2, true>>(
+          x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
+      return;
+    }
+    launch<format, Tile<format, Fp16Acc, bm, bn, bk, wm, wn, stages, false>>(x, w, stride_t, stride_hw, residual, y, out_moments, out_groups, stream);
   };
 
   if (k < 64 || (m <= 256 && k >= 1024 && wide)) return run.template operator()<32, 64, 32, 32, 3>();

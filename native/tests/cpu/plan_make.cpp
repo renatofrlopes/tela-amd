@@ -163,6 +163,40 @@ void check_reuse_rows(const layout::Layout& layout, int expected_rows, int expec
   check::require(reuse_state == expected_state, "reuse state_bytes must include the INT8+scale K/V device slot");
 }
 
+void test_spark_reblock_reuse_toggle() {
+  plan::Settings settings;
+  settings.variant = plan::Variant::spark;
+  check::require(settings.reblock_reuse, "cross-step reblock reuse defaults on");
+  const plan::Position at{2, 6, 0, k_blocks, nullptr};
+  check::require(plan::spark::reuse_permutation(settings, at, 0, true),
+                 "a cached previous step reuses the permutation when the toggle is on");
+  check::require(!plan::spark::reuse_permutation(settings, at, 0, false),
+                 "a missing cache never reuses the permutation");
+  check::require(!plan::spark::reuse_permutation(settings, {0, 6, 0, k_blocks, nullptr}, 0, true),
+                 "the first sparse step never reuses the permutation");
+
+  check::require(plan::set(settings, "spark-reblock-reuse", "off", k_blocks) && !settings.reblock_reuse,
+                 "spark-reblock-reuse=off parses and disables the toggle");
+  check::require(!plan::spark::reuse_permutation(settings, at, 0, true),
+                 "off ignores a cached permutation on every step");
+  check::require(plan::set(settings, "spark-reblock-reuse", "on", k_blocks) && settings.reblock_reuse,
+                 "spark-reblock-reuse=on restores the toggle");
+  check::require(plan::spark::reuse_permutation(settings, at, 0, true),
+                 "on resumes reusing a cached permutation");
+  check::require(plan::wants_reblock_cache(settings), "on allocates the reblock cache");
+  settings.reblock_reuse = false;
+  check::require(!plan::wants_reblock_cache(settings),
+                 "off skips the Spark reblock cache so no host permutation buffers are pinned");
+  {
+    // The off path never constructs the cache, so this stays free of CUDA calls.
+    plan::Resources disabled = plan::open(settings);
+    check::require(!disabled.reblock_cache, "open() honours the toggle and allocates no reblock cache when off");
+    plan::close(disabled);
+  }
+  settings.reblock_reuse = true;
+  expect_rejected("spark-reblock-reuse", "sometimes");
+}
+
 void test_spark_state_bytes() {
   for (const int video_rows : {512, 547, 16500, 16 * 8192}) {
     plan::Layout lay;
@@ -278,6 +312,7 @@ void test_hilbert_bits22_order() {
 int main() {
   return check::run("plan_make", [] {
     test_spark_state_bytes();
+    test_spark_reblock_reuse_toggle();
     test_reblock_smem_caps();
     test_plan_spark_range();
     test_reblock_bytes_bounds();

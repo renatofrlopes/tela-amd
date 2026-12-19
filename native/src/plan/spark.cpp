@@ -100,6 +100,10 @@ SparkTables tables(const plan::Layout& layout, int heads, const void* spark_stat
           sparse / attn::tile};
 }
 
+bool reuse_permutation(const Settings& settings, const Position& at, int warmup, bool cache_can_reuse) {
+  return settings.reblock_reuse && cache_can_reuse && at.steps >= warmup + 2 && at.step - warmup > 0;
+}
+
 attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& rows, const attn::Args& args,
                 ReblockCache* reblock_cache, void* state, void* scratch, cudaStream_t stream) {
   const plan::Layout& layout = *at.layout;
@@ -126,13 +130,12 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
   if (reblock_cache) reblock_cache->wait_d2h(stream);
   const int warmup = warmup_steps(settings, at.steps);
   const int spark_idx = at.step - warmup;
-  const bool want_reuse = reblock_cache && at.steps >= warmup + 2 && spark_idx > 0 &&
-                          reblock_cache->can_reuse(at.block, at.step, sparse, heads);
-  if (want_reuse) {
+  const bool cache_can_reuse = reblock_cache && reblock_cache->can_reuse(at.block, at.step, sparse, heads);
+  if (reuse_permutation(settings, at, warmup, cache_can_reuse)) {
     reblock_cache->load_async(at.block, at.step, key_permutation, stream);
   } else {
     attn::reblock(src, domain, nullptr, args.workspace, key_permutation, key_permutation, stream);
-    if (reblock_cache && at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps)
+    if (settings.reblock_reuse && reblock_cache && at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps)
       reblock_cache->store_async(at.block, at.step, key_permutation, stream);
   }
   if (rows.reuse == attn::Reuse::load)

@@ -242,6 +242,36 @@ std::size_t device_l2_bytes(int dev) {
   return bytes;
 }
 
+// The compute capability through tela_hip_device_attribute (reported as 8.6, see tela_hip/runtime.h), as blas.cpp.
+int device_sm(int dev) {
+  if (dev < 0) CUDA_CHECK(hipGetDevice(&dev));
+  static std::atomic<int> cache[64]{};
+  if (dev >= 0 && dev < 64) {
+    const int hit = cache[dev].load(std::memory_order_relaxed);
+    if (hit != 0) return hit;
+  }
+  int major = 0, minor = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+  const int sm = major * 10 + minor;
+  if (dev >= 0 && dev < 64) cache[dev].store(sm, std::memory_order_relaxed);
+  return sm;
+}
+
+// LDS per workgroup (64 KB on RDNA), as blas.cpp.
+int device_smem_optin_bytes(int dev) {
+  if (dev < 0) CUDA_CHECK(hipGetDevice(&dev));
+  static std::atomic<int> cache[64]{};
+  if (dev >= 0 && dev < 64) {
+    const int hit = cache[dev].load(std::memory_order_relaxed);
+    if (hit != 0) return hit;
+  }
+  int bytes = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+  if (dev >= 0 && dev < 64) cache[dev].store(bytes, std::memory_order_relaxed);
+  return bytes;
+}
+
 bool try_dense_gemm(const DenseGemm& g, hipStream_t stream) {
   if (g.m == 0 || g.n == 0 || g.k == 0) return true;
 

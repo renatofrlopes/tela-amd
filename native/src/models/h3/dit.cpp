@@ -261,8 +261,8 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
     if (rb_cache) rb_cache->wait_d2h(stream);
     warmup = plan::warmup_steps(attention, at.steps);
     spark_idx = at.step - warmup;
-    want_reuse = rb_cache && at.steps >= warmup + 2 && spark_idx > 0 &&
-                 rb_cache->can_reuse(at.block, at.step, st.sparse_rows, heads);
+    want_reuse = rb_cache && plan::spark::reuse_permutation(
+                                 attention, at, warmup, rb_cache->can_reuse(at.block, at.step, st.sparse_rows, heads));
     if (want_reuse) {
       rb_cache->load_async(at.block, at.step, key_perm, stream);
       if (rows.reuse == attn::Reuse::load)
@@ -367,7 +367,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
   if (reuse_load)
     model.plan.cache->release_load(at.block, stream, at.block + 1 < plan::reuse_blocks_for_step(attention, at));
   if (!is_dense && rb_cache) {
-    if (!want_reuse && at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps)
+    if (!want_reuse && attention.reblock_reuse && at.steps >= warmup + 2 && spark_idx >= 0 && at.step + 1 < at.steps)
       rb_cache->store_async(at.block, at.step, key_perm, stream);
     rb_cache->wait_d2h(stream);
   }
