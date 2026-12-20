@@ -1013,7 +1013,8 @@ void launch_quantize_norm(int n_groups, const NormArgs& a, bool has_residual, __
 //   plain : y[r,c]  = bf16(acc * xs[r] * ws[c] + bias[c])
 //   gate  : h[r,c]  = bf16(bf16(acc * xs[r] * ws[c] + bias[c]) * gate(r,c) + h[r,c])
 //   swiglu: y[r,j]  = bf16(silu(g) * u), g/u from weight rows j and j + h (no intermediate rounding)
-enum class Int8Epi : std::uint8_t { plain, gate, swiglu };
+//   qkv_rope: direct_gemm_qkv_rope_f16_kernel's epilogue, op for op (one 256-column tile is one head)
+enum class Int8Epi : std::uint8_t { plain, gate, swiglu, qkv_rope };
 
 struct Int8GemmArgs {
   int m, n, k;  // n = output columns (h for swiglu)
@@ -1028,7 +1029,15 @@ struct Int8GemmArgs {
   const norm::Range* ranges;
   int count, begin;
   const std::int32_t* row_mod;
+  __half* y_f16;  // qkv_rope output
+  int8::QkvRopeD256 rope;
 };
+
+__device__ __forceinline__ uint2 pack_f16x4(float a, float b, float c, float d) {
+  const __half2 h0 = __floats2half2_rn(a, b);
+  const __half2 h1 = __floats2half2_rn(c, d);
+  return make_uint2(*reinterpret_cast<const std::uint32_t*>(&h0), *reinterpret_cast<const std::uint32_t*>(&h1));
+}
 
 // 128 x 256 tiles of B rows (plain/gate: 256 output columns; swiglu: 128, with the gate and up weight rows as two
 // 128-row B tiles), K step 64, 8 waves as 2 (m) x 4 (n). Each wave owns 64 rows x 64 B rows: 16 accumulators of
@@ -1191,6 +1200,74 @@ __global__ void __launch_bounds__(i8_threads) int8_gemm_kernel(Int8GemmArgs p) {
   for (int mi = 0; mi < mi_n; ++mi)
 #pragma unroll
     for (int v = 0; v < 8; ++v) xs[mi][v] = p.x_scale[min(row0 + wm * i8_wrows + mi * 16 + lk + v, p.m - 1)];
+  if constexpr (E == Int8Epi::qkv_rope) {
+    // Per 16-row slice of each wave: the 32 x 256 fp32 results go to smem, then each wave norms and rotates 4 whole
+    // rows (the head spans all four n waves), in the CUDA kernel's lane order so its fmaf chain and xor tree match.
+    constexpr int f_ld = i8_brows + 4;  // 16-byte aligned rows, spread banks
+    static_assert(2 * 16 * f_ld * int(sizeof(float)) <= int(sizeof(tiles)));
+    float* const f32 = reinterpret_cast<float*>(&tiles[0][0]);
+    const int8::QkvRopeD256& rope = p.rope;
+    const bool is_q = int(blockIdx.x) < rope.heads, is_qk = int(blockIdx.x) < 2 * rope.heads;
+    const int j = lane * 4;
+    float nw[8] = {};
+    if (is_qk) {
+      const __nv_bfloat16* const w = is_q ? rope.norm_q_w : rope.norm_k_w;
+#pragma unroll
+      for (int e = 0; e < 4; ++e) nw[e] = __bfloat162float(w[j + e]), nw[4 + e] = __bfloat162float(w[128 + j + e]);
+    }
+    const float q_mul = is_q ? rope.q_scale : 1.0f;
+    float ws[ns], bias[ns];
+#pragma unroll
+    for (int ni = 0; ni < ns; ++ni) {
+      const int c = col0 + wn * wcols + ni * 16 + lrow;
+      ws[ni] = p.w_scale[c];
+      bias[ni] = p.bias ? __bfloat162float(p.bias[c]) : 0.f;
+    }
+#pragma unroll
+    for (int mi = 0; mi < mi_n; ++mi) {
+#pragma unroll
+      for (int ni = 0; ni < ns; ++ni)
+#pragma unroll
+        for (int v = 0; v < 8; ++v)
+          f32[(wm * 16 + lk + v) * f_ld + wn * wcols + ni * 16 + lrow] =
+              __fadd_rn(__fmul_rn(__fmul_rn(float(acc[0][mi][ni][v]), xs[mi][v]), ws[ni]), bias[ni]);
+      lds_barrier();
+#pragma unroll
+      for (int step = 0; step < 4; ++step) {
+        const int r_loc = warp + step * 8;
+        const int r = row0 + (r_loc >> 4) * i8_wrows + mi * 16 + (r_loc & 15);
+        if (r >= p.m) continue;
+        const float4 a4 = *reinterpret_cast<const float4*>(f32 + r_loc * f_ld + j);
+        const float4 b4 = *reinterpret_cast<const float4*>(f32 + r_loc * f_ld + 128 + j);
+        __half* const dst = p.y_f16 + std::size_t(r) * p.n + col0;
+        if (!is_qk) {
+          *reinterpret_cast<uint2*>(dst + j) = pack_f16x4(a4.x, a4.y, a4.z, a4.w);
+          *reinterpret_cast<uint2*>(dst + 128 + j) = pack_f16x4(b4.x, b4.y, b4.z, b4.w);
+          continue;
+        }
+        float ss = fmaf(a4.x, a4.x, fmaf(a4.y, a4.y, fmaf(a4.z, a4.z, fmaf(a4.w, a4.w,
+                   fmaf(b4.x, b4.x, fmaf(b4.y, b4.y, fmaf(b4.z, b4.z, b4.w * b4.w)))))));
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(all_lanes, ss, off);
+        const float inv = rsqrtf(ss * (1.0f / 256.0f) + rope.eps) * q_mul;
+        const float x0 = a4.x * inv * nw[0], x1 = a4.y * inv * nw[1];
+        const float x2 = a4.z * inv * nw[2], x3 = a4.w * inv * nw[3];
+        const float y0 = b4.x * inv * nw[4], y1 = b4.y * inv * nw[5];
+        const float y2 = b4.z * inv * nw[6], y3 = b4.w * inv * nw[7];
+        const std::size_t roff = std::size_t(r) * 128 + j;
+        const float4 cs = __ldg(reinterpret_cast<const float4*>(rope.cos_tbl + roff));
+        const float4 sn = __ldg(reinterpret_cast<const float4*>(rope.sin_tbl + roff));
+        *reinterpret_cast<uint2*>(dst + j) =
+            pack_f16x4(fmaf(x0, cs.x, -y0 * sn.x), fmaf(x1, cs.y, -y1 * sn.y),
+                       fmaf(x2, cs.z, -y2 * sn.z), fmaf(x3, cs.w, -y3 * sn.w));
+        *reinterpret_cast<uint2*>(dst + 128 + j) =
+            pack_f16x4(fmaf(y0, cs.x, x0 * sn.x), fmaf(y1, cs.y, x1 * sn.y),
+                       fmaf(y2, cs.z, x2 * sn.z), fmaf(y3, cs.w, x3 * sn.w));
+      }
+      if (mi + 1 < mi_n) lds_barrier();  // the next slice overwrites the rows
+    }
+    return;
+  }
 #pragma unroll
   for (int ps = 0; ps < passes; ++ps) {
 #pragma unroll
@@ -2046,6 +2123,26 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
                                      .w = static_cast<const std::int8_t*>(w.codes), .w_scale = w.scale,
                                      .bias = w.bias, .y = y},
                                     stream);
+}
+
+void multiply_qkv_rope_d256_f16(const Coded& x, const Weight& w, const QkvRopeD256& rope, __half* y_f16,
+                                cudaStream_t stream) {
+  TELA_CHECK(x.codes && x.scale && w.codes && w.scale, "int8 multiply_qkv_rope_d256_f16: null matrix/scale pointer");
+  TELA_CHECK(x.cols == w.cols, "int8 multiply_qkv_rope_d256_f16: cols mismatch");
+  TELA_CHECK(rope.heads > 0 && w.rows == 3 * rope.heads * 256 && (w.cols % 16 == 0),
+             "int8 multiply_qkv_rope_d256_f16: invalid qkv shape");
+  TELA_CHECK(rope.norm_q_w && rope.norm_k_w && rope.cos_tbl && rope.sin_tbl && y_f16,
+             "int8 multiply_qkv_rope_d256_f16: null pointer");
+  TELA_CHECK(kernels::is_aligned16(y_f16) && kernels::is_aligned16(rope.norm_q_w) &&
+                 kernels::is_aligned16(rope.norm_k_w) && kernels::is_aligned16(rope.cos_tbl) &&
+                 kernels::is_aligned16(rope.sin_tbl),
+             "int8 multiply_qkv_rope_d256_f16: 16-byte alignment required");
+  if (x.rows == 0) return;
+  launch_int8_gemm<Int8Epi::qkv_rope>({.m = x.rows, .n = w.rows, .k = w.cols,
+                                       .a = static_cast<const std::int8_t*>(x.codes), .x_scale = x.scale,
+                                       .w = static_cast<const std::int8_t*>(w.codes), .w_scale = w.scale,
+                                       .bias = w.bias, .y_f16 = y_f16, .rope = rope},
+                                      stream);
 }
 
 #else
