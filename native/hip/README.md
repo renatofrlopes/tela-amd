@@ -61,7 +61,7 @@ It also reports the per-SM shared memory as the 64 KB per-workgroup limit. An RD
 
 ## Status
 
-- **Upstream v0.5.25 merge (December 2026):** the fork now tracks upstream `main` at v0.5.25: the h3 → tela rename, the shared `mma.cuh` PTX wrappers, and the new SeedVR2, RelayVSR, Ideogram 4, Wan VAE and latent-upscaler models. `hip.cmake` builds every new library and their `cpu` and `l0` tests. The HIP sources pass a clang syntax check for gfx1201 against ROCm headers, and the CUDA sources against CUDA 12.8 headers for sm_75 and sm_86. The merge now builds with the HIP SDK 7.2 and runs its `cpu` and `l0` tests on the RX 9070 (see the PR for the current counts); the timings below predate it. Still open: `seedvr2_color_fix` misses its 2e-3 bound by 2.5e-4 where two Lab values tie below FP32 resolution. `seedvr2_vae`'s encoder was intermittently not bit-reproducible; the WMMA `conv3d_bf16` below fixed that.
+- **Upstream v0.5.25 merge (December 2026):** the fork now tracks upstream `main` at v0.5.25: the h3 → tela rename, the shared `mma.cuh` PTX wrappers, and the new SeedVR2, RelayVSR, Ideogram 4, Wan VAE and latent-upscaler models. `hip.cmake` builds every new library and their `cpu` and `l0` tests. The HIP sources pass a clang syntax check for gfx1201 against ROCm headers, and the CUDA sources against CUDA 12.8 headers for sm_75 and sm_86. The merge now builds with the HIP SDK 7.2 and runs its `cpu` and `l0` tests on the RX 9070 (see the PR for the current counts); the timings below predate it. Still open: `seedvr2_color_fix` misses its 2e-3 bound by 2.5e-4 where two Lab values tie below FP32 resolution; see [Known test failure](#known-test-failure-seedvr2_color_fix). `seedvr2_vae`'s encoder was intermittently not bit-reproducible; the WMMA `conv3d_bf16` below fixed that.
 - **Step 1 (this branch):** everything builds for gfx1201 and the CLI runs on the RX 9070. Kernels run through the PTX emulation, so results should match but the code is slow. The `l0` parity tests are the oracle: all 14 that need no extra data pass on the RX 9070, and 5 skip without `H3_DATA` or model files.
 - **tela studio:** a browser page for hand-driven renders (`tela studio`, see [`docs/studio.md`](../../docs/studio.md)).
 - **Native WMMA (in progress):** these kernels run on `v_wmma_i32_16x16x16_iu8` (`tela_hip/wmma.h`):
@@ -102,6 +102,23 @@ It also reports the per-SM shared memory as the 64 KB per-workgroup limit. An RD
   1. Native WMMA for the remaining hot kernels (FlashAttention, INT4 GEMM), checked against the emulation path. The INT8 and W4A8 GEMMs now take about 75% of kernel time.
   2. FP8 attention on RDNA4.
   3. Tuning.
+
+### Known test failure: `seedvr2_color_fix`
+
+This `l0` test fails on the RX 9070, and it is left failing on purpose. The kernel is correct; the test's reference is stricter than 32-bit floats allow.
+
+The LAB colour fix sorts pixels by their L, a and b values and gives each pixel the style image's value of the same rank. The kernel computes and sorts those values as FP32, like the upstream PyTorch code. The test's reference computes them as FP64.
+
+In the test's random 48x64 image, pixels 2555 and 2853 have b values of 45.0176343 and 45.0176358. They are 1.5e-6 apart, and one FP32 step at that magnitude is about 3.8e-6. So FP32 cannot order them, the pair swaps ranks, and three output values miss the 2e-3 bound:
+
+| Check | Result |
+| --- | --- |
+| Largest error | 2.25e-3, at pixel 2555, blue channel |
+| Values above 5e-4 | 3 of 9,216 |
+| Median error | 1.2e-7 |
+| `wavelet` and `adain` checks in the same test | pass, max error below 1e-6 |
+
+The CUDA build presumably passes because its rounding keeps the two pixels in the double-precision order. Fixing the test would mean letting pixels closer than FP32 resolution swap. That would change an upstream test file, so it stays as it is for now.
 
 ## Modified upstream files
 
