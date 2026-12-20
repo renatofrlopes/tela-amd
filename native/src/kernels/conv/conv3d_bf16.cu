@@ -9,6 +9,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#if defined(TELA_HIP)  // tela-rocm: std::conditional_t for the WMMA kernel's load chunks
+#include <type_traits>
+#endif
 
 namespace tela::conv {
 namespace {
@@ -415,8 +418,233 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
   }
 }
 
+#if defined(TELA_HIP)
+// tela-rocm: RDNA4 implicit GEMM on v_wmma_f32_16x16x16_bf16. The kernel above emulates mma.sync, ldmatrix and
+// cp.async with shuffles; on wave32 it needs more than 256 VGPRs and spilled 832 bytes per lane, and under GPU
+// time-slicing it wrote stray bytes into its own LDS stages (seedvr2_vae re-encodes differed). Here 4 waves share a
+// 64 x 64 tile, 32 x 32 each in the WMMA layout (lane l: column l % 16, rows 8 * (l / 16) + v), with
+// double-buffered LDS fed from registers. K walks taps, then KC input channels per step (KC = BK of the CUDA
+// dispatch; c_in == 12 uses one 16-channel step per tap with the last 4 channels zero). Results are fp32 sums in a
+// different order than mma.sync, then bias, residual and bf16 rounding as the CUDA epilogue does.
+namespace wmma_conv {
+
+using v8f = float __attribute__((ext_vector_type(8)));
+using v8bf = __bf16 __attribute__((ext_vector_type(8)));
+// Native vectors for the staged loads: HIP's uint2 / uint4 wrap a union, which clang spills to scratch.
+using u32x2 = unsigned __attribute__((ext_vector_type(2)));
+using u32x4 = unsigned __attribute__((ext_vector_type(4)));
+
+constexpr int k_threads = 128;
+constexpr int k_tile = 64;
+constexpr int k_epi_ld = 32 + 4;  // floats per row of a wave's 32 x 32 epilogue tile
+
+template <int KC>
+constexpr int lds_ld() { return KC + 8; }  // bf16 per LDS row: 16-byte aligned, spreads banks
+template <int KC>
+constexpr int lds_bytes() {
+  constexpr int stages = 2 * 2 * k_tile * lds_ld<KC>() * int(sizeof(__nv_bfloat16));
+  constexpr int epi = 4 * 32 * k_epi_ld * int(sizeof(float));
+  return stages > epi ? stages : epi;
+}
+
+struct Geo {
+  int hw_out, grid_n, eff_pad_t, eff_frames_in;
+  std::size_t in_frame, dt_stride;
+  bool aligned_out16;
+};
+
+template <int KC, bool NearUp2x, bool CIn12>
+__global__ void __launch_bounds__(k_threads) kernel(Conv3dParams p, Geo g) {
+  constexpr int ld = lds_ld<KC>();
+  constexpr int stage = 2 * k_tile * ld;              // A then B, in bf16
+  constexpr int units = CIn12 ? 4 : KC / 8;           // loads per row: 8 bytes (CIn12) or 16 bytes
+  constexpr int per_thread = k_tile * units / k_threads;
+  static_assert(!CIn12 || KC == 16);
+  static_assert(per_thread >= 1 && k_tile * units % k_threads == 0);
+  __shared__ __align__(16) unsigned char smem_raw[lds_bytes<KC>()];
+  auto* smem = reinterpret_cast<__nv_bfloat16*>(smem_raw);
+
+  const int tid = int(threadIdx.x), lane = tid & 31, wave = tid >> 5;
+  const int wm = wave >> 1, wn = wave & 1;
+  const int bid = int(blockIdx.x);
+  const int tile_n = bid % g.grid_n;
+  const int tile_m = bid / g.grid_n;
+  const int to = tile_m % p.frames;
+  const int hw0 = (tile_m / p.frames) * k_tile;
+  const int n0 = tile_n * k_tile;
+
+  auto frame = [&](int dt) -> const __nv_bfloat16* {
+    if (dt >= p.kt) return nullptr;
+    const int src_t = to * p.stride_t - g.eff_pad_t + dt;
+    if (src_t >= 0 && src_t < g.eff_frames_in) return p.x + std::size_t(src_t) * g.in_frame;
+    if (src_t >= g.eff_frames_in) return nullptr;
+    if (src_t + p.c_len >= 0) return p.cache + std::size_t(src_t + p.c_len) * g.in_frame;
+    return p.replicate_first_frame ? p.x : nullptr;
+  };
+  const __nv_bfloat16* const fp[3] = {frame(0), frame(1), frame(2)};
+  const int h_lim = NearUp2x ? p.h_in * 2 : p.h_in;
+  const int w_lim = NearUp2x ? p.w_in * 2 : p.w_in;
+
+  // Load slot layout: row r, unit u (channels u * 4 or u * 8 of the step).
+  int row[per_thread], unit[per_thread], a_bh[per_thread], a_bw[per_thread];
+  bool b_ok[per_thread];
+#pragma unroll
+  for (int i = 0; i < per_thread; ++i) {
+    const int s = tid + i * k_threads;
+    row[i] = s / units;
+    unit[i] = s % units;
+    const int ghw = hw0 + row[i];
+    if (ghw < g.hw_out) {
+      const int oh = ghw / p.w_out, ow = ghw - (ghw / p.w_out) * p.w_out;
+      a_bh[i] = NearUp2x ? oh - 1 : oh * p.stride - p.pad_top;
+      a_bw[i] = NearUp2x ? ow - 1 : ow * p.stride - p.pad_left;
+    } else {
+      a_bh[i] = a_bw[i] = -1000;
+    }
+    b_ok[i] = n0 + row[i] < p.c_out && (!CIn12 || unit[i] < 3);
+  }
+
+  const int c_steps = CIn12 ? 1 : p.c_in / KC;
+  const int total = p.kt * 9 * c_steps;
+  using Chunk = std::conditional_t<CIn12, u32x2, u32x4>;
+  Chunk ra[per_thread], rb[per_thread];
+
+  auto load = [&](int k) {
+    const int c0 = (k % c_steps) * KC;
+    const int tap = (k / c_steps) % 9;
+    const int dt = k / (c_steps * 9);
+    const int kh = tap / 3, kw = tap - kh * 3;
+    const __nv_bfloat16* f = dt == 0 ? fp[0] : (dt == 1 ? fp[1] : fp[2]);
+#pragma unroll
+    for (int i = 0; i < per_thread; ++i) {
+      const int c = c0 + unit[i] * (CIn12 ? 4 : 8);
+      const int ih = a_bh[i] + kh, iw = a_bw[i] + kw;
+      const bool ok = f != nullptr && (!CIn12 || unit[i] < 3) && ih >= 0 && ih < h_lim && iw >= 0 && iw < w_lim;
+      const int ih_s = NearUp2x ? ih >> 1 : ih, iw_s = NearUp2x ? iw >> 1 : iw;
+      // Plain if/else: clang builds a select of two aggregates through scratch, as spills.
+      ra[i] = Chunk{};
+      if (ok) ra[i] = *reinterpret_cast<const Chunk*>(f + (std::size_t(ih_s) * p.w_in + iw_s) * p.c_in + c);
+      const std::size_t w_at =
+          std::size_t(dt) * g.dt_stride + std::size_t(n0 + row[i]) * 9 * p.c_in + std::size_t(tap) * p.c_in + c;
+      rb[i] = Chunk{};
+      if (b_ok[i]) rb[i] = *reinterpret_cast<const Chunk*>(p.weight + w_at);
+    }
+  };
+  auto store = [&](int buf) {
+    __nv_bfloat16* a = smem + buf * stage;
+    __nv_bfloat16* b = a + k_tile * ld;
+#pragma unroll
+    for (int i = 0; i < per_thread; ++i) {
+      const int col = unit[i] * (CIn12 ? 4 : 8);
+      *reinterpret_cast<Chunk*>(a + row[i] * ld + col) = ra[i];
+      *reinterpret_cast<Chunk*>(b + row[i] * ld + col) = rb[i];
+    }
+  };
+
+  v8f acc[2][2] = {};
+  const int lrow = lane & 15, lk = (lane >> 4) * 8;
+  if (total > 0) {
+    load(0);
+    store(0);
+  }
+  __syncthreads();
+  for (int k = 0; k < total; ++k) {
+    const bool more = k + 1 < total;
+    if (more) load(k + 1);
+    const __nv_bfloat16* a = smem + (k & 1) * stage;
+    const __nv_bfloat16* b = a + k_tile * ld;
+#pragma unroll
+    for (int s = 0; s < KC; s += 16) {
+      v8bf fa[2], fb[2];
+#pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+        const uint4 v = *reinterpret_cast<const uint4*>(a + (wm * 32 + mi * 16 + lrow) * ld + s + lk);
+        __builtin_memcpy(&fa[mi], &v, sizeof v);
+      }
+#pragma unroll
+      for (int ni = 0; ni < 2; ++ni) {
+        const uint4 v = *reinterpret_cast<const uint4*>(b + (wn * 32 + ni * 16 + lrow) * ld + s + lk);
+        __builtin_memcpy(&fb[ni], &v, sizeof v);
+      }
+#pragma unroll
+      for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni)
+          acc[mi][ni] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(fa[mi], fb[ni], acc[mi][ni]);
+    }
+    if (more) store((k + 1) & 1);
+    __syncthreads();
+  }
+
+  // Epilogue: each wave stages its 32 x 32 tile (+ bias) in smem, then each lane writes 8-channel rows.
+  float* tile = reinterpret_cast<float*>(smem_raw) + wave * 32 * k_epi_ld;
+#pragma unroll
+  for (int ni = 0; ni < 2; ++ni) {
+    const int col = ni * 16 + lrow;
+    const int gcol = n0 + wn * 32 + col;
+    const float bias = (p.bias != nullptr && gcol < p.c_out) ? p.bias[gcol] : 0.0f;
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+      for (int v = 0; v < 8; ++v) tile[(mi * 16 + lk + v) * k_epi_ld + col] = acc[mi][ni][v] + bias;
+  }
+  __syncthreads();
+  const std::size_t out_base = std::size_t(to) * g.hw_out * p.c_out;
+#pragma unroll
+  for (int idx = lane; idx < 32 * 4; idx += 32) {
+    const int r = idx >> 2, c = (idx & 3) * 8;
+    const int ghw = hw0 + wm * 32 + r;
+    const int gcol = n0 + wn * 32 + c;
+    if (ghw >= g.hw_out || gcol >= p.c_out) continue;
+    const float* src = tile + r * k_epi_ld + c;
+    const std::size_t at = out_base + std::size_t(ghw) * p.c_out + gcol;
+    if (g.aligned_out16 && gcol + 8 <= p.c_out) {
+      float v[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) v[j] = src[j];
+      if (p.residual != nullptr) {
+        float rv[8];
+        kernels::unpack_bf16x8(*reinterpret_cast<const uint4*>(p.residual + at), rv);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) v[j] += rv[j];
+      }
+      *reinterpret_cast<uint4*>(p.out + at) = kernels::pack_bf16x8(v);
+    } else {
+      for (int j = 0; j < 8 && gcol + j < p.c_out; ++j) {
+        float val = src[j];
+        if (p.residual != nullptr) val += to_f32(p.residual[at + j]);
+        p.out[at + j] = from_f32<__nv_bfloat16>(val);
+      }
+    }
+  }
+}
+
+template <int KC, bool NearUp2x, bool CIn12>
+void launch(const Conv3dParams& p, cudaStream_t stream) {
+  Geo g{};
+  g.hw_out = p.h_out * p.w_out;
+  g.grid_n = (p.c_out + k_tile - 1) / k_tile;
+  g.eff_pad_t = (p.pad_t >= 0) ? p.pad_t : (p.kt - 1);
+  g.eff_frames_in = (p.frames_in > 0) ? p.frames_in : p.frames;
+  g.in_frame = std::size_t(p.h_in) * p.w_in * p.c_in;
+  g.dt_stride = std::size_t(p.c_out) * 9 * p.c_in;
+  g.aligned_out16 = (p.c_out % 8 == 0) && is_aligned16(p.out) && (p.residual == nullptr || is_aligned16(p.residual));
+  const std::size_t blocks =
+      std::size_t((g.hw_out + k_tile - 1) / k_tile) * std::size_t(p.frames) * std::size_t(g.grid_n);
+  TELA_CHECK(blocks > 0 && blocks <= 0xffffffffu, "conv3d_bf16: grid exceeds UINT_MAX");
+  kernel<KC, NearUp2x, CIn12><<<static_cast<unsigned>(blocks), k_threads, 0, stream>>>(p, g);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+}  // namespace wmma_conv
+#endif
+
 template <int BM, int BN, int BK, int WarpsM, int WarpsN, int Stages, int MinBlocks, bool NearUp2x, bool CIn12 = false>
 void launch_implicit_gemm(const Conv3dParams& p, cudaStream_t stream) {
+#if defined(TELA_HIP)
+  // tela-rocm: every CUDA tile shape runs the RDNA4 WMMA kernel above; BK sets its K-step layout.
+  wmma_conv::launch<BK, NearUp2x, CIn12>(p, stream);
+#else
   constexpr int k_threads = WarpsM * WarpsN * 32;
   constexpr int k_smem_stride = (BK == 32) ? 32 : 24;
   constexpr int k_smem_bytes = Stages * (BM + BN) * k_smem_stride * int(sizeof(__nv_bfloat16));
@@ -442,6 +670,7 @@ void launch_implicit_gemm(const Conv3dParams& p, cudaStream_t stream) {
                                                                            dt_stride, aligned_out16, eff_pad_t,
                                                                            eff_frames_in);
   CUDA_CHECK(cudaGetLastError());
+#endif
 }
 
 __global__ void im2col_2d_kernel(const __nv_bfloat16* __restrict__ src, __nv_bfloat16* __restrict__ col, int h_in,
