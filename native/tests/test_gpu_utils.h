@@ -56,22 +56,38 @@ struct VramScope {
     discrete = (integrated == 0);
 #if defined(TELA_HIP)
     (void)stream_bytes();  // measured before the baseline, not mid-test
+    {  // HIP creates the null stream (one stream's VRAM) at its first command; a CUDA null stream holds none
+      void* probe = nullptr;
+      CUDA_CHECK(cudaMalloc(&probe, 256));
+      CUDA_CHECK(cudaMemset(probe, 0, 256));
+      CUDA_CHECK(cudaFree(probe));
+    }
 #endif
-    std::size_t total = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free0, &total));
+    free0 = free_bytes();
+  }
+
+  // tela-rocm: under HIP, cudaMemGetInfo is net of every process's VRAM on the card (hip/src/vram.cpp), so other
+  // processes' allocations would read as leaks; hipMemGetInfo reports this process alone.
+  static std::size_t free_bytes() {
+    std::size_t free = 0, total = 0;
+#if defined(TELA_HIP)
+    CUDA_CHECK(hipMemGetInfo(&free, &total));
+#else
+    CUDA_CHECK(cudaMemGetInfo(&free, &total));
+#endif
+    return free;
   }
 
 #if defined(TELA_HIP)
-  // tela-rocm: an AMD stream holds device memory until destroyed (27 MiB on gfx1201; a CUDA stream holds none), and
+  // tela-rocm: an AMD stream holds device memory until destroyed (12.75 MiB on gfx1201; a CUDA stream holds none), and
   // the code under test keeps its own stream alive across checks (the engine's from tela_open to tela_close). The slack
   // allows exactly one stream, measured here.
   static std::size_t stream_bytes() {
     static const std::size_t bytes = [] {
-      std::size_t before = 0, after = 0, total = 0;
       cudaStream_t s = nullptr;
-      CUDA_CHECK(cudaMemGetInfo(&before, &total));
+      const std::size_t before = free_bytes();
       CUDA_CHECK(cudaStreamCreate(&s));
-      CUDA_CHECK(cudaMemGetInfo(&after, &total));
+      const std::size_t after = free_bytes();
       CUDA_CHECK(cudaStreamDestroy(s));
       return before > after ? before - after : std::size_t(0);
     }();
@@ -82,8 +98,7 @@ struct VramScope {
   void check_clean(const char* label) const {
     check::require(tela::Pinned::total_pinned_bytes() == pins0, std::string(label) + ": pinned bytes leaked");
     if (!discrete) return;
-    std::size_t free_now = 0, total = 0;
-    CUDA_CHECK(cudaMemGetInfo(&free_now, &total));
+    const std::size_t free_now = free_bytes();
     std::size_t slack = std::size_t(4) << 20;
 #if defined(TELA_HIP)
     slack += stream_bytes();
