@@ -11,6 +11,7 @@
 #include <hipblas/hipblas.h>
 #include <hipblaslt/hipblaslt.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -272,7 +273,33 @@ int device_smem_optin_bytes(int dev) {
   return bytes;
 }
 
-bool try_dense_gemm(const DenseGemm& g, hipStream_t stream) {
+namespace {
+
+// hipBLASLt (ROCm 7.2, gfx1201) tiles m, its N dimension, into at most 65536 workgroups: rows past 65536 x the
+// macro tile come out wrong (2^20 for n <= 16 with 16-row tiles, 2^22 for n = 128 with 64-row tiles), with no
+// error. cuBLASLt has no such cap, so try_dense_gemm splits m into chunks of 65536 rows, within the cap for any
+// tile height; each chunk is a separate call on the same stream, and rows are independent.
+constexpr int k_max_gemm_rows = 1 << 16;
+
+std::size_t dtype_bytes(hipDataType t) {
+  switch (t) {
+    case HIP_R_8I:
+    case HIP_R_8U:
+      return 1;
+    case HIP_R_16F:
+    case HIP_R_16BF:
+      return 2;
+    case HIP_R_32F:
+    case HIP_R_32I:
+      return 4;
+    case HIP_R_64F:
+      return 8;
+    default:
+      throw std::runtime_error("dense_gemm: unsupported data type " + std::to_string(int(t)));
+  }
+}
+
+bool try_dense_gemm_rows(const DenseGemm& g, hipStream_t stream) {
   if (g.m == 0 || g.n == 0 || g.k == 0) return true;
 
   const int w_rows = g.trans_w ? g.k : g.n;
@@ -319,6 +346,30 @@ bool try_dense_gemm(const DenseGemm& g, hipStream_t stream) {
   check_lt(hipblasLtMatmul(lt_handle(), entry->d.op, alpha_ptr, g.w, entry->d.w, g.x, entry->d.x, beta_ptr, g.y,
                            entry->d.y, g.y, entry->d.y, &entry->algo, g.workspace, ws_bytes, stream),
            "hipblasLtMatmul");
+  return true;
+}
+
+}
+
+bool try_dense_gemm(const DenseGemm& g, hipStream_t stream) {
+  if (g.m <= k_max_gemm_rows) return try_dense_gemm_rows(g, stream);
+  // Row r of x starts r elements in (trans_x: x is m x k) or r * ldx (x is k x m); row r of y starts r * ldy.
+  const std::int64_t ldx = g.ldx > 0 ? g.ldx : (g.trans_x ? g.m : g.k);
+  const std::int64_t ldy = g.ldy > 0 ? g.ldy : g.n;
+  const std::size_t x_row = (g.trans_x ? 1 : std::size_t(ldx)) * dtype_bytes(g.ab_type);
+  const std::size_t y_row = std::size_t(ldy) * dtype_bytes(g.cd_type);
+  for (int r0 = 0; r0 < g.m; r0 += k_max_gemm_rows) {
+    DenseGemm c = g;
+    c.m = std::min(k_max_gemm_rows, g.m - r0);
+    c.ldx = ldx;
+    c.ldy = ldy;
+    c.x = static_cast<const char*>(g.x) + std::size_t(r0) * x_row;
+    c.y = static_cast<char*>(g.y) + std::size_t(r0) * y_row;
+    if (!try_dense_gemm_rows(c, stream)) {
+      if (r0 == 0) return false;
+      throw std::runtime_error("dense_gemm: no algorithm for a row chunk after earlier chunks ran");
+    }
+  }
   return true;
 }
 
