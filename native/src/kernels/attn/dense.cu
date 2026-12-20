@@ -977,7 +977,8 @@ __global__ void __launch_bounds__(warps * 32) attend_dense_wmma(const Params p) 
   per_element(1.f / ((w.l[0] + w.l[1]) + (w.l[2] + w.l[3])), inv_e);
 #pragma unroll
   for (int v = 0; v < 8; ++v) {
-    const int r = row0 + half + v, e = r < p.rows ? p.order[std::size_t(h) * p.rows + r] : -1;
+    const int r = row0 + half + v;
+    const int e = r < p.rows ? (p.order ? p.order[std::size_t(h) * p.rows + r] : r) : -1;  // as store_dense_output
     if (e < 0 || e >= p.src.queries) continue;
     __nv_bfloat16* dst = p.out + std::size_t(e) * (p.out_heads * head_dim) + h * head_dim + row;
 #pragma unroll
