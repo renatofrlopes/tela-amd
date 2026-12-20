@@ -223,4 +223,23 @@ __device__ __forceinline__ void* tela_hip_shared_ptr(std::uint32_t addr) {
 __device__ __forceinline__ __half2 __hmax2(const __half2 a, const __half2 b) {
   return __halves2half2(__hmax(__low2half(a), __low2half(b)), __hmax(__high2half(a), __high2half(b)));
 }
+
+// clang's HIP __fadd_rn/__fsub_rn/__fmul_rn are plain operators, so -ffp-contract fuses __fadd_rn(c, __fmul_rn(a, b))
+// into an FMA; nvcc never contracts them, and tela uses them to pin FP32 rounding order. The pragma keeps each
+// operation rounded on its own after inlining (the HIP default, fast-honor-pragmas, respects it).
+__device__ __forceinline__ float tela_hip_fadd_rn(float a, float b) {
+#pragma clang fp contract(off)
+  return a + b;
+}
+__device__ __forceinline__ float tela_hip_fsub_rn(float a, float b) {
+#pragma clang fp contract(off)
+  return a - b;
+}
+__device__ __forceinline__ float tela_hip_fmul_rn(float a, float b) {
+#pragma clang fp contract(off)
+  return a * b;
+}
+#define __fadd_rn tela_hip_fadd_rn
+#define __fsub_rn tela_hip_fsub_rn
+#define __fmul_rn tela_hip_fmul_rn
 #endif
