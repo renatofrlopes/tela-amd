@@ -824,6 +824,8 @@ huggingface-cli download ostris/ostris_h3_image_vae \
   --local-dir "$TELA_MODELS/vae"
 ```
 
+Prefer one command? `tela pull --list` prints the recipes pinned in `presets/recipes.json` (upstream repo, dest, sha256, byte count, license) and `tela pull ref2va --yes` fetches that stack into `$TELA_MODELS`, gating every file on its LFS sha256 `.part`-then-atomic-rename; `--quant dit=w4a8` swaps a component's variant, `--gpu auto` fetches the recipe's per-architecture pack that matches the local card (`--gpu off`, the default, keeps the recipe default and `--gpu sm_<n>` pins a class for another box), `--offline` re-verifies installed weights without touching the network. A variant may pin `rev` (branch, tag or commit, default `main`), and the download then comes from `/resolve/<rev>/<path>`.
+
 ### 3. Run via CLI or OpenAI-Compatible Server
 
 > **Prompting tip:** For `Ref2VA` swaps and multi-reference videos, read the official MiniMax-H3 [Ref2VA guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_ref_en.md) and [Base video guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md), and pass six-section prompts via `--prompt @prompt.txt`. Templates live in [`docs/cli.md#prompting-minimax-h3`](docs/cli.md#prompting-minimax-h3).
@@ -909,6 +911,7 @@ curl -s http://127.0.0.1:8765/v1/models -H "Authorization: Bearer s3cret"   # or
 - [Native RefMods & Storyboards Guide](docs/refmod.md)
 - [Thin ComfyUI Custom Nodes (`comfyui/`)](comfyui/README.md)
 - [Tela Workspace](https://github.com/mangfufu/tela-workspace) is a community-maintained Windows WebUI for managing references, queuing video renders, and comparing upscaled clips.
+- [Tela WebUI](https://github.com/MarsSovereign/Tela-WebUI) is a community-maintained WebUI for `tela`.
 - [Performance Profiling (`nsys`, `[tela:perf]`, `perf_lint`)](docs/PERF_ENGINEERING.md)
 - [Contributing & Building from Source](CONTRIBUTING.md)
 - [Coding Style](docs/CODING_STYLE.md)

@@ -1194,49 +1194,85 @@ TEST_NOINLINE void test_spectral_trace() {
                           "spectral=speed:0.65@1,1.0@2", "spectral=speed:31x52@0,46x80@2", "spectral=speed:garbage", "spectral=off:speed",
                           "spectral=fixed", "spectral=fixed:", "spectral=fixed:0.65@0,1.0@2", "spectral=onx", "spectral=0.65@0,1.0@2"})
     expect_rejected(bad, "spectral");
-  for (const char* bad : {"spectral=on:0", "spectral=on:1", "spectral=on:-0.1", "spectral=on:nan", "spectral=on:abc"})
+  for (const char* bad : {"spectral=on:0", "spectral=on:0.2501", "spectral=on:0.5", "spectral=on:0.8", "spectral=on:1",
+                          "spectral=on:-0.1", "spectral=on:nan", "spectral=on:inf", "spectral=on:-inf", "spectral=on:abc",
+                          "spectral=speed:0", "spectral=speed:0.2501", "spectral=speed:0.5", "spectral=speed:0.8",
+                          "spectral=speed:1", "spectral=speed:-0.1", "spectral=speed:nan", "spectral=speed:inf",
+                          "spectral=speed:-inf", "spectral=speed:abc"})
     expect_rejected(bad, "spectral");
-  for (const char* bad : {"spectral=on:0.01:-0.1", "spectral=on:0.01:1.5", "spectral=on:0.01:nan", "spectral=on:0.01:x"})
+  for (const char* bad : {"spectral=on:0.01:-0.1", "spectral=on:0.01:1.5", "spectral=on:0.01:nan", "spectral=on:0.01:inf",
+                          "spectral=on:0.01:-inf", "spectral=on:0.01:x", "spectral=speed:0.01:-0.1",
+                          "spectral=speed:0.01:1.5", "spectral=speed:0.01:nan", "spectral=speed:0.01:inf",
+                          "spectral=speed:0.01:-inf", "spectral=speed:0.01:x"})
     expect_rejected(bad, "spectral");
+  const std::string delta_hint = check::error_of([] { (void)engine::parse(std::vector<std::string_view>{"spectral=on:0.8"}); });
+  require(delta_hint.find("0.25") != std::string::npos && delta_hint.find("on:0.01:") != std::string::npos &&
+              delta_hint.find("0.8@0,1.0@2") != std::string::npos,
+          "spectral=on:0.8 gives an actionable message pointing to min_scale and fixed schedule syntax");
+  require(parse({"spectral=on:0.25"}).spectral.delta == 0.25f &&
+              parse({"spectral=speed:0.25:0.8"}).spectral.delta == 0.25f &&
+              parse({"spectral=speed:0.25:0.8"}).spectral.min_scale == 0.8f,
+          "delta=0.25 boundary is accepted for on and speed");
 
   const auto checked = [](std::vector<std::string_view> pairs) {
     return check::error_of([&] { model::check_spectral(parse(std::move(pairs))); });
   };
   require(checked({}).empty() && checked({"spectral=on"}).empty() && checked({"spectral=on:0.65@0,1.0@2"}).empty() &&
               checked({"spectral=speed"}).empty() && checked({"spectral=speed:0.65@0,1.0@2"}).empty() &&
-              checked({"spectral=on:0.02:0.5"}).empty(),
+              checked({"spectral=on:0.02:0.5"}).empty() && checked({"spectral=speed:0.25:0.8"}).empty(),
           "off, on, on:<schedule>, speed, and speed:<schedule> pass the spectral check");
-  require(checked({"spectral=speed", "window-frames=17"}).find("window-frames") != std::string::npos,
-          "spectral=speed enforces the same conflicts as spectral=on");
-  require(checked({"spectral=on:0.65@0,1.0@2"}).empty(), "on with a schedule passes");
-  require(checked({"spectral=on", "window-frames=17"}).find("window-frames") != std::string::npos, "spectral + windowed is rejected");
-  require(checked({"spectral=on", "dub=clip.mp4"}).find("dub") != std::string::npos, "spectral + dub is rejected");
-  require(checked({"spectral=on", "extend=clip.mp4"}).find("extend") != std::string::npos, "spectral + extend is rejected");
-  require(checked({"spectral=on", "guidance=zero-star", "cfg=3"}).find("guidance") != std::string::npos, "spectral + guidance stages is rejected");
-  require(checked({"spectral=on", "slg=7,8,9"}).find("--slg") != std::string::npos, "spectral + slg is rejected");
-  require(checked({"spectral=on", "remake=on"}).find("remake") != std::string::npos, "spectral + remake is rejected");
-  require(checked({"spectral=on", "diff-diffusion=on"}).find("diff-diffusion") != std::string::npos, "spectral + diff-diffusion on is rejected");
-  require(checked({"spectral=on", "diff-diffusion=auto"}).empty() && checked({"spectral=on", "diff-diffusion=off"}).empty(),
-          "spectral allows diff-diffusion auto and off");
-  require(checked({"spectral=on", "canvas=c.png"}).find("canvas") != std::string::npos, "spectral + canvas is rejected");
-  require(checked({"spectral=on", "mask=m.png"}).find("mask") != std::string::npos, "spectral + mask is rejected");
-  require(checked({"spectral=on", "facefix=on"}).find("facefix") != std::string::npos, "spectral + facefix is rejected");
-  require(checked({"spectral=on", "resume-step=1"}).find("resume-step") != std::string::npos, "spectral + resume-step is rejected");
-  require(checked({"spectral=on", "stop-after-step=2"}).find("stop-after-step") != std::string::npos, "spectral + stop-after-step is rejected");
-  for (const char* sampler : {"res_2s", "euler_ancestral", "er_sde", "dpmpp_2m_sde", "dpmpp_3m_sde"})
-    require(checked({"spectral=on", std::string("sampler=") + sampler}).find("single-stage sampler") != std::string::npos,
-            std::string("spectral + ") + sampler + " is rejected upfront");
-  require(checked({"spectral=on", "controlnet=union.safetensors", "control=depth.mp4"}).find("controlnet") != std::string::npos,
-          "spectral + controlnet is rejected");
-  require(checked({"spectral=on", "latent-upscaler=up.safetensors"}).find("latent-upscaler") != std::string::npos,
-          "spectral + latent-upscaler is rejected");
-  require(checked({"spectral=on", "keyframe-until=0.5"}).find("keyframe-until") != std::string::npos, "spectral + keyframe-until > 0 is rejected");
-  require(checked({"spectral=on", "denoise=0.6"}).find("denoise") != std::string::npos, "spectral + denoise < 1 is rejected");
-  require(checked({"spectral=on", "keyframe-until=0", "denoise=1"}).empty(), "spectral allows keyframe-until=0 and denoise=1");
-  require(checked({"spectral=on", "sampler=lcm"}).empty() && checked({"spectral=on", "sampler=euler"}).empty() &&
-              checked({"spectral=on", "sampler=res_multistep"}).empty(),
-          "spectral allows single-stage samplers");
-  require(checked({"window-frames=17", "remake=on", "canvas=c.png"}).empty(), "the spectral conflicts apply only when spectral is on");
+  for (const char* mode : {"spectral=on", "spectral=speed"}) {
+    require(checked({mode, "window-frames=17"}).find("window-frames") != std::string::npos,
+            std::string(mode) + " + windowed is rejected");
+    require(checked({mode, "dub=clip.mp4"}).find("dub") != std::string::npos, std::string(mode) + " + dub is rejected");
+    require(checked({mode, "extend=clip.mp4"}).find("extend") != std::string::npos,
+            std::string(mode) + " + extend is rejected");
+    require(checked({mode, "guidance=zero-star", "cfg=3"}).find("guidance") != std::string::npos,
+            std::string(mode) + " + guidance stages is rejected");
+    require(checked({mode, "slg=7,8,9"}).find("--slg") != std::string::npos, std::string(mode) + " + slg is rejected");
+    require(checked({mode, "remake=on"}).find("remake") != std::string::npos, std::string(mode) + " + remake is rejected");
+    require(checked({mode, "diff-diffusion=on"}).find("diff-diffusion") != std::string::npos,
+            std::string(mode) + " + diff-diffusion on is rejected");
+    require(checked({mode, "diff-diffusion=auto"}).empty() && checked({mode, "diff-diffusion=off"}).empty(),
+            std::string(mode) + " allows diff-diffusion auto and off");
+    require(checked({mode, "canvas=c.png"}).find("canvas") != std::string::npos,
+            std::string(mode) + " + canvas is rejected");
+    require(checked({mode, "mask=m.png"}).find("mask") != std::string::npos, std::string(mode) + " + mask is rejected");
+    require(checked({mode, "facefix=on"}).find("facefix") != std::string::npos,
+            std::string(mode) + " + facefix is rejected");
+    require(checked({mode, "resume-step=1"}).find("resume-step") != std::string::npos,
+            std::string(mode) + " + resume-step is rejected");
+    require(checked({mode, "stop-after-step=2"}).find("stop-after-step") != std::string::npos,
+            std::string(mode) + " + stop-after-step is rejected");
+    for (const char* sampler : {"res_2s", "euler_ancestral", "er_sde", "dpmpp_2m_sde", "dpmpp_3m_sde"})
+      require(checked({mode, std::string("sampler=") + sampler}).find("single-stage sampler") != std::string::npos,
+              std::string(mode) + " + " + sampler + " is rejected upfront");
+    require(checked({mode, "controlnet=union.safetensors", "control=depth.mp4"}).find("controlnet") != std::string::npos,
+            std::string(mode) + " + controlnet is rejected");
+    require(checked({mode, "latent-upscaler=up.safetensors"}).find("latent-upscaler") != std::string::npos,
+            std::string(mode) + " + latent-upscaler is rejected");
+    require(checked({mode, "keyframe-until=0.5"}).find("keyframe-until") != std::string::npos,
+            std::string(mode) + " + keyframe-until > 0 is rejected");
+    require(checked({mode, "denoise=0.6"}).find("denoise") != std::string::npos,
+            std::string(mode) + " + denoise < 1 is rejected");
+    require(checked({mode, "keyframe-until=0", "denoise=1"}).empty(),
+            std::string(mode) + " allows keyframe-until=0 and denoise=1");
+    require(checked({mode, "sampler=lcm"}).empty() && checked({mode, "sampler=euler"}).empty() &&
+                checked({mode, "sampler=res_multistep"}).empty(),
+            std::string(mode) + " allows single-stage samplers");
+  }
+  require(checked({"window-frames=17", "remake=on", "canvas=c.png"}).empty(),
+          "the spectral conflicts apply only when spectral is on");
+  {
+    model::Options bad_cfg;
+    bad_cfg.spectral.mode = spec::Mode::online;
+    bad_cfg.spectral.delta = 0.8f;
+    require(check::error_of([&] { model::check_spectral(bad_cfg); }).find("0.25") != std::string::npos,
+            "check_spectral enforces SSOT validate_config on programmatic Options");
+    bad_cfg.spectral.mode = static_cast<spec::Mode>(99);
+    require(check::error_of([&] { model::check_spectral(bad_cfg); }).find("unknown") != std::string::npos,
+            "check_spectral rejects unknown spectral mode enum");
+  }
 
   model::Options a, b;
   b.spectral.mode = spec::Mode::online, b.spectral.delta = 0.05f;
@@ -1431,6 +1467,58 @@ TEST_NOINLINE void test_quant_parsing() {
   require(preset_error("quant=vae-video-enc=fp16\nquant=attn-dense=int8\n").empty(), "quant works in preset files");
 }
 
+void test_stop_preview_options() {
+  const engine::Family* h3 = nullptr;
+  for (const engine::Family& f : engine::families()) {
+    if (std::string_view(f.name) == "h3") h3 = &f;
+  }
+  const engine::OptionDef* stop_preview = h3 ? engine::find_option("stop-preview", h3) : nullptr;
+  require(stop_preview != nullptr && stop_preview->role == engine::OptionRole::latent_only &&
+              stop_preview->http == engine::HttpPolicy::deny,
+          "stop-preview is registered as a latent-only, HttpPolicy::deny option");
+  const model::Options stopped_only = parse({"stop-after-step=2"});
+  require(stopped_only.stop_after_step == 2 && !stopped_only.stop_preview && stopped_only.skips_decode(),
+          "stop-after-step without stop-preview skips decode");
+  const model::Options stopped = parse({"stop-after-step=2", "stop-preview=on"});
+  require(stopped.stop_after_step == 2 && stopped.stop_preview && !stopped.skips_decode(),
+          "stop-preview opts early stop back into decode and scratch accounting");
+  const model::Options stopped_common =
+      model::parse(engine::parse(std::vector<std::string_view>{"stop-after-step=2", "stop-preview=on"}));
+  require(stopped_common.stop_after_step == 2 && stopped_common.stop_preview && !stopped_common.skips_decode(),
+          "engine::Options -> model::parse path preserves stop-preview and skips_decode() == false");
+  const model::Options preview_off = parse({"stop-preview=off"});
+  require(!preview_off.stop_preview && !preview_off.skips_decode(),
+          "stop-preview=off keeps default and needs no early stop");
+  expect_rejected("stop-preview=on", "stop-preview");
+  require(!check::error_of([&] {
+            (void)model::parse(engine::parse(std::vector<std::string_view>{"stop-preview=on"}));
+          }).empty(),
+          "engine::Options parse rejects stop-preview=on without stop-after-step");
+  require(!check::error_of([&] {
+            (void)parse({"stop-after-step=2", "stop-preview=on", "decode=off"});
+          }).empty(),
+          "model::parse rejects stop-preview=on with decode=off");
+  require(!check::error_of([&] {
+            (void)model::parse(
+                engine::parse(std::vector<std::string_view>{"stop-after-step=2", "stop-preview=on", "decode=off"}));
+          }).empty(),
+          "engine::Options parse rejects stop-preview=on with decode=off");
+  require(parse({"dwd-adapter=dwd.safetensors"}).uses_dwd() && !parse({}).uses_dwd(),
+          "uses_dwd reflects active dwd-adapter without early stop");
+  for (const std::vector<std::string_view>& bad_combo : std::initializer_list<std::vector<std::string_view>>{
+           {"stop-after-step=2", "dwd-adapter=dwd.safetensors"},
+           {"stop-after-step=2", "stop-preview=on", "dwd-adapter=dwd.safetensors"},
+           {"stop-after-step=2", "remake=on"},
+           {"stop-after-step=2", "dub=clip.mp4"},
+           {"stop-after-step=2", "stop-preview=on", "dub=clip.mp4"},
+       }) {
+    require(!check::error_of([&] { (void)parse(bad_combo); }).empty(),
+            "model::parse rejects incompatible stop-after-step combination");
+    require(!check::error_of([&] { (void)model::parse(engine::parse(bad_combo)); }).empty(),
+            "engine::Options -> model::parse rejects incompatible stop-after-step combination");
+  }
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1475,6 +1563,7 @@ int main(int argc, char** argv) {
                 codecs.video_vae_decode == "dec.safetensors" && codecs.audio_vae == "aud.safetensors" &&
                 codecs.tokenizer == "/tmp/tok" && !codecs.is_cache,
             "codec path overrides and encode-cache=off");
+    test_stop_preview_options();
     expect_rejected("text-encoder=", "text-encoder");
     expect_rejected("video-vae=", "video-vae");
     expect_rejected("video-vae-decode=", "video-vae-decode");
@@ -2699,6 +2788,168 @@ int main(int argc, char** argv) {
           require(dr_hf.roots.size() == 3 && dr_hf.roots[2].source == "hf_cache" && dr_hf.checkpoints.size() == 3 &&
                       dr_hf.env_overrides.count("HF_HOME") == 1,
                   "doctor surfaces hf_cache root, cached checkpoint, and HF_HOME override");
+        }
+
+        {
+          require(tela::parse::allows_nested_lookup("vae") && tela::parse::allows_nested_lookup("loras"),
+                  "allows_nested_lookup permits vae and loras");
+          for (std::string_view flat_folder :
+               {"diffusion_models", "text_encoders", "vae_approx", "upscale_models", "controlnet", ""}) {
+            require(!tela::parse::allows_nested_lookup(flat_folder),
+                    std::string("allows_nested_lookup rejects flat folder: ") + std::string(flat_folder));
+          }
+
+          const fs::path nbase = mr_base / "nested_lookup";
+          const fs::path nr0 = nbase / "r0";
+          const fs::path nr1 = nbase / "r1";
+          fs::create_directories(nr0 / "vae" / "z_sub");
+          fs::create_directories(nr0 / "vae" / "a_sub");
+          fs::create_directories(nr0 / "vae" / "h3");
+          fs::create_directories(nr0 / "vae" / "a" / "b");
+          fs::create_directories(nr0 / "vae_approx" / "h3");
+          fs::create_directories(nr0 / "loras" / "style");
+          fs::create_directories(nr0 / "diffusion_models" / "sub");
+          fs::create_directories(nr0 / "text_encoders" / "sub");
+          fs::create_directories(nr1 / "vae");
+
+          { std::ofstream(nr0 / "vae" / "flat_only.safetensors") << "f"; }
+          { std::ofstream(nr0 / "vae" / "h3" / "nested_only.safetensors") << "n"; }
+          { std::ofstream(nr0 / "vae" / "h3" / "wan_family_vae.safetensors") << "w"; }
+          { std::ofstream(nr0 / "vae" / "a" / "b" / "deep.safetensors") << "d3"; }
+          { std::ofstream(nr0 / "vae_approx" / "h3" / "decoy.safetensors") << "decoy"; }
+          { std::ofstream(nr0 / "vae" / "z_sub" / "dup.safetensors") << "z"; }
+          { std::ofstream(nr0 / "vae" / "a_sub" / "dup.safetensors") << "a"; }
+          { std::ofstream(nr0 / "vae" / "flat_wins.safetensors") << "flat"; }
+          { std::ofstream(nr0 / "vae" / "a_sub" / "flat_wins.safetensors") << "nested"; }
+          { std::ofstream(nr0 / "vae" / "h3" / "root_wins.safetensors") << "r0"; }
+          { std::ofstream(nr1 / "vae" / "root_wins.safetensors") << "r1"; }
+          { std::ofstream(nr0 / "loras" / "style" / "pika.safetensors") << "l"; }
+          { std::ofstream(nr0 / "diffusion_models" / "sub" / "nested_ckpt.safetensors") << "dm"; }
+          { std::ofstream(nr0 / "text_encoders" / "sub" / "nested_te.safetensors") << "te"; }
+
+          const auto sdirs = tela::parse::sorted_subdirs(nr0 / "vae");
+          require(sdirs.size() == 4 && sdirs[0].filename() == "a" && sdirs[1].filename() == "a_sub" &&
+                      sdirs[2].filename() == "h3" && sdirs[3].filename() == "z_sub",
+                  "sorted_subdirs returns deterministic sorted immediate subdirs");
+
+          const std::array<tela::parse::ModelRoot, 2> nroots = {{{nr0, "explicit"}, {nr1, "comfyui"}}};
+          const std::array<tela::parse::ModelRoot, 1> iso_nroot = {{{nr0, "explicit"}}};
+
+          require(tela::parse::resolve_model("flat_only.safetensors", "vae", iso_nroot, "vae") ==
+                      nr0 / "vae" / "flat_only.safetensors",
+                  "flat vae lookup resolves");
+          require(tela::parse::resolve_model("vae/flat_only.safetensors", "vae", iso_nroot, "vae") ==
+                      nr0 / "vae" / "flat_only.safetensors",
+                  "prefixed flat vae/file resolves");
+          require(tela::parse::resolve_model("nested_only.safetensors", "vae", iso_nroot, "vae") ==
+                      nr0 / "vae" / "h3" / "nested_only.safetensors",
+                  "bare filename resolves depth-2 vae/<sub1>/file");
+          require(tela::parse::resolve_model("h3/nested_only.safetensors", "vae", iso_nroot, "vae") ==
+                      nr0 / "vae" / "h3" / "nested_only.safetensors",
+                  "sub/file resolves depth-2 vae/<sub1>/file");
+          require(tela::parse::resolve_model("vae/h3/nested_only.safetensors", "vae", iso_nroot, "vae") ==
+                      nr0 / "vae" / "h3" / "nested_only.safetensors",
+                  "vae/sub/file resolves depth-2 vae/<sub1>/file");
+          require(tela::parse::resolve_model("pika.safetensors", "loras", iso_nroot, "lora") ==
+                      nr0 / "loras" / "style" / "pika.safetensors" &&
+                      tela::parse::resolve_model("loras/style/pika.safetensors", "loras", iso_nroot, "lora") ==
+                          nr0 / "loras" / "style" / "pika.safetensors",
+                  "loras resolves both bare and prefixed depth-2");
+
+          const std::array<std::string_view, 1> nested_names = {"nested_only.safetensors"};
+          require(tela::parse::find_first_file(iso_nroot, "vae", nested_names) ==
+                      nr0 / "vae" / "h3" / "nested_only.safetensors",
+                  "find_first_file discovers depth-2 vae/<sub1>/file");
+          const std::array<std::string_view, 1> vae_folders = {"vae"};
+          const std::array<std::string_view, 1> no_pref = {"missing_pref.safetensors"};
+          require(tela::quant::find_matching_safetensors(iso_nroot, vae_folders, no_pref, "wan_family", "") ==
+                      nr0 / "vae" / "h3" / "wan_family_vae.safetensors",
+                  "find_matching_safetensors discovers depth-2 vae/<sub1>/file");
+          require(tela::quant::find_matching_safetensors(iso_nroot, vae_folders, no_pref, "flat_wins", "") ==
+                      nr0 / "vae" / "flat_wins.safetensors",
+                  "find_matching_safetensors prefers flat vae over nested");
+
+          require(!check::error_of([&] {
+                    (void)tela::parse::resolve_model("deep.safetensors", "vae", iso_nroot, "vae");
+                  }).empty(),
+                  "bare filename rejects depth-3 vae/a/b/deep.safetensors");
+          require(tela::parse::resolve_model("vae/a/b/deep.safetensors", "vae", iso_nroot, "vae") ==
+                      fs::path("vae/a/b/deep.safetensors") &&
+                      tela::parse::resolve_model("a/b/deep.safetensors", "vae", iso_nroot, "vae") ==
+                          fs::path("a/b/deep.safetensors"),
+                  "depth-3+ vae/a/b/x and a/b/x are never resolved under model roots");
+          const std::array<std::string_view, 1> deep_names = {"deep.safetensors"};
+          require(tela::parse::find_first_file(iso_nroot, "vae", deep_names).empty(),
+                  "find_first_file ignores depth-3 vae/a/b/deep.safetensors");
+
+          for (const char* bad_rel : {"vae/../flat_only.safetensors", "vae/./flat_only.safetensors", "vae/h3/", "h3/"}) {
+            require(tela::parse::resolve_model(bad_rel, "vae", iso_nroot, "vae") == fs::path(bad_rel),
+                    std::string("dot segments and trailing slashes bypass root lookup: ") + bad_rel);
+          }
+
+          require(!check::error_of([&] {
+                    (void)tela::parse::resolve_model("nested_ckpt.safetensors", "diffusion_models", iso_nroot,
+                                                     "checkpoint");
+                  }).empty(),
+                  "diffusion_models stays flat for bare filename");
+          require(tela::parse::resolve_model("diffusion_models/sub/nested_ckpt.safetensors", "diffusion_models",
+                                             iso_nroot, "checkpoint") ==
+                      fs::path("diffusion_models/sub/nested_ckpt.safetensors") &&
+                      tela::parse::resolve_model("sub/nested_ckpt.safetensors", "diffusion_models", iso_nroot,
+                                                 "checkpoint") == fs::path("sub/nested_ckpt.safetensors"),
+                  "diffusion_models rejects nested prefix lookup");
+          require(!check::error_of([&] {
+                    (void)tela::parse::resolve_model("nested_te.safetensors", "text_encoders", iso_nroot,
+                                                     "text_encoder");
+                  }).empty(),
+                  "text_encoders stays flat for bare filename");
+          const std::array<std::string_view, 1> ckpt_names = {"nested_ckpt.safetensors"};
+          require(tela::parse::find_first_file(iso_nroot, "diffusion_models", ckpt_names).empty(),
+                  "find_first_file keeps diffusion_models flat");
+
+          const std::array<std::string_view, 2> approx_and_vae = {"vae_approx", "vae"};
+          require(!check::error_of([&] {
+                    (void)tela::parse::resolve_model("vae/h3/decoy.safetensors", approx_and_vae, iso_nroot, "vae", true);
+                  }).empty(),
+                  "multi-folder vae/h3/decoy never probes vae_approx/h3/decoy");
+          require(!check::error_of([&] {
+                    (void)tela::parse::resolve_model("h3/decoy.safetensors", approx_and_vae, iso_nroot, "vae", true);
+                  }).empty(),
+                  "multi-folder h3/decoy never probes vae_approx/h3/decoy");
+          require(tela::parse::resolve_model("vae/h3/missing.safetensors", approx_and_vae, iso_nroot, "vae", false) ==
+                      nr0 / "vae" / "h3" / "missing.safetensors",
+                  "multi-folder required=false miss avoids double vae/vae/ and avoids vae_approx/h3/");
+          require(tela::parse::resolve_model("h3/missing.safetensors", approx_and_vae, iso_nroot, "vae", false) ==
+                      nr0 / "vae" / "h3" / "missing.safetensors",
+                  "multi-folder sub/file required=false miss targets vae/sub/file");
+          require(tela::parse::resolve_model("vae/h3/nested_only.safetensors", approx_and_vae, iso_nroot, "vae", true) ==
+                      nr0 / "vae" / "h3" / "nested_only.safetensors",
+                  "multi-folder vae/sub/file hits vae/sub/file cleanly");
+
+          require(tela::parse::resolve_model("dup.safetensors", "vae", iso_nroot, "vae") ==
+                      nr0 / "vae" / "a_sub" / "dup.safetensors",
+                  "deterministic sorted shadowing picks a_sub over z_sub");
+          require(tela::parse::resolve_model("flat_wins.safetensors", "vae", iso_nroot, "vae") ==
+                      nr0 / "vae" / "flat_wins.safetensors",
+                  "flat vae file wins over nested subdir file in same root");
+          require(tela::parse::resolve_model("root_wins.safetensors", "vae", nroots, "vae") ==
+                      nr0 / "vae" / "h3" / "root_wins.safetensors",
+                  "higher-priority root nested vae wins over lower-priority root flat vae");
+
+          cli::DoctorReport dr_nested;
+          cli::scan_models(dr_nested, iso_nroot);
+          auto has_item = [](const std::vector<std::string>& v, std::string_view needle) {
+            return std::find(v.begin(), v.end(), needle) != v.end();
+          };
+          require(has_item(dr_nested.vaes, "flat_only.safetensors") &&
+                      has_item(dr_nested.vaes, "h3/nested_only.safetensors") &&
+                      has_item(dr_nested.vaes, "a_sub/dup.safetensors") &&
+                      has_item(dr_nested.vaes, "z_sub/dup.safetensors") &&
+                      !has_item(dr_nested.vaes, "a/b/deep.safetensors") &&
+                      !has_item(dr_nested.vaes, "deep.safetensors"),
+                  "doctor scan_models lists flat and depth-2 vae/<family>/ while ignoring depth-3");
+          require(has_item(dr_nested.loras, "style/pika.safetensors"),
+                  "doctor scan_models lists depth-2 loras/<subdir>/");
         }
       }
       {

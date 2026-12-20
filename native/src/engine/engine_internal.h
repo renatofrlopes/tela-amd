@@ -35,6 +35,7 @@ struct tela_engine {
   bool needs_reconfigure = false;
   bool standalone_upscaler = false;
   std::atomic<bool> cancelled{false};
+  tela::engine::ProgressBandTracker progress_bands;
   mutable std::mutex status_mu;
   tela::engine::ResidencyStatus cached_status{};
 
@@ -62,6 +63,7 @@ bool try_quantize_encoder(const Options& opts, const std::filesystem::path& out_
 tela_engine* open(const char* const* options, int count, tela_progress_fn fn, void* ctx);
 void set(tela_engine& e, const char* const* options, int count);
 void render(tela_engine& e, const tela_inputs& in, tela_outputs& out);
+void render_stream(tela_engine& e, const tela_inputs& in, const RenderIO& io, tela_outputs& out);
 void free_vram(tela_engine& e);
 int caps(const tela_engine& e, tela_cap* out, int capacity);  // tela-rocm
 std::size_t vram_held(const tela_engine& e);                 // tela-rocm

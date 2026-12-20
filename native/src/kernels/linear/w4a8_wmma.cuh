@@ -30,7 +30,7 @@ enum class Epi : std::uint8_t { plain, gate, swiglu, swiglu_quant };
 constexpr int k_threads = 512;  // 16 waves: 4 (m) x 4 (n), 32 rows x 64 B rows each
 constexpr int k_step = 64;      // K per main-loop step
 constexpr int k_ld = k_step + 8;  // 72-byte LDS rows: 8-byte aligned, spread banks
-constexpr int k_max_low_rank = 1 + kMaxSwiGLUBranches;
+constexpr int k_max_low_rank = 1 + k_max_swiglu_branches;
 
 // smem layout: two stages of A (128 x 64) and unpacked B (256 x 64) int8, then two group-scale slots.
 constexpr int k_a_bytes = kBM * k_ld, k_b_bytes = kBN * k_ld;

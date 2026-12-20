@@ -204,7 +204,9 @@ std::span<const Sheet> encoded_sheets(const Encoded& e) {
 }
 
 void set_cfg_fields(model::Request& r, const Encoded& e, float cfg_scale) {
-  if (cfg_scale > 1.0f && !e.prompt_neg.states.empty()) {
+  if (cfg_scale > 1.0f) {
+    if (e.prompt_neg.states.empty() || e.prompt_neg.tags.empty())
+      fail("pack: --cfg > 1.0 requires an encoded negative prompt (--prompt-neg)");
     r.text_uncond = e.prompt_neg.states;
     r.layout_uncond = build_uncond_layout(r.layout, e.prompt_neg);
     if (r.layout_no_kf.rows > 0) r.layout_uncond_no_kf = build_uncond_layout(r.layout_no_kf, e.prompt_neg);
@@ -284,6 +286,10 @@ void check_pieces(const Encoded& e, const Geometry& g, AudioMode audio_mode) {
         (g.audio_t <= 0 || e.canvas.audio_t != g.audio_t ||
          e.canvas.audio_latent.size() != std::size_t(audio_in) * audio_streams * g.audio_t))
       refuse("the canvas audio latent shape does not match audio_t " + std::to_string(g.audio_t));
+    if (!e.canvas.audio_state.empty() &&
+        (g.audio_t <= 0 || e.canvas.audio_t != g.audio_t ||
+         e.canvas.audio_state.size() != std::size_t(audio_in) * audio_streams * g.audio_t))
+      refuse("the canvas audio_state shape does not match audio_t " + std::to_string(g.audio_t));
   } else if (!e.canvas.init_latent.empty()) {
     refuse("the canvas init_latent requires a canvas latent");
   }
@@ -653,7 +659,7 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   r.audio_scale = settings.shift_video / settings.shift_audio;
   r.dial_shift = settings.dial_shift;
   if (settings.has_audio_window()) {
-    if (eff_audio != AudioMode::forced)
+    if (!is_partial_audio_lock(eff_audio, settings.audio_window))
       fail("pack: --audio window requires forced audio (--audio <path>:START-END or --audio forced:START-END)");
     const double output_duration_ms = double(g.frames) * 1000.0 / 24.0;
     if (double(settings.audio_window.start_ms) >= output_duration_ms)
@@ -712,17 +718,22 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
   r.diff_diffusion = !settings.is_lock_video && !r.mask_video.empty() &&
                      (settings.diff_diffusion == DiffDiffusion::on ||
                       (settings.diff_diffusion == DiffDiffusion::auto_ && inpaint::has_soft_mask(r.mask_video)));
+  const bool resume_audio_state =
+      settings.resume_step > 0 && eff_audio == AudioMode::generate && !e.canvas.audio_state.empty();
   const std::vector<float>& video_init =
       (!e.canvas.empty() && !e.canvas.init_latent.empty()) ? e.canvas.init_latent : r.clean_video;
   r.video = noise_scaling(r.sigmas.front(), r.noise_video, video_init);
-  if (audio_floats > 0) r.audio = noise_scaling(r.sigmas.front(), r.noise_audio, r.clean_audio);
+  if (audio_floats > 0)
+    r.audio = resume_audio_state ? e.canvas.audio_state : noise_scaling(r.sigmas.front(), r.noise_audio, r.clean_audio);
 
   r.sampler = settings.sampler;
   r.guidance = settings.guidance;
   const int noises = model::noise_count(settings.sampler, r.sigmas);
+  const int audio_noise_offset = resume_audio_state ? settings.resume_step : 0;
   for (int i = 0; i < noises; ++i) {
     r.step_noise_video.push_back(normal(video_floats, seed, step_noise_stream + 2 * i));
-    if (audio_floats > 0) r.step_noise_audio.push_back(normal(audio_floats, seed, step_noise_stream + 2 * i + 1));
+    if (audio_floats > 0)
+      r.step_noise_audio.push_back(normal(audio_floats, seed, step_noise_stream + 2 * (audio_noise_offset + i) + 1));
     else r.step_noise_audio.emplace_back();
   }
   if (allow_cfg) set_cfg_fields(r, e, inputs.cfg_scale);
@@ -1285,6 +1296,8 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
                   [](const engine::GuideClipSpec& gc) { return gc.mode == engine::AnchorMode::cond; });
   if (c.has_dwd_adapter && c.cfg_scale > 1.0f)
     fail("dwd_adapter: --dwd-adapter does not support CFG (--cfg > 1.0); use --cfg 1.0 or omit --dwd-adapter");
+  if (c.cfg_scale > 1.0f && parse::trim(c.prompt_neg).empty())
+    throw ValidationError("cfg: --cfg > 1.0 requires a non-empty --prompt-neg (negative prompt)", "prompt-neg");
   if (c.ref_tokens_mode == RefTokensMode::pcrg && !g.guides.empty() && g.guides[0].is_prompt_only)
     fail("--ref-tokens pcrg needs VAE rows, but the first guide is :prompt; use --ref-tokens full or codec");
   if (g.guides.size() > 1) {
@@ -1305,10 +1318,12 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
   if (c.audio_window.active()) {
     if (g.audio_t <= 0)
       fail("--audio window requires video generation with audio (--frames >= 5)");
-    if (c.audio_mode != AudioMode::forced)
+    if (!is_partial_audio_lock(c.audio_mode, c.audio_window))
       fail("--audio window requires forced audio (--audio <path>:START-END or --audio forced:START-END)");
     if (g.is_remake && !g.has_any_audio())
       fail("--audio window requires a guide video with audio in --remake mode");
+    if (c.audio_mode == AudioMode::locked_latent && !g.is_remake && g.forced_audio().cut <= 0)
+      fail("--audio window requires forced audio source (--audio <path>:START-END or --audio forced:START-END)");
     const double output_duration_ms = double(g.frames) * 1000.0 / 24.0;
     if (double(c.audio_window.start_ms) >= output_duration_ms)
       fail("--audio window start (" + std::to_string(c.audio_window.start_ms) + " ms) is at or past output duration (" +

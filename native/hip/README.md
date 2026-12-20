@@ -61,6 +61,10 @@ It also reports the per-SM shared memory as the 64 KB per-workgroup limit. An RD
 
 ## Status
 
+- **Upstream v0.5.26 merge (December 2026):** the fork now tracks upstream `main` at v0.5.26 plus `08b4d78`: `tela pull`, streaming video I/O, live previews in `tela serve`, `--start-free` and `--idle-unload-seconds`, LoRA branches fused into the INT8 SwiGLU-quantize, and the FP8 dense attention split into `dense_fp8.cuh`. `hip.cmake` builds the new sources and their 8 new tests. On the RX 9070 every `cpu` test passes and every `l0` test except `seedvr2_color_fix` (below). HIP changes for this merge:
+  - The INT8 WMMA SwiGLU GEMM adds fc1's LoRA branches in its epilogue, in fp32 before SiLU. A separate kernel instance does this, so the branchless kernel is unchanged. It rounds each gate and up value to bf16 before adding the branch, as the unfused path does, to free the accumulators' registers. It has no spills.
+  - `attend_dec_wmma` quantizes each query row to INT8 itself, as upstream's attention kernel now does, since the separate query buffer is gone.
+  - `dense_fp8.cuh`'s query staging is split into `stage_queries`, which `attend_dense_wmma` shares, and its `ld.shared.v4` is plain HIP code.
 - **Upstream v0.5.25 merge (December 2026):** the fork now tracks upstream `main` at v0.5.25: the h3 → tela rename, the shared `mma.cuh` PTX wrappers, and the new SeedVR2, RelayVSR, Ideogram 4, Wan VAE and latent-upscaler models. `hip.cmake` builds every new library and their `cpu` and `l0` tests. The HIP sources pass a clang syntax check for gfx1201 against ROCm headers, and the CUDA sources against CUDA 12.8 headers for sm_75 and sm_86. The merge now builds with the HIP SDK 7.2 and runs its `cpu` and `l0` tests on the RX 9070 (see the PR for the current counts); the timings below predate it. Still open: `seedvr2_color_fix` misses its 2e-3 bound by 2.5e-4 where two Lab values tie below FP32 resolution; see [Known test failure](#known-test-failure-seedvr2_color_fix). `seedvr2_vae`'s encoder was intermittently not bit-reproducible; the WMMA `conv3d_bf16` below fixed that.
 - **Step 1 (this branch):** everything builds for gfx1201 and the CLI runs on the RX 9070. Kernels run through the PTX emulation, so results should match but the code is slow. The `l0` parity tests are the oracle: all 14 that need no extra data pass on the RX 9070, and 5 skip without `H3_DATA` or model files.
 - **tela studio:** a browser page for hand-driven renders (`tela studio`, see [`docs/studio.md`](../../docs/studio.md)).
@@ -143,11 +147,14 @@ The license (BUSL-1.1) covers modified copies too. Every changed upstream file i
   - `core_heap.cu`: under HIP the free-memory checks read `hipMemGetInfo` (this process only) and allow for Windows drift and for AMD's driver charging re-created VMM chunks more than their size.
   - `gpu_read.cpp`: uses the raw HIP device properties instead of `nvidia-smi` as its independent source.
   - `kernels_linear_norm.cpp`: clears both output buffers, because the scale padding is never written.
+  - `kernels_linear_int8.cpp`: the `quantize_norm_emit` case clears both output buffers for the same reason.
   - `kernels_flash.cpp`, `kernels_linear_bf16.cu`, `kernels_linear_int8.cpp`, `kernels_norm.cpp` and `kernels_conv_prepare.cpp`: each has a gfx1201 bit lock in place of the NVIDIA one. Other AMD GPUs are unlocked.
 - `native/src/kernels/conv/convolve.cu`: HIP WMMA implicit-GEMM convolution.
 - `native/src/kernels/conv/conv3d_bf16.cu`: under HIP, `launch_implicit_gemm` runs the WMMA kernel in `wmma_conv` for every tile shape. The dispatch and its precondition checks are unchanged.
 - `native/src/kernels/attn/dense.cu`: the query staging and the K/V tile feed move into `stage_queries` and `Feed` (shared by both kernels), and the HIP build launches `attend_dense_wmma` for `PvInt8`. Its epilogue treats a null `order` as the identity, as `store_dense_output` does.
-- `native/src/models/h3/kernels/video_vae_attn.cu`: the int4 output epilogue moves into `store_quant_rows`, and the HIP build launches `attend_dec_wmma` for the INT8 path.
+- `native/src/models/h3/kernels/video_vae_attn.cu`: the int4 output epilogue moves into `store_quant_rows`, and the HIP build launches `attend_dec_wmma` for the INT8 path. That kernel norms, ropes and quantizes its own query rows.
+- `native/src/kernels/attn/dense_fp8.cuh`: the query staging moves into `stage_queries`, and the `ld.shared.v4` becomes plain HIP code. `native/src/kernels/attn/common/ptx.cuh` adds `ex2_pinned` for HIP.
+- `native/src/kernels/linear/w4a8_wmma.cuh`: follows upstream's rename of the branch limit to `k_max_swiglu_branches`.
 - `native/src/core/arena.h` and `arena.cpp`: the HIP `Arena` maps 64 MiB VMM pieces into one virtual range.
 - `native/src/kernels/linear/convrot.cuh`, `nvfp4_format.h` and `native/src/models/h3/kernels/audio_vae_kernels.cuh`: include and macro guards.
 - `native/src/kernels/common/pdl.cuh`: programmatic dependent launch becomes a plain launch.

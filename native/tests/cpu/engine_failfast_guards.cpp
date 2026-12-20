@@ -138,6 +138,9 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
       {"latent-upscaler refine + facefix", {lu_refine, canvas, mask, "facefix=on"}, "latent-upscaler"},
       {"latent-upscaler split + controlnet", {lu_split, cn, cn_media}, "controlnet"},
       {"latent-upscaler refine + controlnet", {lu_refine, cn, cn_media}, "controlnet"},
+      {"stop-after-step + dwd-adapter", {"stop-after-step=2", good_dwd}, "dwd-adapter"},
+      {"stop-after-step + remake", {"stop-after-step=2", "remake=on"}, "remake"},
+      {"stop-after-step + dub", {"stop-after-step=2", "dub=" + touch(tmp.dir / "dub_stop.mp4")}, "dub"},
       {"valid controlnet", {cn + ":1.5:0:0.75", cn_media}, ""},
       {"valid full inpaint+dwd", {canvas, mask, "denoise=0.6", ref_mask, refmod, good_dwd}, ""},
       {"valid facefix", {canvas, mask, "facefix=on", "denoise=0.5"}, ""},
@@ -202,6 +205,14 @@ void test_geometry_and_cli_guards(const TempDir& tmp) {
   require(c1 == 1 && o1.find("--frames >= 5") != std::string::npos, "CLI rejects --ref <video> --frames 1: " + o1);
   const auto [c2, o2] = run_cli(bin, {"render", "--ref", guide_mp4, "--prompt", "hi", "-o", out_png});
   require(c2 == 1 && o2.find("--frames >= 5") != std::string::npos, "CLI rejects --ref <video> -o out.png: " + o2);
+  const std::string out_mp4 = (tmp.dir / "cfg_guard.mp4").string();
+  const auto [c3, o3] = run_cli(bin, {"render", "--cfg", "4.5", "--one-shot=off", "--prompt", "hi", "-o", out_mp4});
+  require(c3 == 1 && o3.find("--prompt-neg") != std::string::npos,
+          "CLI --one-shot=off rejects --cfg > 1 without --prompt-neg upfront: " + o3);
+  const auto [c4, o4] =
+      run_cli(bin, {"render", "--cfg", "4.5", "--prompt-neg", "   ", "--prompt", "hi", "-o", out_mp4});
+  require(c4 == 1 && o4.find("--prompt-neg") != std::string::npos,
+          "CLI rejects --cfg > 1 with whitespace-only --prompt-neg upfront: " + o4);
 
   engine::PackSettings ff_s;
   ff_s.is_facefix = true;
@@ -264,6 +275,10 @@ void test_render_compat_matrix() {
   g_ma3.standalone_audios = {{48000, 48000, 40, 0}, {48000, 48000, 40, 0}, {48000, 48000, 40, 0}};
   engine::Geometry g_prompt_only = g_guide;
   g_prompt_only.guides[0].is_prompt_only = true;
+  engine::Geometry g_i2v = g_t2v;
+  g_i2v.sheets.push_back({512, 512, 512, 512, 0, false});
+  engine::Geometry g_ref2va = g_guide_aud;
+  g_ref2va.sheets.push_back({512, 512, 512, 512, 0, false});
 
   using AM = engine::AudioMode;
   using AW = engine::AudioWindow;
@@ -279,7 +294,23 @@ void test_render_compat_matrix() {
   };
   const Case cases[] = {
       {"windowed + dwd", &g_t2v, &win, {.has_dwd_adapter = true, .audio_mode = AM::generate}, "--dwd-adapter"},
-      {"windowed + cfg>1", &g_t2v, &win, {.cfg_scale = 2.f, .audio_mode = AM::generate}, "--cfg"},
+      {"windowed + cfg>1", &g_t2v, &win, {.cfg_scale = 2.f, .prompt_neg = "blurry", .audio_mode = AM::generate}, "MultiDiffusion"},
+      {"T2V cfg>1 missing prompt-neg", &g_t2v, &single, {.cfg_scale = 4.5f, .audio_mode = AM::generate}, "--prompt-neg"},
+      {"T2V cfg>1 whitespace prompt-neg", &g_t2v, &single, {.cfg_scale = 4.5f, .prompt_neg = "  \t\r\n ", .audio_mode = AM::generate}, "--prompt-neg"},
+      {"T2V cfg>1 valid prompt-neg ok", &g_t2v, &single, {.cfg_scale = 4.5f, .prompt_neg = "blurry", .audio_mode = AM::generate}, ""},
+      {"I2V cfg>1 missing prompt-neg", &g_i2v, &single, {.cfg_scale = 4.5f, .audio_mode = AM::generate}, "--prompt-neg"},
+      {"I2V cfg>1 whitespace prompt-neg", &g_i2v, &single, {.cfg_scale = 4.5f, .prompt_neg = "\n\t  ", .audio_mode = AM::generate}, "--prompt-neg"},
+      {"I2V cfg>1 valid prompt-neg ok", &g_i2v, &single, {.cfg_scale = 4.5f, .prompt_neg = "deformed", .audio_mode = AM::generate}, ""},
+      {"Ref2VA cfg>1 missing prompt-neg", &g_ref2va, &single, {.cfg_scale = 4.5f, .audio_mode = AM::forced}, "--prompt-neg"},
+      {"Ref2VA cfg>1 whitespace prompt-neg", &g_ref2va, &single, {.cfg_scale = 4.5f, .prompt_neg = "   ", .audio_mode = AM::forced}, "--prompt-neg"},
+      {"Ref2VA cfg>1 valid prompt-neg ok", &g_ref2va, &single, {.cfg_scale = 4.5f, .prompt_neg = "artifacts", .audio_mode = AM::forced}, ""},
+      {"cfg==1.0 empty prompt-neg ok", &g_t2v, &single, {.cfg_scale = 1.0f, .audio_mode = AM::generate}, ""},
+      {"cfg<1.0 empty prompt-neg ok", &g_t2v, &single, {.cfg_scale = 0.5f, .audio_mode = AM::generate}, ""},
+      {"cfg==0.0 empty prompt-neg ok", &g_t2v, &single, {.cfg_scale = 0.0f, .audio_mode = AM::generate}, ""},
+      {"SLG standalone cfg==1.0 empty prompt-neg ok", &g_t2v, &single, {.cfg_scale = 1.0f, .audio_mode = AM::generate, .has_guidance = true}, ""},
+      {"SLG + cfg>1 empty prompt-neg rejected", &g_t2v, &single, {.cfg_scale = 3.0f, .audio_mode = AM::generate, .has_guidance = true}, "--prompt-neg"},
+      {"SLG + cfg>1 whitespace prompt-neg rejected", &g_t2v, &single, {.cfg_scale = 3.0f, .prompt_neg = " \t ", .audio_mode = AM::generate, .has_guidance = true}, "--prompt-neg"},
+      {"SLG + cfg>1 valid prompt-neg ok", &g_t2v, &single, {.cfg_scale = 3.0f, .prompt_neg = "blurry", .audio_mode = AM::generate, .has_guidance = true}, ""},
       {"windowed + stop-after-step", &g_t2v, &win, {.audio_mode = AM::generate, .stop_after_step = 6}, "pass --window-frames 0"},
       {"stop-after-step single-pass ok", &g_t2v, &single, {.audio_mode = AM::generate, .stop_after_step = 6}, ""},
       {"windowed + kf-until + kf", &g_kf, &win, {.keyframe_until = 0.8f, .audio_mode = AM::generate}, "--keyframe-until"},
@@ -325,6 +356,14 @@ void test_render_compat_matrix() {
   };
   for (const Case& tc : cases)
     expect(tc.name, check::error_of([&] { engine::check_render_compat(*tc.g, *tc.wp, tc.c); }), tc.needle);
+
+  bool caught_val = false;
+  try {
+    engine::check_render_compat(g_ref2va, single, {.cfg_scale = 4.5f, .prompt_neg = "   ", .audio_mode = AM::forced});
+  } catch (const engine::ValidationError& err) {
+    caught_val = (err.param == "prompt-neg");
+  }
+  require(caught_val, "blank --prompt-neg with --cfg > 1 throws ValidationError(param='prompt-neg')");
 }
 
 void test_canvas_audio_matrix() {
@@ -414,6 +453,14 @@ void test_resident_codec_vram_guard() {
           "16 GiB GPU on 64 GiB WDDM host allows pageable 32B INT8 codec residency");
   require(os::plan_host_tier(text_32b_i8, text_32b_i8, host_24g_cap) == os::HostTier::disk,
           "24 GiB host RAM cap degrades 32B INT8 to disk");
+
+  const os::HostMemInfo host32{32 * GiB, 24 * GiB, 24 * GiB, 0};
+  const std::size_t huge_4k_clip = os::checked_rgb_bytes(3898, 2160, 3840);
+  for (const char* label : {"relayvsr materialized clip", "seedvr2 materialized clip", "h3 decoded video frames"}) {
+    const std::string err = check::error_of([&] { os::require_host_ram(huge_4k_clip, label, &host32); });
+    require(err.find(label) != std::string::npos && err.find("--ram-budget") != std::string::npos,
+            std::string("host RAM guard fails fast on 3898x3840x2160 for ") + label + ": " + err);
+  }
 }
 
 void test_ffmpeg_cli_preflight(const TempDir& tmp) {
@@ -483,6 +530,84 @@ void test_ffmpeg_cli_preflight(const TempDir& tmp) {
 
   const auto [c_st, o_st] = run_cli(bin, {"render", "--decode=off", "--prompt", "hi", "-o", out_st, "--models", empty_models.string()});
   require(c_st == 1 && o_st.find("ffmpeg") == std::string::npos, ".safetensors output must not require ffmpeg: " + o_st);
+
+  const std::string req_st = (tmp.dir / "req.safetensors").string();
+  const auto [c_sr_req, o_sr_req] =
+      run_cli(bin, {"render", "--request", req_st, "--save-request", req_st, "-o", out_st});
+  require(c_sr_req == 1 && o_sr_req.find("--save-request cannot be combined with --request") != std::string::npos,
+          "--save-request + --request must fail fast: " + o_sr_req);
+
+  const auto [c_sr_shots, o_sr_shots] =
+      run_cli(bin, {"render", "--shots", "@" + shots_json.string(), "--save-request", req_st, "-o", out_mp4});
+  require(c_sr_shots == 1 && o_sr_shots.find("--save-request cannot be combined with --shots") != std::string::npos,
+          "--save-request + --shots must fail fast: " + o_sr_shots);
+
+  const std::string prev_mp4 = (tmp.dir / "preview.mp4").string();
+  const auto [c_sp_ext, o_sp_ext] =
+      run_cli(bin, {"render", "--stop-after-step", "2", "--stop-preview", out_png, "--prompt", "hi", "-o", out_st});
+  require(c_sp_ext == 1 && o_sp_ext.find(".mp4") != std::string::npos,
+          "--stop-preview must require .mp4 extension: " + o_sp_ext);
+
+  const auto [c_sp_out, o_sp_out] =
+      run_cli(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--prompt", "hi", "-o", out_mp4});
+  require(c_sp_out == 1 && o_sp_out.find(".safetensors") != std::string::npos &&
+              o_sp_out.find("ffmpeg") == std::string::npos,
+          "--stop-preview requires -o <path.safetensors> before ffmpeg preflight: " + o_sp_out);
+
+  const auto [c_sp_nostop, o_sp_nostop] =
+      run_cli(bin, {"render", "--stop-preview", prev_mp4, "--prompt", "hi", "-o", out_st});
+  require(c_sp_nostop == 1 && o_sp_nostop.find("--stop-after-step") != std::string::npos &&
+              o_sp_nostop.find("ffmpeg") == std::string::npos,
+          "--stop-preview without --stop-after-step must fail fast: " + o_sp_nostop);
+
+  const auto [c_sp_stop0, o_sp_stop0] =
+      run_cli(bin, {"render", "--stop-after-step", "0", "--stop-preview", prev_mp4, "--prompt", "hi", "-o", out_st});
+  require(c_sp_stop0 == 1 && o_sp_stop0.find("--stop-after-step") != std::string::npos,
+          "--stop-preview with --stop-after-step 0 must fail fast: " + o_sp_stop0);
+
+  const auto [c_sp_dec, o_sp_dec] =
+      run_cli(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--decode=off", "--prompt", "hi",
+                    "-o", out_st});
+  require(c_sp_dec == 1 && o_sp_dec.find("--decode=off") != std::string::npos &&
+              o_sp_dec.find("ffmpeg") == std::string::npos,
+          "--stop-preview with --decode=off must fail fast: " + o_sp_dec);
+
+  const std::string dub_mp4 = touch(tmp.dir / "dub_preview.mp4");
+  const auto [c_sp_dub, o_sp_dub] =
+      run_cli(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--dub", dub_mp4, "--prompt", "hi",
+                    "-o", out_st});
+  require(c_sp_dub == 1 && o_sp_dub.find("--dub") != std::string::npos && o_sp_dub.find("ffmpeg") == std::string::npos,
+          "--stop-preview with --dub must fail fast: " + o_sp_dub);
+
+  const auto [c_sp_f1, o_sp_f1] =
+      run_cli(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--frames", "1", "--prompt", "hi",
+                    "-o", out_st});
+  require(c_sp_f1 == 1 && o_sp_f1.find("--frames >= 5") != std::string::npos &&
+              o_sp_f1.find("ffmpeg") == std::string::npos,
+          "--stop-preview with --frames 1 must fail fast: " + o_sp_f1);
+
+  const auto [c_sp_shots, o_sp_shots] =
+      run_cli(bin, {"render", "--shots", "@" + shots_json.string(), "--stop-after-step", "2", "--stop-preview",
+                    prev_mp4, "-o", out_st});
+  require(c_sp_shots == 1 && o_sp_shots.find("--stop-preview cannot be combined with --shots") != std::string::npos,
+          "--stop-preview + --shots must fail fast: " + o_sp_shots);
+
+  const auto [c_sp_req, o_sp_req] =
+      run_cli(bin, {"render", "--request", req_st, "--stop-after-step", "2", "--stop-preview", prev_mp4, "-o", out_st});
+  require(c_sp_req == 1 && o_sp_req.find("--stop-preview cannot be combined with --request") != std::string::npos,
+          "--stop-preview + --request must fail fast: " + o_sp_req);
+
+  const auto [c_sp_ff, o_sp_ff] =
+      run_cli(bin, {"render", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--prompt", "hi", "-o", out_st,
+                    "--models", empty_models.string()});
+  require(c_sp_ff == 1 && o_sp_ff.find("ffmpeg") != std::string::npos,
+          "valid --stop-preview must require ffmpeg upfront: " + o_sp_ff);
+
+  const auto [c_sp_dry, o_sp_dry] =
+      run_cli(bin, {"render", "--dry-run", "--stop-after-step", "2", "--stop-preview", prev_mp4, "--prompt", "hi",
+                    "-o", out_st, "--models", empty_models.string()});
+  require(c_sp_dry == 0 && o_sp_dry.find("\"stop_preview\"") != std::string::npos,
+          "--dry-run accepts valid --stop-preview and records it: " + o_sp_dry);
 
   os::set_env("TELA_FFMPEG", (tmp.dir / "missing_override").string().c_str());
   const auto [c_doc, o_doc] = run_cli(bin, {"doctor", "--json", "--models", empty_models.string()});
