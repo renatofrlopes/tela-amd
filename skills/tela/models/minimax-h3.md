@@ -200,8 +200,9 @@ Candid 35mm documentary portrait of the young woman from <Picture 1>, keeping he
   - Universal 11.8 GB INT4/W4A8 (`sm_86`/`sm_89`/`sm_120`/`sm_121`): `minimax-h3-ref2va-int4.safetensors`, `minimax-h3-fl2va-int4.safetensors`, `minimax-h3-image-int4.safetensors`, `viggle-remake-swap-int4.safetensors`, `viggle-remake-edit-int4.safetensors`.
   - Blackwell-only 12.83 GB NVFP4 (`sm_120`/`sm_121`): same names with `-nvfp4.safetensors`.
   - Optional 21 GB INT8 oracles: `Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors`, `minimax_h3_fl2va_pruned_int8_convrot.safetensors`, `fasth3_omniref_8step_pruned_int8_convrot.safetensors`, `viggle_remake_swap_pruned_int8_convrot.safetensors`, `viggle_remake_edit_pruned_int8_convrot.safetensors`.
+  - Unpruned Comfy-Org H3 checkpoints (`minimax_h3_{fl2va,ref2va}_{bf16,int8_convrot}.safetensors`) also load directly via on-the-fly rank-8 AdaLN projection at load time with zero extra runtime VRAM or latency (`--controlnet` and AdaLN-targeting LoRAs still require a pruned checkpoint or `tela quantize`).
 - **`text_encoders/`:** `qwen3vl_32b_minimax_h3_int4.safetensors` (universal 14.73 GB W4A8), `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` (Blackwell 15.69 GB), or `qwen3vl_32b_minimax_h3_int8_convrot.safetensors` (27.14 GB INT8 oracle).
-- **`vae/`:** `minimax_h3_video_vae_int8_convrot.safetensors` (includes full FP16/FP32 encoder), `minimax_h3_audio_vae_fp32.safetensors` (BigVGAN 32 kHz stereo), `ostris_h3_image_vae_fp16.safetensors` (recommended 2D Image VAE; falls back to `minimax_h3_image_vae_fp16.safetensors`).
+- **`vae/`:** `minimax_h3_video_vae_int8_convrot.safetensors` (includes full FP16/FP32 encoder), optional `minimax_h3_video_vae_fp16.safetensors` (native FP16 decoder via `--quant vae-video-dec=fp16`), `minimax_h3_audio_vae_fp32.safetensors` (BigVGAN 32 kHz stereo), `ostris_h3_image_vae_fp16.safetensors` (recommended 2D Image VAE; falls back to `minimax_h3_image_vae_fp16.safetensors`).
 - **`loras/`:** `pika_h3_flex_ref2va_v1_bf16.safetensors` (6-step Ref2VA), `anyflow2_h3_ref2va_33b_4step_bf16.safetensors` (4-step Ref2VA), `anyflow2_h3_t2va_33b_4step_bf16.safetensors` (4-step T2VA/FL2VA), `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors` (8-step FL2VA), `pi_h3_1_5_4step_dwd_adapter_int8_convrot.safetensors` / `pi_h3_1_5_4step_adapter/diffusion_pytorch_model.safetensors` (`pi-H3 1.5`), `codecopsd_minimax_h3_ref2va.safetensors` (`--ref-tokens codec`).
 - **`model_patches/`:** `minimax_h3_fun_controlnet_union_2.0_pruned_int8_convrot.safetensors` (4.3 GB INT8 Fun ControlNet-Union v2 for Depth, Pose, Canny on MiniMax-H3 video checkpoints).
 
@@ -209,7 +210,7 @@ Candid 35mm documentary portrait of the young woman from <Picture 1>, keeping he
 
 - **Defaults (`--shift`, `--cfg`, `--seed`, `--audio`):** Default `--shift` is `12/3` (`video/audio`), default `--cfg` is `1.0`, and default `--seed` is `0` (`--seed -1` or `random` for random). Default `--audio` is `forced` when a single guide video or canvas with audio is present (still encodes guide audio through `minimax_h3_audio_vae_fp32.safetensors`), `generate` when no guide audio is present (or with `>= 2` videos / `>= 2` audio refs), and `none` for stills (`--frames 1` / `H3-Image`).
 - **The `default.txt` + `--lora` behavior:** Omitting both `--checkpoint` and `--preset` auto-loads `presets/default.txt` (`Singularity INT8` + Pika 6-step LoRA + Pika knots + `spark=on`) and logs `default.txt (auto)` at startup and in the banner. Passing `--checkpoint` or `--preset` skips `default.txt` — dropping both Pika LoRA and `spark=on`. Always pass `--spark on` for video and `>= 8 MP` stills, and pass Pika's `--sampler lcm --knots ...` explicitly whenever using Pika with `--checkpoint` (default `--shift` is already `12/3`). Passing `--lora pika_h3_flex_ref2va_v1_bf16.safetensors:...` without `--checkpoint` cleanly overrides `default.txt`'s Pika entry (never double-loads), and duplicate explicit `--lora` files pointing to the same file on disk are automatically deduplicated (last wins) with a warning — raise `:<strength>` (e.g. `--lora <file>:2.0`) instead of passing the same file twice. Conversely, never pass a different turbo LoRA without `--checkpoint`, `--preset`, or `--lora none` first, or you will stack two turbo LoRAs onto Pika's knots. When running `--preset anyflow2-ref2va` or `--preset anyflow2-t2va` with an INT4/NVFP4 checkpoint, pass `--lora none --lora anyflow2_...:1.0:branch` to clear the preset's `:fold` LoRA first.
-- **`--quant` auto-selection (`text=w4a8` vs `text=int4`):** `dit` auto-selects `w4a8` on INT4, `nvfp4` on NVFP4, and `int8` on INT8. `text=auto` (default) picks `nvfp4_awq` → `nvfp4` → `w4a8` (`qwen3vl_32b_minimax_h3_int4.safetensors`) → `int8` → `bf16` on Blackwell, and `w4a8` → `int8` → `bf16` on Ampere/Ada. Passing explicit `--quant text=w4a8` requires `qwen3vl_32b_minimax_h3_int4.safetensors` on disk (fails fast if missing; `text=int4` instead quantizes the INT8 file on-the-fly); omit `--quant text=...` to let `text=auto` fall back cleanly. Pass **both** `--quant dit=int8 --quant text=int8` whenever you want full INT8 parity while 4-bit weights are installed.
+- **`--quant` auto-selection (`text=int4`/`w4a8` vs `text=w4a16`):** `dit` auto-selects `w4a8` on INT4, `nvfp4` on NVFP4, and `int8` on INT8. `text=auto` (default) picks `nvfp4_awq` → `nvfp4` → `w4a8` (`qwen3vl_32b_minimax_h3_int4.safetensors`) → `int8` → `bf16` on Blackwell, and `w4a8` → `int8` → `bf16` on Ampere/Ada. Both `--quant text=int4` and `--quant text=w4a8` load prebuilt `qwen3vl_32b_minimax_h3_int4.safetensors` as W4A8 and fail fast if missing (use `--quant text=w4a16` to explicitly opt into slow on-the-fly CPU W4A16 repacking of the INT8 file); omit `--quant text=...` to let `text=auto` fall back cleanly. Pass **both** `--quant dit=int8 --quant text=int8` whenever you want full INT8 parity while 4-bit weights are installed.
 - **Video FPS, frame cadence (`17k + 5` at 24 fps) & aspect ratio priority:**
   - All input videos (guides, `--canvas`, `--mask`) automatically resample to **24 fps** on load.
   - Valid video frame counts are `5` (0.2 s), `22` (0.9 s), `39` (1.6 s), `56` (2.3 s), `73` (3.0 s), `90` (3.75 s), `107` (4.5 s), `124` (5.2 s), `141` (5.9 s), `192` (8.0 s), `243` (10.1 s), `362` (15.1 s), up to `651` (27.1 s single-pass Spark).
@@ -223,14 +224,44 @@ Candid 35mm documentary portrait of the young woman from <Picture 1>, keeping he
     --control /abs/depth.mp4 --ref /abs/sheet.png --frames 73 --size 640x1120 \
     --prompt @/abs/prompt.txt -o /abs/out_controlnet.mp4
   ```
+- **Composable guidance (`--guidance` & `--slg`):** Single-pass guidance stages for undistilled base H3 (rejected on windowed renders). `--guidance` requires `--cfg > 1.0` and reduces video and audio streams independently — pass comma-separated stages `zero-star[:zero-init]` or `apg[:eta[:norm_thresh[:momentum]]]`, `tcfg`, and `norm=<strength>[:pre|:post]` (`off`/`linear` resets). `--slg` skips DiT blocks `0..49` (`<blocks>[:scale=<f>][:range=<a..b>][:rescale=<0..1>]`, defaults `scale=3.0`, `range=0.01..0.15`, `rescale=0.0`; `off`/`none` disables; incompatible with `--controlnet`):
+  ```bash
+  tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+    --quant dit=int8 --quant text=int8 --spark on --lora none \
+    --sampler euler --steps 25 --shift 6/3 --cfg 4.5 \
+    --guidance zero-star,tcfg,norm=1.0 --slg 7,8,9:scale=2.5:range=0.1..0.5 \
+    --size 1280x704 --frames 73 --audio generate --seed 42 \
+    --prompt @/abs/t2v_prompt.txt -o /abs/t2v_guided.mp4
+  ```
+- **Spectral Tracing with `--spectral`:** Coarse-to-fine latent resolution (`off | on[:<delta>[:<min_scale>]|:<schedule>] | speed[:<delta>[:<min_scale>]|:<schedule>]`) for single-stage samplers `lcm`, `euler`, `piflow`, `res_multistep`, and `dpmpp_2m`. `--spectral on` starts the generated video at `0.65` latent scale and grows to full size online while keeping `--ref` images and guide videos full-res on every step (bare `--spectral` equals `on`). `--spectral speed` additionally shrinks dense `--ref` latents via amplitude-preserving orthonormal 2D-DCT with aligned RoPE on coarse steps when dense references are `>= 10%` of total tokens (zero overhead on T2V / `--first-frame` I2V), then restores full resolution for all detail steps (`−7.2%` to `−9.7%` faster than `on`, `−26%` to `−29%` vs `off` on RTX 3090, `+0 B` VRAM, `0.0 dB` audio drift). Both `on` and `speed` accept optional `:<delta>[:<min_scale>]` or explicit `:<schedule>` stages such as `on:0.65@0,1.0@2` or `speed:0.65@0,1.0@2`. Rejected with `--window-frames`, `--remake`, `--dub`, `--extend`, `--canvas`, `--mask`, `--facefix`, `--controlnet`, `--latent-upscaler`, `--keyframe-until > 0`, `--denoise < 1`, `--stop-after-step`, `--resume-step`, `--guidance` stages, and `--slg`:
+  ```bash
+  tela render --sampler euler --steps 28 --size 1536x2048 --frames 1 --spectral on \
+    --prompt @/abs/still_prompt.txt -o /abs/still_spectral.png
+  ```
+- **TaoMate-RefVSR 2K upscaling (`--latent-upscaler upsampler.safetensors:x2`):** Native latent-space 2K super-resolution using the RefVSR LoRA and spatial-residual upsampler, auto-detected from the upsampler checkpoint. Defaults to `:denoise=0.5`, `2` Euler steps (`:steps=1|2`), locked canvas audio, and automatic `--spark-warmup 0` when `--spark on` is set without an explicit warmup. Pass `--canvas <clip.mp4>` to upscale an existing clip directly, or omit `--canvas` to chain after stage-1 generation. Measured on RTX 3090: `1.83×` faster than SeedVR2 7B at `46.11 dB` parity; fits in `--vram-budget 12gb` at `11.13 GiB` peak VRAM with zero DiT slowdown:
+  ```bash
+  tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+    --quant dit=int8 --quant text=int8 \
+    --lora adapter.safetensors:1.0 \
+    --latent-upscaler upsampler.safetensors:x2 --spark on \
+    --canvas /abs/clip.mp4 --ref /abs/face.png \
+    --prompt @/abs/prompt.txt -o /abs/clip_refvsr_2k.mp4
+  ```
+- **LiteCa step caching with `--step-cache liteca`:** Built for multi-step un-distilled Base H3 runs with `--steps 25` and a deterministic ODE sampler (`--sampler euler`, `dpmpp_2m`, `res_multistep`, or `piflow`) with zero extra knobs. On Base H3 with `--spark on` and `--lora none`, measured speedups are `1.88×` DiT on `--cfg 2.5` at `29.52 dB` PSNR and `1.56×–1.80×` DiT on `--cfg 1.0`, while keeping CUDA Graphs active on anchor steps and `0.0 dB` audio drift. Automatically bypassed on schedules with fewer than 10 steps such as 6-step distilled Pika, stochastic samplers (`lcm`, `er_sde`, `euler_ancestral`, `dpmpp_2m_sde`, `dpmpp_3m_sde`), multi-stage `res_2s`, windowed, `--spectral`, `--slg`, `--controlnet`, and partial-mask runs:
+  ```bash
+  tela render --checkpoint Minimax-h3_Singularity_ref2va_Pruned_v1.3_int8.safetensors \
+    --quant dit=int8 --quant text=int8 --lora none --spark on \
+    --step-cache liteca --sampler euler --steps 25 --cfg 2.5 \
+    --size 576x1024 --frames 73 --prompt @/abs/prompt.txt -o /abs/out_liteca.mp4
+  ```
 
 ### Hardware precision matrix
 
 | GPU Arch | DiT (`dit=`) | Text (`text=`) | Attention (`attn=`) | Video VAE Dec (`vae-video-dec=`) |
 |---|---|---|---|---|
-| **Ampere `sm_86` (RTX 30)** | `w4a8` (INT4) or `int8` | `w4a8` (INT4) or `int8` | `int8` (default) | `int8` (default) or `int8:bf16` |
-| **Ada `sm_89` (RTX 40)** | `w4a8` (INT4) or `int8` | `w4a8` (INT4) or `int8` | `fp8` (default) or `int8` | `int8` (default) or `int8:bf16` |
-| **Blackwell `sm_120`/`sm_121` (RTX 50 / PRO 6000 / DGX Spark)** | `nvfp4` (fastest), `nvfp4a8` (higher quality), `w4a8`, or `int8` | `nvfp4a8` (auto on `nvfp4_awq`/`nvfp4`), `w4a8`, or `int8` | `fp8` (default) or `fp4` (fastest) | `int8` (default) or `int8:bf16` |
+| **Ampere `sm_86` (RTX 30)** | `w4a8` (INT4) or `int8` | `w4a8` (INT4) or `int8` | `int8` (default) | `int8` (default), `int8:bf16`, or `fp16` |
+| **Ada `sm_89` (RTX 40)** | `w4a8` (INT4) or `int8` | `w4a8` (INT4) or `int8` | `fp8` (default) or `int8` | `int8` (default), `int8:bf16`, or `fp16` |
+| **Blackwell `sm_120`/`sm_121` (RTX 50 / PRO 6000 / DGX Spark)** | `nvfp4` (fastest), `nvfp4a8` (higher quality), `w4a8`, or `int8` | `nvfp4a8` (auto on `nvfp4_awq`/`nvfp4`), `w4a8`, or `int8` | `fp8` (default) or `fp4` (fastest) | `int8` (default), `int8:bf16`, or `fp16` |
 
 ### Samplers & official H3 schedules
 

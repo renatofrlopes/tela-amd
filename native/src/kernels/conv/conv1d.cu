@@ -21,7 +21,11 @@ constexpr int k_warps = k_block / 32;
 __device__ __forceinline__ float snake_inv_alpha(float a) {
   const float d = a + 1e-9f;
   float r;
+#if defined(TELA_HIP)  // tela-amd: no PTX
+  r = __frcp_rn(d);
+#else
   asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(d));
+#endif
   return fmaf(r, fmaf(-d, r, 1.f), r);
 }
 

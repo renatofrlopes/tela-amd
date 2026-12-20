@@ -6,12 +6,77 @@
 
 #include <cstdint>
 
+#if defined(TELA_HIP)
+#include "tela_hip/ptx_emu.h"  // tela-amd
+#endif
+
 namespace tela::kernels {
 
 __device__ __forceinline__ uint32_t smem_addr(const void* ptr) {
   return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
 }
 
+#if defined(TELA_HIP)
+// tela-amd: no PTX on HIP. Each wrapper keeps the NVIDIA fragment semantics through tela_hip/ptx_emu.h, and the
+// cp.async family is synchronous, so commit and wait are no-ops.
+__device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+  tela_hip::emu::mma_f32(d, a, b0, b1, false);
+}
+__device__ __forceinline__ void mma_m16n8k16_bf16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+  tela_hip::emu::mma_f32(d, a, b0, b1, true);
+}
+__device__ __forceinline__ void mma_m16n8k32_s8(int32_t (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+  tela_hip::emu::mma_s32(d, a, b0, b1, false, tela_hip::emu::DotI8<true>{});
+}
+__device__ __forceinline__ void mma_m16n8k32_s8_sat(int32_t (&d)[4], const uint32_t (&a)[4], uint32_t b0,
+                                                    uint32_t b1) {
+  tela_hip::emu::mma_s32(d, a, b0, b1, true, tela_hip::emu::DotI8<true>{});
+}
+__device__ __forceinline__ void ldmatrix_x2(uint32_t (&r)[2], uint32_t addr) { tela_hip::emu::ldsm<2>(r, addr); }
+__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], uint32_t addr) { tela_hip::emu::ldsm<4>(r, addr); }
+__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem_ptr) {
+  ldmatrix_x4(r, smem_addr(smem_ptr));
+}
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], uint32_t addr) {
+  tela_hip::emu::ldsm_t<4>(r, addr);
+}
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], const void* smem_ptr) {
+  ldmatrix_x4_trans(r, smem_addr(smem_ptr));
+}
+__device__ __forceinline__ void cp_async16(uint32_t smem_dst, const void* gmem_src, int src_bytes = 16) {
+  tela_hip::emu::cp16(smem_dst, gmem_src, src_bytes);
+}
+__device__ __forceinline__ void cp_async16(void* smem_dst, const void* gmem_src, int src_bytes = 16) {
+  cp_async16(smem_addr(smem_dst), gmem_src, src_bytes);
+}
+__device__ __forceinline__ void cp_async_commit() {}
+__device__ __forceinline__ uint32_t load_u32_partial(const void* gmem_src, int off, int src_bytes) {
+  const auto* s = static_cast<const uint8_t*>(gmem_src);
+  uint32_t w = 0u;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    if (off + i < src_bytes) w |= static_cast<uint32_t>(s[off + i]) << (i * 8);
+  }
+  return w;
+}
+__device__ __forceinline__ void cp_async4(uint32_t smem_dst, const void* gmem_src, int src_bytes = 4) {
+  uint32_t v = 0u;
+  if (src_bytes >= 4) v = *static_cast<const uint32_t*>(gmem_src);
+  else if (src_bytes > 0) v = load_u32_partial(gmem_src, 0, src_bytes);
+  *static_cast<uint32_t*>(tela_hip_shared_ptr(smem_dst)) = v;
+}
+__device__ __forceinline__ void cp_async8(uint32_t smem_dst, const void* gmem_src, int src_bytes = 8) {
+  uint2 v = make_uint2(0u, 0u);
+  if (src_bytes >= 8) v = *static_cast<const uint2*>(gmem_src);
+  else if (src_bytes > 0) v = make_uint2(load_u32_partial(gmem_src, 0, src_bytes), load_u32_partial(gmem_src, 4, src_bytes));
+  *static_cast<uint2*>(tela_hip_shared_ptr(smem_dst)) = v;
+}
+__device__ __forceinline__ void cp_async8(void* smem_dst, const void* gmem_src) {
+  *static_cast<uint2*>(smem_dst) = *static_cast<const uint2*>(gmem_src);
+}
+template <int k_groups>
+__device__ __forceinline__ void cp_async_wait() {}
+#else
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 800
 __device__ __forceinline__ uint32_t pack_f16x2_scaled(float2 f, float s) {
   const __half2 h = __floats2half2_rn(f.x * s, f.y * s);
@@ -246,6 +311,8 @@ __device__ __forceinline__ void cp_async_wait() {
   asm volatile("cp.async.wait_group %0;" :: "n"(k_groups) : "memory");
 #endif
 }
+
+#endif  // TELA_HIP
 
 // XOR with (row & 7) spreads 8 consecutive rows across distinct 16-byte SMEM banks for conflict-free ldmatrix.
 template <int k_chunks>

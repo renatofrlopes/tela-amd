@@ -3,6 +3,8 @@
 #include "studio_serve.h"  // tela-amd
 #include "studio_store.h"  // tela-amd
 
+#include "core/check.h"
+#include "core/fetch.h"
 #include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
@@ -16,6 +18,7 @@
 #include <csignal>
 #include <cstdio>
 #include <filesystem>
+#include <format>
 #include <locale>
 #include <memory>
 #include <mutex>
@@ -62,6 +65,21 @@ using serve_detail::since_ms;
 
 std::atomic<bool> g_stop{false};
 static_assert(std::atomic<bool>::is_always_lock_free);
+
+std::string strip_ansi_escapes(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (std::size_t i = 0; i < s.size();) {
+    if (s[i] == '\x1b' && i + 1 < s.size() && s[i + 1] == '[') {
+      i += 2;
+      while (i < s.size() && !(static_cast<unsigned char>(s[i]) >= '@' && static_cast<unsigned char>(s[i]) <= '~')) ++i;
+      if (i < s.size()) ++i;
+      continue;
+    }
+    out.push_back(s[i++]);
+  }
+  return out;
+}
 
 void handle_signal(int) { g_stop.store(true, std::memory_order_release); }
 
@@ -150,6 +168,7 @@ void relay_progress(void* raw, const tela_progress_event* ev) {
 }
 
 RenderResult execute_render(ServerState& st, const RenderSpec& job, const ProgressFn& on_progress) {
+  const fetch::ScopedOffline no_remote_fetch;
   const auto t0 = Clock::now();
   if (output_needs_ffmpeg(parse::path_from_utf8(job.out)))
     engine::require_media_tool("ffmpeg", "the served output " + job.out);
@@ -176,41 +195,50 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
   if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
   engine::VideoEncodeOptions encode = st.video_encode;
-  if (job.has_crf) encode.crf = job.video_encode.crf;
+  if (job.video_flags.has_crf) encode.crf = job.video_encode.crf;
   if (!job.video_encode.pix_fmt.empty()) encode.pix_fmt = job.video_encode.pix_fmt;
-  engine::validate_video_encode(encode);
+  if (job.video_flags.has_codec) encode.codec = job.video_encode.codec;
+  if (job.video_flags.has_preset) encode.preset = job.video_encode.preset;
+  try { engine::validate_video_encode(encode); }
+  catch (const std::exception& e) { throw BadRequest(e.what(), "video_preset"); }
 
-  const studio::Turn turn(st.render_mu, st.hub.get(), job.is_studio);  // tela-amd: render_mu, and whose turn
-  if (!st.engine) throw std::runtime_error("engine is not loaded");
-  const HeldRefresh after_render{st};  // tela-amd
-  studio::Hub* watcher = st.hub && st.hub->watching() ? st.hub.get() : nullptr;  // tela-amd
-  if (eff != st.last_options) {
-    const HeldRefresh after_set{st};    // tela-amd
-    const ReloadGuard reload(watcher);  // tela-amd
-    std::vector<std::string> reset_opts{"reset=on"};
-    reset_opts.insert(reset_opts.end(), eff.begin(), eff.end());
-    std::vector<const char*> ptrs;
-    for (const std::string& o : reset_opts) ptrs.push_back(o.c_str());
-    if (tela_set(st.engine, ptrs.data(), int(ptrs.size()))) { st.last_options.clear(); throw std::runtime_error(tela_error(st.engine)); }
-    st.last_options = eff;
+  OwnedOutput owned;
+  double fps = double(k_default_video_fps);
+  {
+    const studio::Turn turn(st.render_mu, st.hub.get(), job.is_studio);  // tela-amd: render_mu, and whose turn
+    if (!st.engine) throw std::runtime_error("engine is not loaded");
+    const HeldRefresh after_render{st};  // tela-amd
+    studio::Hub* watcher = st.hub && st.hub->watching() ? st.hub.get() : nullptr;  // tela-amd
+    if (eff != st.last_options) {
+      const HeldRefresh after_set{st};    // tela-amd
+      const ReloadGuard reload(watcher);  // tela-amd
+      std::vector<std::string> reset_opts{"reset=on"};
+      reset_opts.insert(reset_opts.end(), eff.begin(), eff.end());
+      std::vector<const char*> ptrs;
+      for (const std::string& o : reset_opts) ptrs.push_back(o.c_str());
+      if (tela_set(st.engine, ptrs.data(), int(ptrs.size()))) { st.last_options.clear(); throw std::runtime_error(tela_error(st.engine)); }
+      st.last_options = eff;
+    }
+
+    const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
+                                            job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
+                                            job.prompt_neg, job.cfg);
+    RelayCtx rctx{on_progress ? &on_progress : nullptr, 0, watcher, watcher ? &st.held : nullptr, st.engine, {}};
+    if (on_progress || watcher) tela_set_progress(st.engine, &relay_progress, &rctx);  // tela-amd: or a watching page
+    struct Detach { tela_engine* eng; ~Detach() { tela_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
+
+    tela_outputs out{};
+    if (tela_render(st.engine, &inputs, &out)) throw std::runtime_error(tela_error(st.engine));
+    if (st.hub) st.hub->peak(out.peak_bytes);  // tela-amd
+    tela_output_spec ospec{};
+    tela_get_output_spec(st.engine, &ospec);
+    if (ospec.fps > 0.f) fps = double(ospec.fps);
+    owned = copy_output(out);
   }
-
-  const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
-                                        job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
-                                        job.prompt_neg, job.cfg);
-  RelayCtx rctx{on_progress ? &on_progress : nullptr, 0, watcher, watcher ? &st.held : nullptr, st.engine, {}};
-  if (on_progress || watcher) tela_set_progress(st.engine, &relay_progress, &rctx);  // tela-amd: or a watching page
-  struct Detach { tela_engine* eng; ~Detach() { tela_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
-
-  tela_outputs out{};
-  if (tela_render(st.engine, &inputs, &out)) throw std::runtime_error(tela_error(st.engine));
-  if (st.hub) st.hub->peak(out.peak_bytes);  // tela-amd
-  tela_output_spec ospec{};
-  tela_get_output_spec(st.engine, &ospec);
   const auto io0 = Clock::now();
-  write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps));
-  double dit_ms = 0.0;
-  for (int i = 0; i < out.steps; ++i) dit_ms += out.step_ms[i];
+  write_output_media(owned.view(), job.out, encode, fps, {}, dub_source_video(eff), job.output_compression);
+  const tela_outputs& out = owned.meta;
+  const double dit_ms = out.sample_ms;
   return RenderResult{job.out, since_ms(t0), dit_ms, out.encode_ms, out.pack_ms, out.restore_ms, out.sample_ms,
                       out.decode_ms, since_ms(io0), out.is_cache_hit != 0, out.frame_count, out.width, out.height,
                       out.audio_samples, out.audio_rate};
@@ -270,6 +298,13 @@ void serve_detail::ServerCore::stop() noexcept {
   stopped = true;
   stop_cv.notify_all();
   draining.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> jlk(jobs_mu);
+    worker_stop = true;
+    queue.clear();
+  }
+  jobs_cv.notify_all();
+  events_cv.notify_all();
   if (backend.cancel) { try { backend.cancel(); } catch (...) {} }
   http.stop();
   if (listen_thread.joinable() && listen_thread.get_id() != std::this_thread::get_id()) listen_thread.join();
@@ -308,21 +343,45 @@ void HttpServer::run(const std::atomic<bool>* external_stop) {
   stop();
 }
 
+std::unique_ptr<ScopedLogSink> install_serve_log_sink(std::string_view log_format) {
+  if (log_format != "json") return nullptr;
+  return std::make_unique<ScopedLogSink>([](LogLevel level, std::string_view tag, std::string_view message) {
+    const char* lvl = level == LogLevel::warn ? "warn" : (level == LogLevel::notice ? "notice" : "info");
+    const std::string line =
+        nlohmann::json{{"ts", unix_now()}, {"level", lvl}, {"tag", tag}, {"msg", strip_ansi_escapes(message)}}
+            .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) +
+        "\n";
+    write_stderr_locked(line);
+  });
+}
+
 int serve(const ServeConfig& cfg) {
   g_stop.store(false, std::memory_order_release);
   std::signal(SIGINT, handle_signal);
   std::signal(SIGTERM, handle_signal);
   const auto start_tp = Clock::now();
+  const auto log_sink = install_serve_log_sink(cfg.log_format);
 
   ServerState st;
+  auto close_engine_now = [&] {
+    std::lock_guard<std::mutex> rlk(st.render_mu);
+    st.live_engine.store(nullptr, std::memory_order_release);
+    if (st.engine) {
+      tela_close(st.engine);
+      st.engine = nullptr;
+    }
+  };
+  const ScopeGuard close_engine{close_engine_now};
   st.device = cfg.device, st.video_encode = cfg.video_encode;
   partition_startup_options(cfg.engine_options, st.policy);
+  st.policy.global_options.emplace_back("preview=off");
   const std::string explicit_models = find_option_value(st.policy.global_options, "models");
   st.model_roots = parse::model_search_roots(explicit_models);
 
   cudaDeviceProp props{};
-  const std::string gpu_name =
-      (cudaGetDeviceProperties(&props, cfg.device) == cudaSuccess) ? parse::clean_gpu_name(props.name) : "CUDA GPU";
+  std::string gpu_name = "CUDA GPU";
+  if (cudaGetDeviceProperties(&props, cfg.device) == cudaSuccess) gpu_name = parse::clean_gpu_name(props.name);
+  else (void)cudaGetLastError();
   std::mutex meta_mu;
   std::string active_model = "tela";
   engine::ModelSpec startup_spec{};
@@ -337,6 +396,7 @@ int serve(const ServeConfig& cfg) {
   backend.max_image_artifacts = cfg.max_image_artifacts, backend.allow_local_paths = cfg.allow_local_paths;
   backend.allow_legacy_render = cfg.allow_legacy_render, backend.initially_ready = false;
   backend.preload_codecs = serves_preloaded_codecs(st.policy.global_options);
+  backend.strict_fastpath = serves_strict_fastpath(st.policy.global_options);
   backend.resolve_spec = [&](std::string_view model) -> std::optional<engine::ModelSpec> {
     std::string def_m; engine::ModelSpec def_s{};
     { std::lock_guard<std::mutex> lk(meta_mu); def_m = active_model; def_s = startup_spec; }
@@ -370,20 +430,19 @@ int serve(const ServeConfig& cfg) {
 
   HttpServer server(std::move(backend), cfg.host, cfg.port);
   server.start();
-  std::fprintf(stderr, "tela serve: listening on %s:%d gpu=%s (loading weights...)\n", server.host().c_str(), server.port(), gpu_name.c_str());
+  log("serve", std::format("listening on {}:{} gpu={} (loading weights...)", server.host(), server.port(), gpu_name));
   if (cfg.api_key.empty() && !auth::is_loopback_host(server.host())) {
-    std::fprintf(stderr,
-                 "tela serve: warning: listening on %s with no --api-key: anyone able to reach this port can submit renders\n",
-                 server.host().c_str());
+    warn("serve", std::format("listening on {} with no --api-key: anyone able to reach this port can submit renders",
+                              server.host()));
   } else if (!cfg.api_key.empty()) {
-    std::fprintf(stderr, "tela serve: API key required on /v1/* routes\n");
+    log("serve", "API key required on /v1/* routes");
   }
-  std::fflush(stderr);
 
   std::thread loader([&] {
     try {
       std::vector<std::string> open_options{"preload-codecs=on"};
       open_options.insert(open_options.end(), cfg.engine_options.begin(), cfg.engine_options.end());
+      open_options.emplace_back("preview=off");
       std::vector<const char*> ptrs;
       for (const std::string& o : open_options) ptrs.push_back(o.c_str());
       tela_engine* eng = tela_open(ptrs.data(), int(ptrs.size()));
@@ -421,11 +480,10 @@ int serve(const ServeConfig& cfg) {
       server.set_ready(true);
       const std::string preset = engine::resolved_preset_label(eng);
       if (preset.empty()) {
-        std::fprintf(stderr, "tela serve: ready model=%s ready_s=%.2f\n", loaded_name.c_str(),
-                     since_ms(start_tp) / 1000.0);
+        log("serve", std::format("ready model={} ready_s={:.2f}", loaded_name, since_ms(start_tp) / 1000.0));
       } else {
-        std::fprintf(stderr, "tela serve: ready model=%s preset=%s ready_s=%.2f\n", loaded_name.c_str(), preset.c_str(),
-                     since_ms(start_tp) / 1000.0);
+        log("serve", std::format("ready model={} preset={} ready_s={:.2f}", loaded_name, preset,
+                                 since_ms(start_tp) / 1000.0));
       }
       std::fflush(stderr);
       if (cfg.open_browser) open_browser(server.host(), server.port());  // tela-amd: the engine is loaded
@@ -434,13 +492,16 @@ int serve(const ServeConfig& cfg) {
       g_stop.store(true, std::memory_order_release);
     }
   });
+  const ScopeGuard join_loader{[&] {
+    g_stop.store(true, std::memory_order_release);
+    if (loader.joinable()) loader.join();
+  }};
 
   server.run(&g_stop);
   if (loader.joinable()) loader.join();
-  { std::lock_guard<std::mutex> rlk(st.render_mu); st.live_engine.store(nullptr, std::memory_order_release); if (st.engine) { tela_close(st.engine); st.engine = nullptr; } }
+  close_engine_now();
   if (load_error) std::rethrow_exception(load_error);
-  std::fprintf(stderr, "tela serve: shutdown complete (renders=%llu)\n", static_cast<unsigned long long>(server.renders()));
-  std::fflush(stderr);
+  log("serve", std::format("shutdown complete (renders={})", static_cast<unsigned long long>(server.renders())));
   return 0;
 }
 
@@ -451,7 +512,7 @@ ServeConfig parse_serve_args(const std::vector<std::string>& args, bool is_studi
   if (const std::string wd = os::env_var("TELA_WORK_DIR"); !wd.empty()) cfg.work_dir = wd;
   if (const std::string ls = os::env_var("TELA_LISTEN"); !ls.empty()) std::tie(cfg.host, cfg.port) = parse_listen_addr(ls);
 
-  bool has_crf = false;
+  VideoEncodeFlags video_flags;
   bool has_api_key = false;
   bool has_api_key_file = false;
   std::string raw_api_key;
@@ -475,10 +536,11 @@ ServeConfig parse_serve_args(const std::vector<std::string>& args, bool is_studi
     else if (key == "allow-local-paths") cfg.allow_local_paths = eq ? parse::toggle(key, *eq) : true;
     else if (key == "allow-legacy-render") cfg.allow_legacy_render = eq ? parse::toggle(key, *eq) : true;
     else if (key == "studio") has_studio = eq ? parse::toggle(key, *eq) : true;  // tela-amd
-    else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, has_crf)) push_engine_opt(cfg.engine_options, key, cur.opt(eq));
+    else if (key == "offline") fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
+    else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, video_flags)) push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
   cfg.api_key = auth::resolve_key(has_api_key, raw_api_key, has_api_key_file, api_key_file, os::env_var("TELA_API_KEY"));
-  resolve_video_encode(cfg.video_encode, has_crf);
+  resolve_video_encode(cfg.video_encode, video_flags);
   if (has_studio) enable_studio(cfg, is_studio_cmd);  // tela-amd: after the loop, so --listen order does not matter
   return cfg;
 }

@@ -117,6 +117,21 @@ void publish_residency_status(tela_engine& e) noexcept {
   e.cached_status = st;
 }
 
+struct CancelScope {
+  tela_engine& eng;
+  Pipeline* pipe;
+  CancelScope(tela_engine& e, Pipeline* p) noexcept : eng(e), pipe(p) {
+    eng.cancelled.store(false, std::memory_order_release);
+    if (pipe) pipe->set_cancel_flag(&eng.cancelled);
+  }
+  ~CancelScope() noexcept {
+    if (pipe) pipe->set_cancel_flag(nullptr);
+    eng.cancelled.store(false, std::memory_order_release);
+  }
+  CancelScope(const CancelScope&) = delete;
+  CancelScope& operator=(const CancelScope&) = delete;
+};
+
 void commit_engine_state(tela_engine& e, const Family* fam, std::unique_ptr<Pipeline> pipe, Options next,
                          const gpu::Profile& profile, const Family* up_fam, ModelSpec up_spec, Options up_opts,
                          std::uint64_t up_ckpt_bytes, bool standalone_up) {
@@ -157,6 +172,8 @@ Options make_upscaler_options(const Options& base, const fs::path& ckpt) {
   up_opts.has_explicit_spill_dir = base.has_explicit_spill_dir;
   up_opts.gpu_limit = base.gpu_limit;
   up_opts.has_explicit_gpu_limit = base.has_explicit_gpu_limit;
+  up_opts.is_strict_fastpath = base.is_strict_fastpath;
+  up_opts.has_explicit_strict_fastpath = base.has_explicit_strict_fastpath;
   up_opts.is_oneshot = true;
   up_opts.cuda_graph = base.cuda_graph;
   up_opts.upscaler = base.upscaler;
@@ -292,22 +309,13 @@ const Family* probe_family_or_throw(const fs::path& path) {
 fs::path resolve_quantize_input(const Options& opts) {
   const auto roots = parse::model_search_roots(opts.has_explicit_models ? opts.models : fs::path{});
   if (opts.checkpoint.empty()) return resolve_checkpoint(opts, nullptr);
-  if (!parse::is_bare_filename(opts.checkpoint)) return opts.checkpoint;
-  try {
-    return parse::resolve_model(opts.checkpoint, "diffusion_models", roots, "checkpoint");
-  } catch (...) {
-    return parse::resolve_model(opts.checkpoint, "text_encoders", roots, "checkpoint");
-  }
+  static constexpr std::string_view k_folders[2] = {"diffusion_models", "text_encoders"};
+  return parse::resolve_model(opts.checkpoint, k_folders, roots, "checkpoint");
 }
 
 }
 
 std::span<const Family> families() { return detail::builtin_families(); }
-
-const Family* probe_family(const Safetensors& ckpt) {
-  const auto probed = probe_all_families(ckpt, nullptr);
-  return probed ? probed->family : nullptr;
-}
 
 std::optional<ProbedModel> probe_model(const fs::path& path) {
   if (path.empty()) return std::nullopt;
@@ -326,7 +334,10 @@ const Family* probe_family_path(const fs::path& path) {
 
 fs::path resolve_upscaler_path(const fs::path& spec, std::span<const parse::ModelRoot> roots, bool emit_log) {
   if (spec.empty()) throw parse::ValidationError("upscaler: checkpoint is empty", "upscaler");
-  if (!parse::is_bare_filename(spec)) return spec;
+  if (fetch::is_url(parse::utf8_from_path(spec)))
+    return parse::resolve_model(spec, "diffusion_models", roots, "upscaler", true, emit_log);
+  if (!parse::is_bare_filename(spec))
+    return parse::resolve_model(spec, "diffusion_models", roots, "upscaler", true, emit_log);
   std::error_code ec;
   for (const char* folder : {"diffusion_models", "upscale_models"}) {
     for (const parse::ModelRoot& rt : roots) {
@@ -421,6 +432,7 @@ void set(tela_engine& e, const char* const* options, int count) {
     validate_control(next, primary_spec, true);
     validate_dials(next, primary_spec);
     validate_prompt_refs(next, primary_spec);
+    validate_spectral_trace(next, primary_spec);
     if (target->validate) target->validate(next);
   } else {
     try {
@@ -448,6 +460,7 @@ void set(tela_engine& e, const char* const* options, int count) {
     validate_control(next, primary_spec, true);
     validate_dials(next, primary_spec);
     validate_prompt_refs(next, primary_spec);
+    validate_spectral_trace(next, primary_spec);
     if (target->validate) target->validate(next);
     resolved_up = resolve_and_validate_upscaler(next, primary_spec);
   }
@@ -468,15 +481,13 @@ void set(tela_engine& e, const char* const* options, int count) {
       recreate_stream_on_device(e, next.device);
       e.options.device = next.device;
     }
-    e.pipeline->set_cancel_flag(&e.cancelled);
     try {
+      const CancelScope cancel_scope(e, e.pipeline.get());
       e.pipeline->configure(next, profile, e.stream, e.progress_fn, e.progress_ctx);
     } catch (...) {
-      e.pipeline->set_cancel_flag(nullptr);
       if (device_changed) e.is_ready = false;
       throw;
     }
-    e.pipeline->set_cancel_flag(nullptr);
     commit_engine_state(e, target, nullptr, std::move(next), profile, resolved_up.family, resolved_up.spec,
                         std::move(resolved_up.options), resolved_up.total_bytes, standalone_upscaler);
     ram_guard.commit();
@@ -508,18 +519,16 @@ void set(tela_engine& e, const char* const* options, int count) {
   }
 
   auto next_pipe = target->create();
-  next_pipe->set_cancel_flag(&e.cancelled);
   try {
+    const CancelScope cancel_scope(e, next_pipe.get());
     next_pipe->configure(next, profile, e.stream, e.progress_fn, e.progress_ctx);
   } catch (...) {
-    next_pipe->set_cancel_flag(nullptr);
     teardown_pipeline(next_pipe.get(), e.stream);
     e.pipeline.reset();
     e.family = nullptr;
     e.is_ready = false;
     throw;
   }
-  next_pipe->set_cancel_flag(nullptr);
   commit_engine_state(e, target, std::move(next_pipe), std::move(next), profile, resolved_up.family, resolved_up.spec,
                       std::move(resolved_up.options), resolved_up.total_bytes, standalone_upscaler);
   ram_guard.commit();
@@ -534,29 +543,24 @@ void render(tela_engine& e, const tela_inputs& in, tela_outputs& out) {
   if (e.upscaler_family && in.frames > 0) {
     validate_upscaler_dimensionality(in.frames, e.upscaler_spec);
   }
+  const CancelScope cancel_scope(e, e.pipeline.get());
   if (e.needs_reconfigure) {
-    e.pipeline->set_cancel_flag(&e.cancelled);
     e.pipeline->configure(e.options, e.profile, e.stream, e.progress_fn, e.progress_ctx);
-    e.pipeline->set_cancel_flag(nullptr);
     e.needs_reconfigure = false;
   }
-  perf::state().reset();
-  perf::state().gpu_limit = e.options.gpu_limit;
   gpu::DutyScope duty_scope(e.options.gpu_limit);
+  perf::StrictFastpathScope strict_scope(e.options.is_strict_fastpath,
+                                         e.options.has_explicit_strict_fastpath || e.options.is_strict_fastpath);
 
-  e.cancelled.store(false, std::memory_order_release);
-  e.pipeline->set_cancel_flag(&e.cancelled);
-  struct CancelReset {
-    tela_engine& eng;
-    ~CancelReset() noexcept {
-      if (eng.pipeline) eng.pipeline->set_cancel_flag(nullptr);
-      eng.cancelled.store(false, std::memory_order_release);
-    }
-  } cancel_reset{e};
-
-  RenderResult base = e.pipeline->render(in, e.stream, e.progress_fn, e.progress_ctx);
-  const RenderMeta base_meta = e.pipeline->meta();
-  const ModelSpec ms = e.pipeline->spec();
+  RenderResult base;
+  RenderMeta base_meta;
+  ModelSpec ms;
+  {
+    perf::RunScope perf_stage1;
+    base = e.pipeline->render(in, e.stream, e.progress_fn, e.progress_ctx);
+    base_meta = e.pipeline->meta();
+    ms = e.pipeline->spec();
+  }
   if (ms.is_upscaler) {
     if (base.audio.empty() && in.audio && in.audio_samples > 0 && in.audio_channels == 2 && in.audio_rate > 0) {
       base.audio.assign(in.audio, in.audio + std::size_t(in.audio_samples) * 2);
@@ -631,40 +635,42 @@ void render(tela_engine& e, const tela_inputs& in, tela_outputs& out) {
 
     if (e.cancelled.load(std::memory_order_acquire)) throw std::runtime_error("cancelled");
 
-    perf::state().reset();
-    perf::state().gpu_limit = e.options.gpu_limit;
-    if (xfer.spilled_frames.bytes > 0) {
-      perf::state().note("upscaler_stage_spilled", "StageTransfer frames spilled to disk to stay under host RAM cap");
+    RenderResult hr;
+    {
+      perf::RunScope perf_stage2;
+      if (xfer.spilled_frames.bytes > 0) {
+        perf::state().note("upscaler_stage_spilled", "StageTransfer frames spilled to disk to stay under host RAM cap");
+      }
+
+      auto up = e.upscaler_family->create();
+      up->set_cancel_flag(&e.cancelled);
+      ScopeGuard up_guard([&] {
+        gpu::NothrowDeviceGuard dg(dev);
+        up->set_cancel_flag(nullptr);
+        up->release_vram(e.stream);
+        gpu::drain_teardown(e.stream);
+      });
+      up->configure(e.upscaler_options, e.profile, e.stream, e.progress_fn, e.progress_ctx);
+
+      xfer.materialize_frames();
+      tela_inputs up_in{};
+      up_in.width = 0;
+      up_in.height = 0;
+      up_in.seed = in.seed;
+      if (xfer.frame_count <= 1) {
+        up_in.sheet = xfer.frames.data();
+        up_in.sheet_width = xfer.width;
+        up_in.sheet_height = xfer.height;
+      } else {
+        up_in.guide = xfer.frames.data();
+        up_in.guide_frames = xfer.frame_count;
+        up_in.guide_width = xfer.width;
+        up_in.guide_height = xfer.height;
+        up_in.guide_fps = xfer.fps;
+      }
+
+      hr = up->render(up_in, e.stream, e.progress_fn, e.progress_ctx);
     }
-
-    auto up = e.upscaler_family->create();
-    up->set_cancel_flag(&e.cancelled);
-    ScopeGuard up_guard([&] {
-      gpu::NothrowDeviceGuard dg(dev);
-      up->set_cancel_flag(nullptr);
-      up->release_vram(e.stream);
-      gpu::drain_teardown(e.stream);
-    });
-    up->configure(e.upscaler_options, e.profile, e.stream, e.progress_fn, e.progress_ctx);
-
-    xfer.materialize_frames();
-    tela_inputs up_in{};
-    up_in.width = 0;
-    up_in.height = 0;
-    up_in.seed = in.seed;
-    if (xfer.frame_count <= 1) {
-      up_in.sheet = xfer.frames.data();
-      up_in.sheet_width = xfer.width;
-      up_in.sheet_height = xfer.height;
-    } else {
-      up_in.guide = xfer.frames.data();
-      up_in.guide_frames = xfer.frame_count;
-      up_in.guide_width = xfer.width;
-      up_in.guide_height = xfer.height;
-      up_in.guide_fps = xfer.fps;
-    }
-
-    RenderResult hr = up->render(up_in, e.stream, e.progress_fn, e.progress_ctx);
     hr.audio = std::move(xfer.audio);
     hr.audio_rate = xfer.audio_rate;
     if (hr.fps <= 0.f) hr.fps = xfer.fps;

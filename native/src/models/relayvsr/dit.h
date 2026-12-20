@@ -136,7 +136,7 @@ class RelayDit {
   void load(std::shared_ptr<const Safetensors> st_owner, const ArchConfig& arch, linear::Format target_format,
             std::size_t vram_budget_bytes, const std::filesystem::path& spill_dir, cudaStream_t stream);
   void rebudget(std::size_t vram_budget_bytes, cudaStream_t stream);
-  void free_vram(cudaStream_t stream);
+  bool free_vram(cudaStream_t stream);
   void release_vram() noexcept;
 
   bool is_loaded() const noexcept { return loaded_; }
@@ -161,6 +161,7 @@ class RelayDit {
 
  private:
   void ensure_restored(cudaStream_t stream);
+  void ensure_scratch(std::size_t bytes);
   void ensure_rope(int k_frames, int hp, int wp, cudaStream_t stream);
   void ensure_kv_cache(int hp, int wp, bool needed);
   void stage_all_resident_mods(cudaStream_t stream);
@@ -177,6 +178,7 @@ class RelayDit {
   const std::atomic<bool>* cancel_flag_ = nullptr;
   ArchConfig arch_{};
   bool loaded_ = false;
+  bool parked_ = false;
   std::uint64_t weights_hash_ = 0;
 
   Arena fixed_arena_;
@@ -198,6 +200,8 @@ class RelayDit {
   float* head_scale_dev_ = nullptr;
   norm::Range* range_dev_ = nullptr;
   bool context_ready_ = false;
+  bool host_pin_degraded_ = false;
+  bool single_ring_slot_ = false;
 
   int rope_k_ = 0, rope_hp_ = 0, rope_wp_ = 0;
   Arena rope_arena_;
@@ -208,6 +212,7 @@ class RelayDit {
   int kv_hp_ = 0, kv_wp_ = 0;
 
   Arena scratch_;
+  model::PinnedStepStage step_stage_;
   model::GraphCache<GraphKey, std::monostate, 4, WarmShapeKey, 16> graph_cache_;
 };
 

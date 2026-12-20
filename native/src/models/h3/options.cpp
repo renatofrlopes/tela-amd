@@ -1,5 +1,7 @@
 #include "models/h3/options.h"
 
+#include "core/fetch.h"
+#include "core/log.h"
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "engine/inpaint.h"
@@ -7,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <format>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -59,6 +62,149 @@ std::vector<float> parse_knots(std::string_view key, std::string_view value) {
   return out;
 }
 
+void apply_guidance(model::GuidanceConfig& dst, std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim(value));
+  if (low.empty())
+    fail(key, value, "wanted off, linear, zero-star[:zero-init], apg[:eta[:norm_thresh[:momentum]]], tcfg, or norm=<f>[:pre|:post]");
+  model::GuidanceConfig parsed;
+  const std::vector<std::string_view> tokens = split(low, ',');
+  bool has_mode = false, has_tcfg = false, has_norm = false;
+  for (const std::string_view raw_tok : tokens) {
+    const std::string_view tok = trim(raw_tok);
+    if (tok.empty()) fail(key, value, "empty stage token");
+    if (tok == "off" || tok == "none") {
+      if (tokens.size() > 1) fail(key, value, "'off' cannot be combined with other stages");
+      break;
+    }
+    if (tok == "tcfg") {
+      if (has_tcfg) fail(key, value, "duplicate 'tcfg' stage");
+      parsed.tcfg = true;
+      has_tcfg = true;
+    } else if (tok.starts_with("norm=")) {
+      if (has_norm) fail(key, value, "duplicate 'norm' stage");
+      const std::vector<std::string_view> parts = split(tok.substr(5), ':');
+      if (parts.empty() || parts.size() > 2 || parts[0].empty()) fail(key, value, "wanted norm=<strength>[:pre|:post]");
+      const float s = number<float>(key, value, parts[0]);
+      if (!(s >= 0.f)) fail(key, value, "norm strength must be >= 0");
+      if (parts.size() == 2) {
+        if (parts[1] == "pre") parsed.cfg_norm_pre = true;
+        else if (parts[1] != "post") fail(key, value, "norm modifier must be :pre or :post");
+      }
+      parsed.cfg_norm_strength = s;
+      has_norm = true;
+    } else {
+      const std::vector<std::string_view> parts = split(tok, ':');
+      if (parts[0] == "linear") {
+        if (has_mode) fail(key, value, "duplicate CFG combine mode");
+        if (parts.size() > 1) fail(key, value, "linear takes no modifiers");
+        parsed.mode = model::CfgMode::linear;
+        has_mode = true;
+      } else if (parts[0] == "zero-star" || parts[0] == "zero_star") {
+        if (has_mode) fail(key, value, "duplicate CFG combine mode");
+        if (parts.size() > 2) fail(key, value, "too many modifiers for zero-star");
+        if (parts.size() == 2 && parts[1] != "zero-init" && parts[1] != "zero_init")
+          fail(key, value, "unknown zero-star modifier (wanted :zero-init)");
+        parsed.mode = model::CfgMode::zero_star;
+        parsed.zero_star_init_zero = parts.size() == 2;
+        has_mode = true;
+      } else if (parts[0] == "apg") {
+        if (has_mode) fail(key, value, "duplicate CFG combine mode");
+        if (parts.size() > 4) fail(key, value, "wanted apg[:eta[:norm_thresh[:momentum]]]");
+        parsed.mode = model::CfgMode::apg;
+        parsed.apg_eta = parts.size() >= 2 ? number<float>(key, value, parts[1]) : 1.f;
+        parsed.apg_norm_threshold = parts.size() >= 3 ? number<float>(key, value, parts[2]) : 5.f;
+        parsed.apg_momentum = parts.size() >= 4 ? number<float>(key, value, parts[3]) : 0.f;
+        if (parsed.apg_norm_threshold < 0.f) fail(key, value, "apg norm_threshold must be >= 0");
+        has_mode = true;
+      } else {
+        fail(key, value, "unknown stage '" + std::string(tok) + "'");
+      }
+    }
+  }
+  dst.mode = parsed.mode;
+  dst.zero_star_init_zero = parsed.zero_star_init_zero;
+  dst.apg_eta = parsed.apg_eta;
+  dst.apg_norm_threshold = parsed.apg_norm_threshold;
+  dst.apg_momentum = parsed.apg_momentum;
+  dst.tcfg = parsed.tcfg;
+  dst.cfg_norm_strength = parsed.cfg_norm_strength;
+  dst.cfg_norm_pre = parsed.cfg_norm_pre;
+}
+
+std::uint64_t parse_slg_blocks(std::string_view key, std::string_view value, std::string_view blocks_sv) {
+  if (blocks_sv.empty()) fail(key, value, "missing block indices before ':'");
+  if (blocks_sv == "off" || blocks_sv == "none") fail(key, value, "'off' takes no modifiers");
+  std::uint64_t mask = 0;
+  for (const std::string_view raw_tok : split(blocks_sv, ',')) {
+    const std::string_view tok = trim(raw_tok);
+    if (tok.empty()) fail(key, value, "empty block index");
+    const std::size_t dots = tok.find("..");
+    int lo = 0, hi = 0;
+    if (dots == std::string_view::npos) {
+      lo = hi = number<int>(key, value, tok);
+    } else {
+      if (tok.find("..", dots + 2) != std::string_view::npos) fail(key, value, "invalid block range");
+      lo = number<int>(key, value, trim(tok.substr(0, dots)));
+      hi = number<int>(key, value, trim(tok.substr(dots + 2)));
+      if (lo > hi) fail(key, value, "block range must satisfy start <= end");
+    }
+    if (lo < 0 || hi >= block_count)
+      fail(key, value, "block index must be in [0, " + std::to_string(block_count - 1) + "]");
+    for (int b = lo; b <= hi; ++b) mask |= (std::uint64_t(1) << b);
+  }
+  return mask;
+}
+
+void apply_slg(model::GuidanceConfig& dst, std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim(value));
+  if (low.empty()) fail(key, value, "wanted off or <blocks>[:scale=<f>][:range=<a..b>][:rescale=<0..1>]");
+  model::GuidanceConfig parsed;
+  if (low != "off" && low != "none") {
+    const std::vector<std::string_view> parts = split(low, ':');
+    parsed.slg_block_mask = parse_slg_blocks(key, value, trim(parts[0]));
+    parsed.slg_scale = 3.f;
+    bool has_scale = false, has_range = false, has_rescale = false;
+    for (std::size_t i = 1; i < parts.size(); ++i) {
+      const std::string_view mod = trim(parts[i]);
+      const std::size_t eq = mod.find('=');
+      if (mod.empty() || eq == std::string_view::npos || eq == 0 || eq + 1 == mod.size())
+        fail(key, value, "wanted key=value modifier (scale, range, rescale)");
+      const std::string_view mk = trim(mod.substr(0, eq)), mv = trim(mod.substr(eq + 1));
+      if (mk == "scale") {
+        if (has_scale) fail(key, value, "duplicate 'scale' modifier");
+        const float s = number<float>(key, value, mv);
+        if (!(s >= 0.f)) fail(key, value, "scale must be >= 0");
+        parsed.slg_scale = s;
+        has_scale = true;
+      } else if (mk == "range") {
+        if (has_range) fail(key, value, "duplicate 'range' modifier");
+        const std::size_t sep = mv.find("..");
+        if (sep == std::string_view::npos || mv.find("..", sep + 2) != std::string_view::npos)
+          fail(key, value, "range must be <start>..<end> in [0, 1]");
+        const float a = number<float>(key, value, trim(mv.substr(0, sep)));
+        const float b = number<float>(key, value, trim(mv.substr(sep + 2)));
+        if (!(a >= 0.f && b <= 1.f && a <= b)) fail(key, value, "range must satisfy 0 <= start <= end <= 1");
+        parsed.slg_start = a;
+        parsed.slg_end = b;
+        has_range = true;
+      } else if (mk == "rescale") {
+        if (has_rescale) fail(key, value, "duplicate 'rescale' modifier");
+        const float r = number<float>(key, value, mv);
+        if (!(r >= 0.f && r <= 1.f)) fail(key, value, "rescale must be in [0, 1]");
+        parsed.slg_rescale = r;
+        has_rescale = true;
+      } else {
+        fail(key, value, "unknown slg modifier '" + std::string(mk) + "' (wanted scale, range, rescale)");
+      }
+    }
+  }
+  dst.slg_block_mask = parsed.slg_block_mask;
+  dst.slg_scale = parsed.slg_scale;
+  dst.slg_start = parsed.slg_start;
+  dst.slg_end = parsed.slg_end;
+  dst.slg_rescale = parsed.slg_rescale;
+}
+
 void apply_sampler(Options& options, std::string_view key, std::string_view value, const ParseState& state) {
   const std::string low = ascii_lower(value);
   const Sampler val = named(key, value, sampler_names, low);
@@ -78,8 +224,9 @@ void apply_text_quant(Options& options, std::string_view raw_value, std::string_
   static constexpr TextQuantSpec k_specs[] = {
       {"auto", text_encoder::WeightPrecision::int8, k_text_int8_file, false},
       {"int8", text_encoder::WeightPrecision::int8, k_text_int8_file, true},
-      {"int4", text_encoder::WeightPrecision::int4, k_text_int8_file, true},
+      {"int4", text_encoder::WeightPrecision::w4a8, k_text_w4a8_file, true},
       {"w4a8", text_encoder::WeightPrecision::w4a8, k_text_w4a8_file, true},
+      {"w4a16", text_encoder::WeightPrecision::int4, k_text_int8_file, true},
       {"nvfp4", text_encoder::WeightPrecision::nvfp4, k_text_nvfp4_file, true},
       {"nvfp4a8", text_encoder::WeightPrecision::nvfp4a8, k_text_nvfp4_file, true},
       {"bf16", text_encoder::WeightPrecision::bf16, k_text_bf16_file, true},
@@ -91,7 +238,7 @@ void apply_text_quant(Options& options, std::string_view raw_value, std::string_
     if (!options.has_explicit_text_encoder) options.text_encoder = sp.default_file;
     return;
   }
-  fail("quant", raw_value, "text must be one of auto int8 int4 w4a8 nvfp4 nvfp4a8 bf16");
+  fail("quant", raw_value, "text must be one of auto int8 int4 w4a8 w4a16 nvfp4 nvfp4a8 bf16");
 }
 
 void apply_h3_quant(Options& options, std::string_view value) {
@@ -108,9 +255,13 @@ void apply_h3_quant(Options& options, std::string_view value) {
         {"int8", vae::DecodePrecision::int8},
         {"int8:bf16", vae::DecodePrecision::int8_bf16},
         {"int4", vae::DecodePrecision::int4},
+        {"fp16", vae::DecodePrecision::fp16},
     };
     options.vae_decode_precision = named("quant", value, k_dec, type);
-    if (!options.has_explicit_video_vae_decode) options.video_vae_decode = k_vae_int8_file;
+    options.has_explicit_vae_decode_precision = true;
+    if (!options.has_explicit_video_vae_decode)
+      options.video_vae_decode =
+          (options.vae_decode_precision == vae::DecodePrecision::fp16) ? k_vae_fp16_file : k_vae_int8_file;
   } else if (part == "text") {
     apply_text_quant(options, value, type);
   } else {
@@ -187,8 +338,7 @@ void apply_ref_lora(Options& options, std::string_view key, std::string_view val
     options.codec_opsd.lora.clear();
     return;
   }
-  const std::size_t sep = value.find_last_of("/\\");
-  const std::size_t base_start = (sep == std::string_view::npos) ? 0 : sep + 1;
+  const std::size_t base_start = parse::path_modifier_start(value);
   const std::vector<std::string_view> tail = split(value.substr(base_start), ':');
   if (tail[0].empty() || tail.size() != 3 || ascii_lower(tail[2]) != "ref")
     fail(key, value, "wanted file[:strength[:fold|branch|ref]]");
@@ -239,7 +389,9 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
   } else if (key == "video-vae-decode") {
     set_path(options.video_vae_decode, key, value);
     options.has_explicit_video_vae_decode = true;
-    if (options.vae_decode_precision == vae::DecodePrecision::int4)
+    options.has_explicit_vae_decode_precision = false;
+    if (options.vae_decode_precision == vae::DecodePrecision::int4 ||
+        options.vae_decode_precision == vae::DecodePrecision::fp16)
       options.vae_decode_precision = vae::DecodePrecision::int8;
   } else if (key == "image-vae") {
     const std::string low = ascii_lower(value);
@@ -263,6 +415,9 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.pack.resume_step = parse_nonneg_int(key, value);
   } else if (key == "plato-key") {
     set_opt_path(options.plato_key, key, value);
+  } else if (key == "refiner-residency") {
+    static constexpr std::pair<std::string_view, bool> k_residency[] = {{"auto", false}, {"host", true}};
+    options.force_host_refiner = named(key, value, k_residency, ascii_lower(value));
   } else if (key == "window-frames") {
     options.window_frames = parse_nonneg_int(key, value);
   } else if (key == "window-overlap") {
@@ -299,6 +454,52 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     set_opt_path(options.first_frame, key, value);
   } else if (key == "last-frame") {
     set_opt_path(options.last_frame, key, value);
+  } else if (key == "extend") {
+    const std::string low_full = ascii_lower(trim(value));
+    if (low_full == "none" || low_full == "off") {
+      options.guide_clips.clear();
+    } else {
+      const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
+      if (tokens.empty() || tokens[0].empty())
+        fail(key, value, "wanted <path>[:<frames>][:at=<idx>][:no-audio][:soft]");
+      engine::GuideClipSpec spec;
+      spec.path = parse::path_from_utf8(tokens[0]);
+      bool seen_audio = false, seen_soft = false, seen_frames = false, seen_at = false;
+      for (std::size_t ti = 1; ti < tokens.size(); ++ti) {
+        const std::string_view tok = tokens[ti];
+        if (tok.empty()) fail(key, value, "empty modifier after ':'");
+        const std::string low_tok = ascii_lower(tok);
+        if (low_tok == "audio") {
+          if (seen_audio) fail(key, value, "duplicate audio modifier");
+          seen_audio = true;
+          spec.include_audio = true;
+        } else if (low_tok == "no-audio" || low_tok == "no_audio") {
+          if (seen_audio) fail(key, value, "duplicate audio modifier");
+          seen_audio = true;
+          spec.include_audio = false;
+        } else if (low_tok == "soft") {
+          if (seen_soft) fail(key, value, "duplicate :soft modifier");
+          seen_soft = true;
+          spec.mode = engine::AnchorMode::cond;
+        } else if (low_tok.starts_with("at=")) {
+          if (seen_at) fail(key, value, "duplicate :at=<idx> modifier");
+          seen_at = true;
+          spec.frame_index = number<int>(key, value, tok.substr(3));
+        } else {
+          int f = 0;
+          const char* end = tok.data() + tok.size();
+          const auto [stop, ec] = std::from_chars(tok.data(), end, f);
+          if (ec != std::errc{} || stop != end)
+            fail(key, value,
+                 "unknown modifier '" + std::string(tok) + "' (expected :<frames>, :at=<idx>, :no-audio, or :soft)");
+          if (seen_frames) fail(key, value, "duplicate frames modifier");
+          if (f <= 0) fail(key, value, "frames must be positive");
+          spec.max_frames = f;
+          seen_frames = true;
+        }
+      }
+      options.guide_clips.push_back(std::move(spec));
+    }
   } else if (key == "ref-vlm-drop") {
     options.codec_opsd.is_vlm_drop = toggle(key, value);
   } else if (key == "remake") {
@@ -333,14 +534,22 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     if (!(d > 0.f && d <= 1.f)) fail(key, value, "must be in (0, 1]");
     options.pack.denoise = d;
   } else if (key == "diff-diffusion") {
-    static constexpr std::pair<std::string_view, engine::DiffDiffusion> k_diff[] = {
-        {"auto", engine::DiffDiffusion::auto_}, {"on", engine::DiffDiffusion::on}, {"1", engine::DiffDiffusion::on},
-        {"true", engine::DiffDiffusion::on}, {"off", engine::DiffDiffusion::off}, {"0", engine::DiffDiffusion::off},
-        {"false", engine::DiffDiffusion::off},
-    };
-    options.pack.diff_diffusion = named(key, value, k_diff, ascii_lower(value));
+    options.pack.diff_diffusion = engine::inpaint::parse_diff_diffusion(key, value);
   } else if (key == "facefix") {
     options.pack.is_facefix = toggle(key, value);
+  } else if (key == "dub") {
+    set_opt_path(options.dub, key, value);
+    options.pack.is_lock_video = !options.dub.empty();
+  } else if (key == "guidance") {
+    apply_guidance(options.pack.guidance, key, value);
+  } else if (key == "slg") {
+    apply_slg(options.pack.guidance, key, value);
+  } else if (key == "av-lambda") {
+    const float lam = number<float>(key, value, value);
+    if (!(std::isfinite(lam) && lam >= 0.f)) fail(key, value, "must be a finite number >= 0");
+    options.av_lambda = lam;
+  } else if (key == "keep-int8-blocks") {
+    options.keep_int8_blocks_mask = parse_keep_int8_blocks(value, block_count);
   } else if (plan::set(options.attention, key, value, block_count)) {
     return true;
   } else {
@@ -412,6 +621,7 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
       if (!state.in_auto_preset) options.has_explicit_knots = true;
     } else if (norm == "megapixels") {
       options.pack.megapixels = options.megapixels;
+      options.pack.has_explicit_megapixels = options.has_explicit_megapixels;
     } else if (norm == "prompt-refs") {
       options.pack.prompt_refs = options.prompt_refs;
     }
@@ -451,6 +661,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"ref-mask", K::media_input, H::upload_only},
       {"first-frame", K::media_input, H::upload_only, R::first_frame},
       {"last-frame", K::media_input, H::upload_only, R::last_frame},
+      {"extend", K::media_input, H::upload_only, R::none, nullptr, true},
       {"ref-vlm-drop", K::flag, H::allow},
       {"remake", K::flag, H::allow},
       {"pins", K::text, H::allow},
@@ -460,6 +671,11 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"denoise", K::number, H::allow},
       {"diff-diffusion", K::text, H::allow},
       {"facefix", K::flag, H::allow},
+      {"dub", K::media_input, H::upload_only},
+      {"guidance", K::text, H::allow},
+      {"slg", K::text, H::allow},
+      {"av-lambda", K::number, H::deny},
+      {"keep-int8-blocks", K::text, H::deny},
       {"spark", K::flag, H::allow},
       {"spark-warmup", K::number, H::allow},
       {"spark-min-rows", K::integer, H::allow},
@@ -469,6 +685,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"step-cache", K::text, H::allow},
       {"step-cache-thresh", K::number, H::allow},
       {"step-cache-alpha", K::number, H::allow},
+      {"refiner-residency", K::text, H::deny},
       {"qkv-chunk", K::text, H::deny},
       {"swiglu-quant", K::flag, H::allow},
       {"reuse-schedule", K::text, H::allow},
@@ -482,13 +699,15 @@ std::span<const engine::OptionDef> option_defs() noexcept {
 
 LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_view value) {
   if (value.empty())
-    fail(key, value, "wanted <name|path|off>[:<S1>+<S2>][:split=<sigma>][:size=<WxH>|x<scale>][:denoise=<d>]");
+    fail(key, value,
+         "wanted <name|path|off>[:<S1>+<S2>][:split=<sigma>][:size=<WxH>|x<scale>][:denoise=<d>][:steps=<1|2>]");
   const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
   if (tokens.empty() || tokens[0].empty()) fail(key, value, "missing latent upscaler checkpoint before ':'");
 
   LatentUpscalerSpec spec;
   spec.checkpoint = parse::path_from_utf8(tokens[0]);
   bool has_split_steps = false, has_split_sigma = false, has_denoise = false, has_scale = false, has_size = false;
+  bool has_steps = false;
 
   for (std::size_t i = 1; i < tokens.size(); ++i) {
     const std::string_view tok = tokens[i];
@@ -516,7 +735,7 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       }
       fail(key, value,
            "unknown modifier '" + std::string(tok) +
-               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, or :denoise=<d>)");
+               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, or :steps=<1|2>)");
     }
     if (eq == 0 || eq + 1 == tok.size())
       fail(key, value, "modifier '" + std::string(tok) + "' must have non-empty key and value");
@@ -535,6 +754,13 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       if (!(d > 0.f && d <= 1.f)) fail(key, value, "denoise must be in (0, 1]");
       spec.denoise = d;
       has_denoise = true;
+    } else if (mk == "steps") {
+      if (has_steps) fail(key, value, "duplicate steps modifier");
+      const int st = number<int>(key, value, mv);
+      if (st != 1 && st != 2) fail(key, value, "steps must be 1 or 2");
+      spec.refvsr_steps = st;
+      spec.has_explicit_steps = true;
+      has_steps = true;
     } else if (mk == "size") {
       if (has_size || has_scale) fail(key, value, "cannot specify multiple scale/size modifiers");
       const std::size_t x = mv.find_first_of("xX");
@@ -548,10 +774,11 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       spec.height = h;
       has_size = true;
     } else {
-      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, or size)");
+      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, steps, or size)");
     }
   }
   if (has_split_steps && has_denoise) fail(key, value, "cannot combine :<S1>+<S2> with :denoise=<d>");
+  if (has_split_steps && has_steps) fail(key, value, "cannot combine :<S1>+<S2> with :steps=<1|2>");
   if (has_split_sigma && !has_split_steps) fail(key, value, ":split=<sigma> requires :<S1>+<S2>");
   if (has_split_steps) spec.mode = LatentUpscaleMode::split;
   else if (has_denoise) spec.mode = LatentUpscaleMode::refine;
@@ -610,13 +837,17 @@ std::filesystem::path find_default_text_encoder(std::span<const parse::ModelRoot
 }
 
 text_encoder::WeightPrecision resolve_text_precision(const Options& options, bool has_fp4) {
-  if (options.has_explicit_text_precision) return options.text_precision;
   std::error_code ec;
   if (!options.text_encoder.empty() && std::filesystem::exists(options.text_encoder, ec) && !ec) {
     std::optional<Safetensors> st;
     try {
       st.emplace(options.text_encoder);
     } catch (const std::exception&) {
+      return options.text_precision;
+    }
+    if (options.has_explicit_text_precision) {
+      if (!text_encoder::is_nvfp4_precision(options.text_precision) && text_encoder::is_w4a8_checkpoint(*st))
+        return text_encoder::WeightPrecision::w4a8;
       return options.text_precision;
     }
     if (text_encoder::is_nvfp4_checkpoint(*st)) {
@@ -629,23 +860,95 @@ text_encoder::WeightPrecision resolve_text_precision(const Options& options, boo
   return options.text_precision;
 }
 
+void resolve_text_encoder(Options& opts, std::span<const parse::ModelRoot> roots, bool has_fp4, bool emit_log) {
+  namespace fs = std::filesystem;
+  if (!opts.has_explicit_text_encoder) {
+    if (!opts.has_explicit_text_precision) {
+      opts.text_encoder = find_default_text_encoder(roots, has_fp4);
+    } else if (text_encoder::is_nvfp4_precision(opts.text_precision)) {
+      std::error_code ec;
+      if (!fs::is_regular_file(parse::resolve_model(opts.text_encoder, "text_encoders", roots, "text_encoder", false, false),
+                               ec)) {
+        const fs::path awq = parse::resolve_model(k_text_nvfp4_awq_file, "text_encoders", roots, "text_encoder", false, false);
+        if (fs::is_regular_file(awq, ec)) opts.text_encoder = awq;
+      }
+    }
+  }
+  opts.text_encoder = parse::resolve_model(opts.text_encoder, "text_encoders", roots, "text_encoder", false, emit_log);
+  opts.text_precision = resolve_text_precision(opts, has_fp4);
+}
+
 std::filesystem::path find_default_image_vae(std::span<const parse::ModelRoot> roots) {
   static constexpr std::string_view k_order[2] = {k_ostris_image_vae_file, k_minimax_image_vae_file};
   return parse::find_first_file(roots, "vae", k_order);
 }
 
-void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae, bool emit_log) {
+std::filesystem::path find_default_preview_tae(std::span<const parse::ModelRoot> roots) {
+  static constexpr std::string_view k_folders[2] = {"vae_approx", "vae"};
+  static constexpr std::string_view k_order[2] = {k_taeh3_int8_file, k_taeh3_file};
+  return parse::find_first_file(roots, k_folders, k_order);
+}
+
+std::filesystem::path resolve_preview_vae(const engine::PreviewVaeSpec& spec, std::span<const parse::ModelRoot> roots,
+                                          bool allow_download, bool emit_log) {
+  namespace fs = std::filesystem;
+  switch (spec.mode) {
+    case engine::PreviewVaeMode::off: return {};
+    case engine::PreviewVaeMode::auto_: return find_default_preview_tae(roots);
+    case engine::PreviewVaeMode::required: {
+      if (const fs::path hit = find_default_preview_tae(roots); !hit.empty()) return hit;
+      if (!allow_download) return {};
+      if (fetch::is_offline())
+        throw engine::ValidationError(
+            "preview=vae: TAEH3 not found in vae_approx/ or vae/ and remote downloads are disabled (--offline / "
+            "TELA_OFFLINE=1); download taeh3_decoder_int8.safetensors to $TELA_MODELS/vae_approx/ or use --preview linear",
+            "preview");
+      try {
+        return fetch::resolve_url(k_taeh3_url, "vae_approx", roots, "preview_vae", emit_log);
+      } catch (const std::exception& err) {
+        throw std::runtime_error(std::format(
+            "preview=vae: failed to download taeh3_decoder_int8.safetensors ({}); place it in "
+            "$TELA_MODELS/vae_approx/ or use --preview linear",
+            err.what()));
+      }
+    }
+    case engine::PreviewVaeMode::explicit_path: {
+      const std::string raw = parse::utf8_from_path(spec.path);
+      if (fetch::is_url(raw)) {
+        if (!allow_download) return {};
+        return fetch::resolve_url(raw, "vae_approx", roots, "preview_vae", emit_log);
+      }
+      static constexpr std::string_view k_folders[2] = {"vae_approx", "vae"};
+      return parse::resolve_model(spec.path, k_folders, roots, "preview_vae", true, emit_log);
+    }
+  }
+  return {};
+}
+
+void resolve_vae_paths(Options& opts, std::span<const parse::ModelRoot> roots, bool include_image_vae, bool emit_log,
+                       bool allow_preview_download) {
   namespace fs = std::filesystem;
   opts.video_vae = parse::resolve_model(opts.video_vae, "vae", roots, "video_vae", false, emit_log);
   opts.video_vae_decode = parse::resolve_model(opts.video_vae_decode, "vae", roots, "video_vae_decode", false, emit_log);
   if (!opts.has_explicit_video_vae && !fs::exists(opts.video_vae) && fs::exists(opts.video_vae_decode))
     opts.video_vae = opts.video_vae_decode;
+  std::error_code dec_ec;
+  if (!opts.has_explicit_vae_decode_precision && fs::is_regular_file(opts.video_vae_decode, dec_ec) && !dec_ec) {
+    try {
+      if (vae::Decoder::is_float_checkpoint(Safetensors(opts.video_vae_decode)))
+        opts.vae_decode_precision = vae::DecodePrecision::fp16;
+    } catch (const std::exception&) {
+    }
+  }
   if (include_image_vae) {
     if (opts.image_vae == "auto") opts.image_vae = find_default_image_vae(roots);
     else if (!opts.image_vae.empty())
       opts.image_vae = parse::resolve_model(opts.image_vae, "vae", roots, "image_vae", true, emit_log);
   }
   opts.audio_vae = parse::resolve_model(opts.audio_vae, "vae", roots, "audio_vae", false, emit_log);
+  const bool can_dl_preview = allow_preview_download && opts.dub.empty() &&
+                              opts.preview_vae.mode != engine::PreviewVaeMode::auto_;
+  opts.preview_vae.path = resolve_preview_vae(opts.preview_vae, roots, can_dl_preview, emit_log);
 }
 
 engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
@@ -667,7 +970,37 @@ engine::CodecPaths make_codec_paths(const Options& o, bool refmod_only) {
       .device = o.device,
       .spill_dir = o.spill_dir,
       .prompt_dir = refmod_only ? std::filesystem::path{} : (parse::default_cache_dir() / "prompts"),
+      .is_oneshot = o.is_oneshot,
   };
+}
+
+void check_spectral(const Options& options) {
+  const spectral::Config& cfg = options.spectral;
+  if (!cfg.active()) return;
+  const auto conflict = [](const char* flag) {
+    throw engine::ValidationError(std::string("spectral: cannot be combined with --") + flag, flag);
+  };
+  if (options.window_frames > 0) conflict("window-frames");
+  if (options.pack.is_lock_video) conflict("dub");
+  if (!options.guide_clips.empty()) conflict("extend");
+  if (options.pack.guidance.needs_cfg()) conflict("guidance");
+  if (options.pack.guidance.has_slg()) conflict("slg");
+  if (options.pack.is_remake) conflict("remake");
+  if (options.pack.diff_diffusion == engine::DiffDiffusion::on) conflict("diff-diffusion");
+  if (!options.canvas.empty()) conflict("canvas");
+  if (!options.mask.empty()) conflict("mask");
+  if (options.pack.is_facefix) conflict("facefix");
+  if (options.stop_after_step > 0) conflict("stop-after-step");
+  if (options.pack.resume_step > 0) conflict("resume-step");
+  if (!options.controlnet.empty()) conflict("controlnet");
+  if (options.latent_upscaler.active()) conflict("latent-upscaler");
+  if (options.pack.keyframe_until > 0.f) conflict("keyframe-until");
+  if (options.pack.denoise < 1.f) conflict("denoise");
+  if (!supports_spectral_trace(options.pack.sampler))
+    throw engine::ValidationError(
+        "spectral: needs a supported single-stage sampler (lcm, euler, piflow, res_multistep or dpmpp_2m), got --sampler " +
+            options.sampler_name,
+        "sampler");
 }
 
 Options parse(const engine::Options& common, bool dedupe_loras) {
@@ -708,6 +1041,8 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
   if (!common.has_explicit_spill_dir && !common.spill_dir.empty()) opts.spill_dir = common.spill_dir;
   if (!common.has_explicit_gpu_limit) opts.gpu_limit = common.gpu_limit;
   if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
+  opts.is_oneshot = common.is_oneshot;
+  check_spectral(opts);
   return opts;
 }
 
@@ -720,7 +1055,8 @@ Options parse(std::span<const std::string_view> pairs, Options options) {
 
 const char* apply_head_defaults(Options& options, const StepHead& head, bool has_audio) {
   options.pack.is_image_model = !has_audio;
-  if (!has_audio && !options.has_explicit_audio_mode) options.pack.audio_mode = engine::AudioMode::none;
+  if (!has_audio && !options.has_explicit_audio_mode && !options.pack.is_lock_video)
+    options.pack.audio_mode = engine::AudioMode::none;
   if (head.kind == HeadKind::plain) return nullptr;
   if (!options.has_explicit_sampler) {
     options.pack.sampler = Sampler::euler;
@@ -756,6 +1092,29 @@ const char* apply_head_defaults(Options& options, const StepHead& head, bool has
   }
   if (!has_audio && !options.has_explicit_megapixels) options.pack.megapixels = 16.0;
   return src;
+}
+
+std::string low_step_no_lora_warning(const Options& options, const StepHead& head) {
+  const int steps = options.pack.knots.size() > 1 ? int(options.pack.knots.size()) - 1 : options.steps;
+  if (steps <= 0 || steps > 10) return {};
+  if (!options.dwd_adapter.empty() || options.pack.denoise < 0.999f || !options.dub.empty() ||
+      options.pack.is_lock_video || options.pack.is_remake)
+    return {};
+  if (head.kind != HeadKind::plain) return {};
+  if (std::any_of(options.loras.begin(), options.loras.end(), [](const lora::File& f) { return f.strength != 0.f; }))
+    return {};
+  const std::string fname = ascii_lower(options.checkpoint.filename().string());
+  static constexpr std::string_view k_fast_tags[] = {
+      "fasth3", "fast_h3", "fast-h3", "pdd", "turbo", "pika", "4step", "4_step", "4-step",
+      "6step",  "6_step",  "6-step",  "8step", "8_step", "8-step", "distill"};
+  for (const std::string_view tag : k_fast_tags)
+    if (fname.find(tag) != std::string::npos) return {};
+  const std::string ckpt =
+      options.checkpoint.empty() ? std::string("base H3 checkpoint") : options.checkpoint.filename().string();
+  return std::format(
+      "running {} steps on {} with no LoRA can produce under-denoised video and quiet audio; "
+      "pair with a turbo/distilled LoRA (or --dwd-adapter / FastH3-Omni), or raise --steps to 20-30 with --cfg.",
+      steps, ckpt);
 }
 
 gpu::Profile pick_profile(const gpu::Facts& facts, const Options& options) {

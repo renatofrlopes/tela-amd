@@ -333,7 +333,11 @@ __global__ void __launch_bounds__(Warps * 32, (Warps <= 8 && Passes == 1) ? 4 : 
 #pragma unroll
         for (int k = 0; k < 16; ++k) peak = fmaxf(peak, fabsf(v[p][k]));
       }
+#if defined(TELA_HIP)  // tela-amd: AMDGPU register constraint
+      if constexpr (Passes > 1) asm volatile("" : "+v"(peak));
+#else
       if constexpr (Passes > 1) asm volatile("" : "+f"(peak));
+#endif
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) peak = fmaxf(peak, __shfl_xor_sync(k_full_mask, peak, off));

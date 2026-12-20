@@ -1,6 +1,7 @@
 #include "kernels/linear/blas.h"
 
 #include "core/check.h"
+#include "kernels/common/launch.cuh"
 
 #include <cuda_fp16.h>
 
@@ -203,58 +204,11 @@ bool select_algo(cublasLtHandle_t lt, int sm, const DenseGemm& g, const Descs& d
 
 }
 
-namespace {
+int device_sm(int dev) { return kernels::device_cc(dev); }
 
-int resolve_device(int dev) {
-  if (dev >= 0) return dev;
-  int cur = 0;
-  CUDA_CHECK(cudaGetDevice(&cur));
-  return cur;
-}
+int device_smem_optin_bytes(int dev) { return kernels::device_smem_per_block_optin(dev); }
 
-}  // namespace
-
-int device_sm(int dev) {
-  static std::atomic<int> cache[k_max_devices]{};
-  dev = resolve_device(dev);
-  if (dev >= 0 && dev < k_max_devices) {
-    const int hit = cache[dev].load(std::memory_order_relaxed);
-    if (hit != 0) return hit;
-  }
-  int major = 0, minor = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-  const int sm = major * 10 + minor;
-  if (dev >= 0 && dev < k_max_devices) cache[dev].store(sm, std::memory_order_relaxed);
-  return sm;
-}
-
-int device_smem_optin_bytes(int dev) {
-  static std::atomic<int> cache[k_max_devices]{};
-  dev = resolve_device(dev);
-  if (dev >= 0 && dev < k_max_devices) {
-    const int hit = cache[dev].load(std::memory_order_relaxed);
-    if (hit != 0) return hit;
-  }
-  int bytes = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
-  if (dev >= 0 && dev < k_max_devices) cache[dev].store(bytes, std::memory_order_relaxed);
-  return bytes;
-}
-
-std::size_t device_l2_bytes(int dev) {
-  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
-  static std::atomic<std::size_t> cache[k_max_devices]{};
-  if (dev >= 0 && dev < k_max_devices) {
-    const std::size_t hit = cache[dev].load(std::memory_order_relaxed);
-    if (hit != 0) return hit;
-  }
-  int l2 = 0;
-  if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
-  const std::size_t bytes = l2 > 0 ? std::size_t(l2) : 0;
-  if (dev >= 0 && dev < k_max_devices) cache[dev].store(bytes, std::memory_order_relaxed);
-  return bytes;
-}
+std::size_t device_l2_bytes(int dev) { return kernels::device_l2_bytes(dev); }
 
 bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
   if (g.m == 0 || g.n == 0 || g.k == 0) return true;
@@ -289,7 +243,9 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
     const int sm = device_sm(device);
     const cublasComputeType_t eff_compute =
         (sm < 80 && g.compute == CUBLAS_COMPUTE_32F_FAST_TF32) ? CUBLAS_COMPUTE_32F : g.compute;
-    const cudaDataType scale_type = (eff_compute == CUBLAS_COMPUTE_16F) ? CUDA_R_16F : CUDA_R_32F;
+    const cudaDataType scale_type = (eff_compute == CUBLAS_COMPUTE_16F) ? CUDA_R_16F
+                                  : (eff_compute == CUBLAS_COMPUTE_32I && g.cd_type == CUDA_R_32I) ? CUDA_R_32I
+                                                                                                   : CUDA_R_32F;
     check_lt(cublasLtMatmulDescCreate(&d.op, eff_compute, scale_type), "cublasLtMatmulDescCreate");
     const cublasOperation_t op_w = g.trans_w ? CUBLAS_OP_T : CUBLAS_OP_N;
     const cublasOperation_t op_x = g.trans_x ? CUBLAS_OP_T : CUBLAS_OP_N;
@@ -340,9 +296,14 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
 
   const __half alpha_h = __float2half_rn(g.alpha);
   const __half beta_h = __float2half_rn(g.beta);
+  const std::int32_t alpha_i = static_cast<std::int32_t>(g.alpha);
+  const std::int32_t beta_i = static_cast<std::int32_t>(g.beta);
+  const bool is_i32_scale = (g.compute == CUBLAS_COMPUTE_32I && g.cd_type == CUDA_R_32I);
   const void* alpha_ptr = (g.compute == CUBLAS_COMPUTE_16F) ? static_cast<const void*>(&alpha_h)
+                        : is_i32_scale                      ? static_cast<const void*>(&alpha_i)
                                                             : static_cast<const void*>(&g.alpha);
   const void* beta_ptr = (g.compute == CUBLAS_COMPUTE_16F) ? static_cast<const void*>(&beta_h)
+                       : is_i32_scale                      ? static_cast<const void*>(&beta_i)
                                                            : static_cast<const void*>(&g.beta);
   check_lt(cublasLtMatmul(lt, entry->d.op, alpha_ptr, g.w, entry->d.w, g.x, entry->d.x, beta_ptr, g.y,
                           entry->d.y, g.y, entry->d.y, &entry->algo, g.workspace, ws_bytes, stream),

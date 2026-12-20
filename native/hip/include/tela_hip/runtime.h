@@ -27,6 +27,11 @@
 #define cudaSuccess hipSuccess
 #define cudaErrorMemoryAllocation hipErrorOutOfMemory
 #define cudaErrorNotReady hipErrorNotReady
+#define cudaErrorInvalidDevice hipErrorInvalidDevice
+#define cudaErrorNoDevice hipErrorNoDevice
+#define cudaErrorNoKernelImageForDevice hipErrorNoBinaryForGpu
+#define cudaErrorInvalidPtx hipErrorInvalidKernelFile
+#define cudaErrorUnsupportedPtxVersion hipErrorInvalidImage  // no HIP twin: the nearest "code object unusable" error
 #define cudaMemcpyHostToDevice hipMemcpyHostToDevice
 #define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
 #define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
@@ -62,9 +67,11 @@
 #define cudaDevAttrMaxSharedMemoryPerBlockOptin hipDeviceAttributeSharedMemPerBlockOptin
 #define cudaDevAttrMaxSharedMemoryPerBlock hipDeviceAttributeMaxSharedMemoryPerBlock
 #define cudaDevAttrMaxSharedMemoryPerMultiprocessor hipDeviceAttributeMaxSharedMemoryPerMultiprocessor
+#define cudaDevAttrMaxThreadsPerMultiProcessor hipDeviceAttributeMaxThreadsPerMultiProcessor
 
 // ---- functions -----------------------------------------------------------------------------------------
 #define cudaGetLastError hipGetLastError
+#define cudaPeekAtLastError hipPeekAtLastError
 #define cudaGetErrorString hipGetErrorString
 #define cudaGetErrorName hipGetErrorName
 #define cudaMalloc hipMalloc
@@ -109,6 +116,7 @@
 #define cudaEventElapsedTime hipEventElapsedTime
 #define cudaGraphInstantiate(exec, graph, ...) hipGraphInstantiate((exec), (graph), nullptr, nullptr, 0)
 #define cudaGraphLaunch hipGraphLaunch
+#define cudaGraphGetNodes hipGraphGetNodes
 #define cudaGraphDestroy hipGraphDestroy
 #define cudaGraphExecDestroy hipGraphExecDestroy
 #define cudaFuncSetAttribute(fn, attr, value) hipFuncSetAttribute(reinterpret_cast<const void*>(fn), (attr), (value))
@@ -210,4 +218,9 @@ __device__ __forceinline__ void* tela_hip_shared_ptr(std::uint32_t addr) {
   return (void*)(__attribute__((address_space(3))) char*)(std::uintptr_t)addr;
 }
 
+
+// HIP has __hmax2 for bf16 pairs only; CUDA also has the __half2 overload (no NaN propagation, as __hmax).
+__device__ __forceinline__ __half2 __hmax2(const __half2 a, const __half2 b) {
+  return __halves2half2(__hmax(__low2half(a), __low2half(b)), __hmax(__high2half(a), __high2half(b)));
+}
 #endif

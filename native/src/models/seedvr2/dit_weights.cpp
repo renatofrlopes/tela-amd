@@ -321,11 +321,10 @@ void SeedVr2Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchCon
   const vram::RingPlan rp = vram::pick_ring_plan(avail, blk_sizes, max_blk_bytes, 24.0, 4.0);
   resident_blocks_ = std::clamp(rp.resident_layers, 0, arch_.depth);
   ring_slots_ = (resident_blocks_ < arch_.depth) ? std::max(1, rp.ring_slots) : 0;
+  single_ring_slot_ = (resident_blocks_ < arch_.depth && ring_slots_ < 2);
+  host_pin_degraded_ = false;
   if (resident_blocks_ < arch_.depth) {
     heap_.reserve_host(reserve_bytes);
-    if (ring_slots_ < 2) {
-      perf::state().note("seedvr2_ring_slots", "SeedVR2 DiT using 1-slot streaming ring under tight VRAM budget");
-    }
   }
 
   if (on_the_fly_int8) {
@@ -417,9 +416,7 @@ void SeedVr2Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchCon
   if (resident_blocks_ < arch_.depth) {
     const std::size_t tail_off = blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset;
     heap_.pin_host_tail(tail_off);
-    if (!heap_.host_is_pinned() && heap_.borrowed_bytes() == 0) {
-      perf::state().note("seedvr2_host_pin_degraded", "SeedVR2 DiT streaming tail running pageable under host RAM cap");
-    }
+    host_pin_degraded_ = (!heap_.host_is_pinned() && heap_.borrowed_bytes() == 0);
     quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
     ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
   } else {
@@ -430,6 +427,7 @@ void SeedVr2Dit::load(std::shared_ptr<const Safetensors> st_owner, const ArchCon
   weights_hash_ = hash_seedvr2_weights(arch_, reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
                                        heap_.base_address(), resident_blocks_);
   loaded_ = true;
+  parked_ = false;
 }
 
 void SeedVr2Dit::rebudget(std::size_t vram_budget_bytes, cudaStream_t stream) {
@@ -446,15 +444,17 @@ void SeedVr2Dit::rebudget(std::size_t vram_budget_bytes, cudaStream_t stream) {
   const vram::RingPlan rp = vram::pick_ring_plan(avail, blk_sizes, max_blk, 24.0, 4.0);
   const int target_res = std::clamp(rp.resident_layers, 0, arch_.depth);
   const int target_slots = (target_res < arch_.depth) ? std::max(1, rp.ring_slots) : 0;
-  if (target_res == resident_blocks_ && target_slots == ring_slots_ && !heap_.is_parked()) return;
+  const bool was_parked = parked_ || (resident_blocks_ > 0 && heap_.is_parked());
+  if (target_res == resident_blocks_ && target_slots == ring_slots_ && !was_parked) return;
 
-  const int old_res = resident_blocks_;
+  const int restore_from = was_parked ? 0 : resident_blocks_;
   const std::size_t keep_bytes =
       (target_res < arch_.depth) ? blocks_[static_cast<std::size_t>(target_res)].heap_offset : heap_.used_bytes();
   ring_arena_.release();
   heap_.set_resident(keep_bytes, stream, target_res < arch_.depth ? HostPin::tail : HostPin::unpinned);
+  if (target_res == 0 && target_res < arch_.depth) heap_.pin_host_tail(0);
 
-  for (int i = old_res; i < target_res; ++i) {
+  for (int i = restore_from; i < target_res; ++i) {
     BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
     if (!blk.f16_ranges.empty()) {
       quant::cast_f16_ranges(blk.f16_ranges, reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset, stream);
@@ -468,6 +468,7 @@ void SeedVr2Dit::rebudget(std::size_t vram_budget_bytes, cudaStream_t stream) {
   } else {
     ring_pieces_ = {};
   }
+  parked_ = false;
   weights_hash_ = hash_seedvr2_weights(arch_, reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
                                        heap_.base_address(), resident_blocks_);
 }

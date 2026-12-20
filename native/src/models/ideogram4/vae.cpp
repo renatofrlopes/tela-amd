@@ -27,8 +27,21 @@ namespace {
 namespace ideogram_ops = tela::models::ideogram4::kernels;
 
 constexpr std::size_t k_blas_ws_bytes = std::size_t(4) << 20;
+constexpr std::size_t k_weights_estimate_bytes = std::size_t(256) << 20;
+constexpr std::size_t k_scratch_overhead_bytes = std::size_t(256) << 20;
 constexpr int k_tile_px = 1024;
 constexpr int k_tile_overlap_px = 128;
+constexpr std::int64_t k_max_untiled_pixels = 2048LL * 2048LL;
+
+std::size_t encode_scratch_estimate(int height, int width, int ch) noexcept {
+  const std::size_t pixels = static_cast<std::size_t>(std::max(height, 0)) * static_cast<std::size_t>(std::max(width, 0));
+  return vram::sat_add(pixels * static_cast<std::size_t>(std::max(ch, 1)) * 10u, k_scratch_overhead_bytes);
+}
+
+std::size_t decode_scratch_estimate(int height, int width, int ch) noexcept {
+  const std::size_t pixels = static_cast<std::size_t>(std::max(height, 0)) * static_cast<std::size_t>(std::max(width, 0));
+  return vram::sat_add(pixels * static_cast<std::size_t>(std::max(ch, 1)) * 12u, k_scratch_overhead_bytes);
+}
 
 std::string resolve_key(const Safetensors& st, bool is_diffusers, const std::string& native_key) {
   if (!is_diffusers) return native_key;
@@ -168,7 +181,7 @@ struct Packer {
     }
   }
 
-  void flush(const char* uploader_tag, cudaStream_t stream) const {
+  void load_flush(const char* uploader_tag, cudaStream_t stream) const {
     PinnedUploader up(uploader_tag);
     PinnedUploader::DrainGuard drain(up);
 
@@ -487,7 +500,7 @@ void AutoEncoder::load_encoder(const Safetensors& st, cudaStream_t stream) {
   enc_arena_.resize(bytes);
   Packer pack{&st, cfg_, Bump::over(enc_arena_.at(0), bytes), true};
   pack.pack_encoder(enc_);
-  pack.flush("flux2_vae_enc_unpinned", stream);
+  pack.load_flush("flux2_vae_enc_unpinned", stream);
   has_enc_ = true;
 }
 
@@ -504,8 +517,12 @@ void AutoEncoder::load_decoder(const Safetensors& st, cudaStream_t stream) {
   dec_arena_.resize(bytes);
   Packer pack{&st, cfg_, Bump::over(dec_arena_.at(0), bytes), true};
   pack.pack_decoder(dec_);
-  pack.flush("flux2_vae_dec_unpinned", stream);
+  pack.load_flush("flux2_vae_dec_unpinned", stream);
   has_dec_ = true;
+}
+
+void AutoEncoder::ensure_scratch(std::size_t bytes) {
+  if (bytes > scratch_.capacity()) scratch_.resize(bytes);
 }
 
 std::vector<float> AutoEncoder::encode_tile(const std::uint8_t* rgb_u8, int height, int width, cudaStream_t stream) {
@@ -568,7 +585,7 @@ std::vector<float> AutoEncoder::encode_tile(const std::uint8_t* rgb_u8, int heig
   nn::Ctx meas = nn::Ctx::measure();
   auto z_meas = meas.alloc<float>(cfg_.z_channels * lh, lw);
   run(meas, z_meas.data);
-  scratch_.resize(meas.total_bytes());
+  ensure_scratch(meas.total_bytes());
 
   nn::Ctx ctx = nn::Ctx::over(scratch_.at(0), scratch_.capacity(), stream);
   auto z_dev = ctx.alloc<float>(cfg_.z_channels * lh, lw);
@@ -650,7 +667,7 @@ std::vector<std::uint8_t> AutoEncoder::decode_tile(const float* z_chw, bool is_d
   nn::Ctx meas = nn::Ctx::measure();
   auto rgb_meas = meas.alloc<std::uint8_t>(height * width, 3);
   run(meas, rgb_meas.data);
-  scratch_.resize(meas.total_bytes());
+  ensure_scratch(meas.total_bytes());
 
   nn::Ctx ctx = nn::Ctx::over(scratch_.at(0), scratch_.capacity(), stream);
   auto rgb_dev = ctx.alloc<std::uint8_t>(height * width, 3);
@@ -666,17 +683,33 @@ std::vector<std::uint8_t> AutoEncoder::decode_tile(const float* z_chw, bool is_d
   return out;
 }
 
+std::size_t AutoEncoder::encode_working_bytes(int height, int width, int ch) noexcept {
+  const bool forced_tile = std::int64_t(height) * std::int64_t(width) > k_max_untiled_pixels;
+  const int th = forced_tile ? std::min(height, k_tile_px) : height;
+  const int tw = forced_tile ? std::min(width, k_tile_px) : width;
+  return vram::sat_add(encode_scratch_estimate(th, tw, ch), k_weights_estimate_bytes);
+}
+
+std::size_t AutoEncoder::decode_working_bytes(int height, int width, int ch) noexcept {
+  const bool forced_tile = std::int64_t(height) * std::int64_t(width) > k_max_untiled_pixels;
+  const int th = forced_tile ? std::min(height, k_tile_px) : height;
+  const int tw = forced_tile ? std::min(width, k_tile_px) : width;
+  return vram::sat_add(decode_scratch_estimate(th, tw, ch), k_weights_estimate_bytes);
+}
+
 std::vector<float> AutoEncoder::encode(const std::uint8_t* rgb_u8, int height, int width,
                                        std::size_t vram_budget_bytes, cudaStream_t stream) {
   TELA_CHECK(has_enc_, "flux2_vae: encoder weights not loaded");
   TELA_CHECK(rgb_u8 && height > 0 && width > 0 && (height % 8 == 0) && (width % 8 == 0),
              "flux2_vae::encode: height/width must be positive multiples of 8");
   gpu::DeviceGuard dg(device_);
+  ScopeGuard release_scratch([&] { scratch_.release(); });
   throw_if_cancelled(cancel_flag_);
 
-  const std::size_t usable = vram::usable_bytes_or_fallback(device_, scratch_.capacity(), vram_budget_bytes);
-  const std::size_t est_bytes = std::size_t(height) * width * cfg_.ch * 10u + (std::size_t(256) << 20);
-  const bool need_tile = (std::int64_t(height) * width > 2048LL * 2048LL) || (est_bytes > usable);
+  const std::size_t usable =
+      vram::usable_bytes_or_fallback(device_, vram_bytes(), vram_budget_bytes, enc_arena_.capacity() + dec_arena_.capacity());
+  const std::size_t est_bytes = encode_scratch_estimate(height, width, cfg_.ch);
+  const bool need_tile = (std::int64_t(height) * width > k_max_untiled_pixels) || (est_bytes > usable);
   if (!need_tile) return encode_tile(rgb_u8, height, width, stream);
 
   perf::state().note("flux2_vae_encode_tiled", "spatial tiling enabled");
@@ -724,12 +757,14 @@ std::vector<std::uint8_t> AutoEncoder::decode(const float* z_chw, int latent_h, 
   TELA_CHECK(has_dec_, "flux2_vae: decoder weights not loaded");
   TELA_CHECK(z_chw && latent_h > 0 && latent_w > 0, "flux2_vae::decode: invalid latent dimensions");
   gpu::DeviceGuard dg(device_);
+  ScopeGuard release_scratch([&] { scratch_.release(); });
   throw_if_cancelled(cancel_flag_);
 
   const int height = latent_h * 8, width = latent_w * 8;
-  const std::size_t usable = vram::usable_bytes_or_fallback(device_, scratch_.capacity(), vram_budget_bytes);
-  const std::size_t est_bytes = std::size_t(height) * width * cfg_.ch * 12u + (std::size_t(256) << 20);
-  const bool need_tile = (std::int64_t(height) * width > 2048LL * 2048LL) || (est_bytes > usable);
+  const std::size_t usable =
+      vram::usable_bytes_or_fallback(device_, vram_bytes(), vram_budget_bytes, enc_arena_.capacity() + dec_arena_.capacity());
+  const std::size_t est_bytes = decode_scratch_estimate(height, width, cfg_.ch);
+  const bool need_tile = (std::int64_t(height) * width > k_max_untiled_pixels) || (est_bytes > usable);
   if (!need_tile) return decode_tile(z_chw, false, latent_h, latent_w, stream);
 
   perf::state().note("flux2_vae_decode_tiled", "spatial tiling enabled");
@@ -782,12 +817,14 @@ std::vector<std::uint8_t> AutoEncoder::decode_device(const float* z_chw_dev, int
   TELA_CHECK(has_dec_, "flux2_vae: decoder weights not loaded");
   TELA_CHECK(z_chw_dev && latent_h > 0 && latent_w > 0, "flux2_vae::decode_device: invalid latent dimensions");
   gpu::DeviceGuard dg(device_);
+  ScopeGuard release_scratch([&] { scratch_.release(); });
   throw_if_cancelled(cancel_flag_);
 
   const int height = latent_h * 8, width = latent_w * 8;
-  const std::size_t usable = vram::usable_bytes_or_fallback(device_, scratch_.capacity(), vram_budget_bytes);
-  const std::size_t est_bytes = std::size_t(height) * width * cfg_.ch * 12u + (std::size_t(256) << 20);
-  const bool need_tile = (std::int64_t(height) * width > 2048LL * 2048LL) || (est_bytes > usable);
+  const std::size_t usable =
+      vram::usable_bytes_or_fallback(device_, vram_bytes(), vram_budget_bytes, enc_arena_.capacity() + dec_arena_.capacity());
+  const std::size_t est_bytes = decode_scratch_estimate(height, width, cfg_.ch);
+  const bool need_tile = (std::int64_t(height) * width > k_max_untiled_pixels) || (est_bytes > usable);
   if (!need_tile) return decode_tile(z_chw_dev, true, latent_h, latent_w, stream);
 
   std::vector<float> z_host(std::size_t(cfg_.z_channels) * latent_h * latent_w);

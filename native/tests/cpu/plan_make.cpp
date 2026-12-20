@@ -1,5 +1,6 @@
 #include "check.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "kernels/attn/attn.h"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/reblock.h"
@@ -9,7 +10,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -237,11 +240,54 @@ void test_plan_spark_range() {
                                   make_lay(attn::k_spark_max_rows, 64),
                                   make_lay(attn::k_spark_max_rows + 64, 0)}) {
     const plan::Position at{0, 6, 0, k_blocks, &lay};
-    check::require(plan::is_dense_step(spark, at),
-                   "Spark must fall back to dense at rows=" + std::to_string(lay.rows));
+    bool dense = false;
+    const std::string logged = check::capture_stderr(
+        std::filesystem::temp_directory_path() / ("tela_plan_make_" + std::to_string(os::process_id()) + ".log"),
+        [&] { dense = plan::is_dense_step(spark, at); });
+    check::require(logged.find("spark_fallback") == std::string::npos,
+                   "is_dense_step must not emit duplicate spark_fallback log: " + logged);
+    check::require(dense, "Spark must fall back to dense at rows=" + std::to_string(lay.rows));
     check::require(plan::scratch_bytes(spark, lay, heads) == 0, "dense fallback needs zero spark scratch");
     check::require(plan::state_bytes(spark, lay, k_dims) == plan::dense_state_bytes(lay, heads),
                    "dense fallback needs only dense state");
+  }
+
+  plan::Settings min_rows_spark = spark;
+  min_rows_spark.min_rows = 12288;
+  const plan::Layout below = make_lay(8192, 256);
+  const plan::Layout at_min = make_lay(12288, 0);
+  check::require(plan::scratch_bytes(min_rows_spark, below, heads) == 0,
+                 "rows < min_rows must allocate zero Spark scratch");
+  check::require(plan::state_bytes(min_rows_spark, below, k_dims) == plan::dense_state_bytes(below, heads),
+                 "rows < min_rows must allocate zero Spark state");
+  check::require(plan::scratch_bytes(min_rows_spark, at_min, heads) > 0 &&
+                     plan::state_bytes(min_rows_spark, at_min, k_dims) > plan::dense_state_bytes(at_min, heads),
+                 "rows >= min_rows must still allocate full Spark state and scratch");
+}
+
+void test_spark_reuse_active_samples() {
+  std::vector<double> comfy_pos;
+  const layout::Layout layout = make_synthetic_layout(comfy_pos);
+  const plan::SparkOrder ord = plan::spark::order(layout.plan);
+  const int tail = plan::reusable_begin(layout.plan);
+  check::require(tail < layout.rows, "synthetic layout must have reusable guide-video tail");
+
+  plan::Settings no_reuse;
+  no_reuse.variant = plan::Variant::spark;
+  const std::vector<std::int32_t> full_samples = plan::spark_samples(no_reuse, layout.plan, k_blocks);
+  bool full_hits_tail = false;
+  for (std::int32_t idx : full_samples)
+    if (layout.plan.engine_row[ord.rows[idx]] >= tail) full_hits_tail = true;
+  check::require(full_hits_tail, "setup: unrestricted samples include sparse guide-video tail rows");
+
+  plan::Settings reuse_only = no_reuse;
+  check::require(plan::set(reuse_only, "reuse", "on", k_blocks) && reuse_only.ref_cache == plan::RefCache::off,
+                 "setup: reuse enabled without ref-cache");
+  const std::vector<std::int32_t> active_samples = plan::spark_samples(reuse_only, layout.plan, k_blocks);
+  check::require(active_samples.size() == full_samples.size(), "active sample count must match tile leaves");
+  for (std::int32_t idx : active_samples) {
+    check::require(layout.plan.engine_row[ord.rows[idx]] < tail,
+                   "Spark --reuse without --ref-cache must never sample zeroed reusable tail rows");
   }
 }
 
@@ -284,6 +330,7 @@ int main() {
     test_spark_reblock_reuse_toggle();
     test_reblock_smem_caps();
     test_plan_spark_range();
+    test_spark_reuse_active_samples();
     test_reblock_bytes_bounds();
     test_hilbert_bits22_order();
     {
@@ -485,6 +532,14 @@ int main() {
                        "tea/taylor without reuse adds zero plan_state bytes");
         const attn::Plan p = plan_at(m, layout, 0, 6, state);
         check::require(p.keys == attn::Keys::all && p.rows.reuse == attn::Reuse::none, "plan_at works for tea/taylor");
+      }
+      {
+        plan::Settings lc;
+        check::require(plan::set(lc, "step-cache", "liteca", k_blocks) && lc.step_cache == plan::StepCache::liteca &&
+                           lc.reuse_blocks == 0 && !lc.reuse_adaptive,
+                       "step-cache=liteca parses and clears reuse");
+        check::require(plan::state_bytes(lc, layout.plan, k_dims) == plan::state_bytes({}, layout.plan, k_dims),
+                       "liteca adds zero plan_state bytes");
       }
 
       plan::Settings tuned;
@@ -697,6 +752,23 @@ int main() {
       const plan::SparkOrder ord = plan::spark::order(layout);
       check::require(ord.sparse_rows == 640 && ord.rows.size() == 1024, "spark::order sizes");
       check::require(ord.rows[0] == 128 && ord.rows[639] == 767 && ord.rows[640] == 0, "spark::order layout");
+
+      plan::Settings adapt;
+      check::require(plan::set(adapt, "step-cache", "reuse", 50) && adapt.reuse_adaptive, "adaptive setup");
+      const plan::Position step1{1, 6, 0, 50, &layout};
+      const plan::Position step2{2, 6, 0, 50, &layout};
+      check::require(plan::effective_reuse_depth(adapt, step1, 36, true) == 24,
+                     "adaptive step 1 with boundaries uses nominal depth 24");
+      check::require(plan::effective_reuse_depth(adapt, step1, 36, false) == 36,
+                     "adaptive step 1 without boundaries promotes to cached eff_max=36");
+      check::require(plan::effective_reuse_depth(adapt, step2, 36, true) == 30,
+                     "adaptive step 2 with boundaries uses nominal depth 30");
+      check::require(plan::effective_reuse_depth(adapt, step2, 36, false) == 36,
+                     "adaptive step 2 without boundaries promotes to cached eff_max=36");
+      check::require(plan::effective_reuse_depth(adapt, step1, 20, false) == 20,
+                     "adaptive step 1 clamps promotion to cached_blocks=20");
+      check::require(plan::effective_reuse_depth(adapt, step1, 0, false) == 0,
+                     "cached_blocks=0 yields depth 0");
     }
   });
 }

@@ -47,9 +47,10 @@ nn::Linear make_block_linear(const std::byte* base, const LinearOffsets& off, in
 
 RelayDit::~RelayDit() noexcept { release_vram(); }
 
-void RelayDit::free_vram(cudaStream_t stream) {
+bool RelayDit::free_vram(cudaStream_t stream) {
   gpu::DeviceGuard dg(device_);
   clear_graph_cache();
+  step_stage_.reset();
   scratch_.release();
   ring_arena_.release();
   rope_arena_.release();
@@ -58,12 +59,19 @@ void RelayDit::free_vram(cudaStream_t stream) {
   rope_k_ = rope_hp_ = rope_wp_ = 0;
   rope_dev_ = nullptr;
   kv_hp_ = kv_wp_ = 0;
-  if (loaded_ && !heap_.is_parked()) heap_.park(stream, HostPin::unpinned);
+  if (loaded_ && !parked_) {
+    const bool was_mapped = !heap_.is_parked();
+    heap_.park(stream, HostPin::unpinned);
+    parked_ = true;
+    return was_mapped;
+  }
+  return false;
 }
 
 void RelayDit::release_vram() noexcept {
   gpu::NothrowDeviceGuard dg(device_);
   clear_graph_cache();
+  step_stage_.reset();
   scratch_.release();
   ring_arena_.release();
   rope_arena_.release();
@@ -82,29 +90,42 @@ void RelayDit::release_vram() noexcept {
   kv_hp_ = kv_wp_ = 0;
   context_ready_ = false;
   loaded_ = false;
+  parked_ = false;
+  host_pin_degraded_ = false;
+  single_ring_slot_ = false;
 }
 
 void RelayDit::ensure_restored(cudaStream_t stream) {
-  if (!heap_.is_parked()) return;
+  if (!parked_ && (resident_blocks_ == 0 || !heap_.is_parked())) return;
   clear_graph_cache();
-  heap_.restore(stream);
+  const bool all_res = (resident_blocks_ >= arch_.depth);
+  const std::size_t keep_bytes =
+      all_res ? heap_.used() : blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset;
+  heap_.set_resident(keep_bytes, stream, all_res ? HostPin::unpinned : HostPin::tail);
+  if (!all_res && resident_blocks_ == 0) heap_.pin_host_tail(0);
   for (int i = 0; i < resident_blocks_; ++i) {
     const BlockLayout& blk = blocks_[static_cast<std::size_t>(i)];
     if (!blk.f16_ranges.empty()) {
       quant::cast_f16_ranges(blk.f16_ranges, reinterpret_cast<std::byte*>(heap_.base()) + blk.heap_offset, stream);
     }
   }
-  if (resident_blocks_ < arch_.depth) {
-    heap_.pin_host_tail(blocks_[static_cast<std::size_t>(resident_blocks_)].heap_offset);
+  if (!all_res) {
     quant::build_block_ring_pieces(heap_, std::span<const BlockLayout>(blocks_), resident_blocks_, ring_pieces_);
     ring_arena_.resize(ring_pieces_.slot_bytes * static_cast<std::size_t>(ring_slots_));
   }
+  parked_ = false;
   weights_hash_ = quant::hash_weights_fnv1a({static_cast<std::uint64_t>(arch_.depth),
                                              static_cast<std::uint64_t>(arch_.dim),
                                              static_cast<std::uint64_t>(arch_.ffn_dim),
                                              static_cast<std::uint64_t>(arch_.weight_format),
                                              reinterpret_cast<std::uintptr_t>(fixed_arena_.at(0)),
                                              heap_.base_address(), static_cast<std::uint64_t>(resident_blocks_)});
+}
+
+void RelayDit::ensure_scratch(std::size_t bytes) {
+  if (bytes <= scratch_.capacity()) return;
+  scratch_.resize(bytes);
+  clear_graph_cache();
 }
 
 void RelayDit::ensure_rope(int k_frames, int hp, int wp, cudaStream_t stream) {
@@ -507,18 +528,12 @@ void RelayDit::forward(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw_d
     mlp_chunk /= 2;
     peak_scratch = measure_for(chunk, max_past, mlp_chunk);
   }
-  const void* prev_scratch = scratch_.at(0);
-  const std::size_t prev_scratch_bytes = scratch_.capacity();
-  scratch_.resize(peak_scratch);
-  if (scratch_.at(0) != prev_scratch || scratch_.capacity() != prev_scratch_bytes) clear_graph_cache();
+  ensure_scratch(peak_scratch);
 
   {
     const std::vector<__nv_bfloat16> sin_host = sinusoidal_embedding_1d_bf16(arch_.freq_dim, timestep);
-    {
-      gpu::StreamSyncGuard sg(stream);
-      CUDA_CHECK(cudaMemcpyAsync(t_sin_dev_, sin_host.data(), sin_host.size() * sizeof(__nv_bfloat16),
-                                 cudaMemcpyHostToDevice, stream));
-    }
+    step_stage_.upload(t_sin_dev_, sin_host.data(), sin_host.size() * sizeof(__nv_bfloat16), stream,
+                       "relayvsr::dit: step host staging fell back to pageable H2D");
     nn::Ctx emb_ctx = nn::Ctx::over(scratch_.at(0), scratch_.capacity(), stream);
     auto h1 = emb_ctx.alloc<__nv_bfloat16>(1, arch_.dim);
     auto e_silu = emb_ctx.alloc<__nv_bfloat16>(1, arch_.dim);
@@ -541,21 +556,26 @@ void RelayDit::forward(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw_d
   }
 
   const bool all_resident = (resident_blocks_ == arch_.depth);
+  if (!all_resident) {
+    if (single_ring_slot_)
+      perf::state().note("relayvsr_ring_slots", "RelayVSR DiT using 1-slot streaming ring under tight VRAM budget");
+    if (host_pin_degraded_)
+      perf::state().note("relayvsr_host_pin_degraded", "RelayVSR DiT streaming tail running pageable under host RAM cap");
+  }
   stage_all_resident_mods(stream);
 
   const bool can_graph = !multi_chunk && all_resident && (stream != nullptr) && (graph_mode != plan::CudaGraph::off);
   if (can_graph) {
     const norm::Range r0{0, k_frames * hp * wp, 0};
-    {
-      gpu::StreamSyncGuard sg(stream);
-      CUDA_CHECK(cudaMemcpyAsync(range_dev_, &r0, sizeof(r0), cudaMemcpyHostToDevice, stream));
-    }
+    step_stage_.upload(range_dev_, &r0, sizeof(r0), stream,
+                       "relayvsr::dit: range staging fell back to pageable H2D");
     const WarmShapeKey shape_key{device_,     k_frames,   h_in,         w_in,         h_lat,        w_lat,
                                  arch_.depth, arch_.dim,  arch_.heads,  arch_.ffn_dim, mlp_chunk,    arch_.weight_format};
     if (!graph_cache_.is_warmed(shape_key)) {
       run_chunk(kf_rgb_u8_dev, x1_cthw_dev, z0_fhwc_dev, v_out_cthw_dev, k_frames, 0, k_frames, h_in, w_in, h_lat,
                 w_lat, mlp_chunk, true, false, stream, nullptr, nullptr);
       graph_cache_.mark_warmed(shape_key);
+      perf::state().record_graph_off(perf::k_off_single_step);
       if (on_block) on_block(on_block_ctx, arch_.depth, arch_.depth);
       return;
     }
@@ -581,8 +601,7 @@ void RelayDit::forward(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw_d
                 w_lat, mlp_chunk, true, false, stream, nullptr, nullptr);
     });
     if (cap.status == model::GraphReplay::fallback) {
-      const std::string reason = std::string("OFF(") + (cap.error ? cap.error : "capture_failed") + ")";
-      perf::state().note("cuda_graph", reason.c_str());
+      if (cap.error) perf::state().note("cuda_graph_error", cap.error);
       run_chunk(kf_rgb_u8_dev, x1_cthw_dev, z0_fhwc_dev, v_out_cthw_dev, k_frames, 0, k_frames, h_in, w_in, h_lat,
                 w_lat, mlp_chunk, true, false, stream, on_block, on_block_ctx);
       return;
@@ -591,19 +610,18 @@ void RelayDit::forward(const std::uint8_t* kf_rgb_u8_dev, const float* x1_cthw_d
     return;
   }
 
-  if (!all_resident && graph_mode == plan::CudaGraph::on) {
-    perf::state().note("cuda_graph", "OFF(streamed_blocks)");
-  }
+  if (graph_mode == plan::CudaGraph::off) perf::state().record_graph_off(perf::k_off_user);
+  else if (stream == nullptr) perf::state().record_graph_off(perf::k_off_default_stream);
+  else if (!all_resident) perf::state().record_graph_off(perf::k_off_streamed_blocks);
+  else if (multi_chunk) perf::state().record_graph_off(perf::k_off_dynamic_layout);
 
   for (int start = 0; start < k_frames; start += chunk) {
     throw_if_cancelled(cancel_flag_);
     const int end = std::min(start + chunk, k_frames);
     const int fc = end - start;
     const norm::Range r0{0, fc * hp * wp, 0};
-    {
-      gpu::StreamSyncGuard sg(stream);
-      CUDA_CHECK(cudaMemcpyAsync(range_dev_, &r0, sizeof(r0), cudaMemcpyHostToDevice, stream));
-    }
+    step_stage_.upload(range_dev_, &r0, sizeof(r0), stream,
+                       "relayvsr::dit: chunk range staging fell back to pageable H2D");
     run_chunk(kf_rgb_u8_dev, x1_cthw_dev, z0_fhwc_dev, v_out_cthw_dev, k_frames, start, fc, h_in, w_in, h_lat, w_lat,
               mlp_chunk, all_resident, end < k_frames, stream, on_block, on_block_ctx);
   }

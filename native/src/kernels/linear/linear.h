@@ -52,6 +52,8 @@ enum class Input : std::uint8_t {
   swiglu,
   gelu_tanh,
 };
+inline constexpr std::pair<std::string_view, Input> input_names[] = {
+    {"plain", Input::plain}, {"swiglu", Input::swiglu}, {"gelu_tanh", Input::gelu_tanh}};
 
 struct Coded {
   const void* codes = nullptr;
@@ -194,7 +196,7 @@ inline std::size_t swiglu_quant_scratch_bytes(int rows, int h, int group, int ra
 
 inline constexpr std::size_t k_swiglu_quant128_smem_bytes = 50176;
 #if defined(TELA_HIP)
-// tela-amd: the HIP group-256 fused kernel is re-tiled to RDNA's 64 KB (kSwiGLU256Smem in int4_common.cuh).
+// tela-amd: HIP group-256 fused kernel fits RDNA's 64 KB smem (kSwiGLU256Smem).
 inline constexpr std::size_t k_swiglu_quant256_smem_bytes = 65536;
 #else
 inline constexpr std::size_t k_swiglu_quant256_smem_bytes = 99584;
@@ -221,7 +223,7 @@ void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t st
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream);
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream);
 #if defined(TELA_HIP)
-// tela-amd: HIP launches the w4a8_wmma.cuh fused kernel, which fits RDNA's 64 KB (kSwiGLU256Smem).
+// tela-amd: HIP uses the w4a8_wmma.cuh fused kernel (64 KB smem, kSwiGLU256Smem).
 inline constexpr std::size_t k_swiglu_quant_smem_bytes = 65536;
 #else
 inline constexpr std::size_t k_swiglu_quant_smem_bytes = 100992;

@@ -92,6 +92,11 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
                              .string();
   const std::string cn_media = "control=" + touch(tmp.dir / "depth.mp4");
   const std::string bad_cn = "controlnet=" + write_st(tmp.dir / "not_cn.safetensors", {"blocks.0.attn.out_proj.weight"});
+  const std::string lu_path = write_st(tmp.dir / "lu.safetensors", {"conv_in.weight", "conv_out.weight"});
+  const std::string lu_up = "latent-upscaler=" + lu_path + ":x2";
+  const std::string lu_split = "latent-upscaler=" + lu_path + ":2+1";
+  const std::string lu_refine = "latent-upscaler=" + lu_path + ":x2:denoise=0.5";
+  const std::string lat_canvas = "canvas=" + touch(tmp.dir / "latent_canvas.safetensors");
 
   struct Case {
     const char* name;
@@ -108,6 +113,7 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
       {"mask without canvas", {mask}, "--canvas"},
       {"facefix without canvas", {"facefix=on"}, "--canvas"},
       {"denoise<1 without canvas", {"denoise=0.5"}, "--canvas"},
+      {"denoise<1 without canvas hint", {"denoise=0.5"}, "latent-upscaler"},
       {"canvas+facefix without mask", {canvas, "facefix=on"}, "--mask"},
       {"facefix + first-frame", {canvas, mask, "facefix=on", ff}, "--facefix"},
       {"facefix + last-frame", {canvas, mask, "facefix=on", lf}, "--facefix"},
@@ -125,6 +131,13 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
       {"controlnet + ref-cache", {cn, cn_media, "ref-cache=on"}, "--ref-cache"},
       {"controlnet + reuse", {cn, cn_media, "reuse-blocks=10"}, "--reuse"},
       {"controlnet + canvas", {cn, cn_media, canvas}, "--canvas"},
+      {"latent-upscaler upscale_only + canvas+mask", {lu_up, canvas, mask}, "latent-upscaler"},
+      {"latent-upscaler upscale_only + facefix", {lu_up, canvas, mask, "facefix=on"}, "latent-upscaler"},
+      {"latent-upscaler split + canvas", {lu_split, canvas}, "latent-upscaler"},
+      {"latent-upscaler split + latent canvas + mask", {lu_split, lat_canvas, mask}, "latent-upscaler"},
+      {"latent-upscaler refine + facefix", {lu_refine, canvas, mask, "facefix=on"}, "latent-upscaler"},
+      {"latent-upscaler split + controlnet", {lu_split, cn, cn_media}, "controlnet"},
+      {"latent-upscaler refine + controlnet", {lu_refine, cn, cn_media}, "controlnet"},
       {"valid controlnet", {cn + ":1.5:0:0.75", cn_media}, ""},
       {"valid full inpaint+dwd", {canvas, mask, "denoise=0.6", ref_mask, refmod, good_dwd}, ""},
       {"valid facefix", {canvas, mask, "facefix=on", "denoise=0.5"}, ""},
@@ -152,7 +165,8 @@ void test_windowed_attention_and_vram_invariants() {
           "unsanitized RefCache::on leaks ReuseCache bytes");
   const std::size_t spark_bytes = plan::state_bytes(ref_spark, lay.plan, dims);
 
-  for (plan::StepCache sc : {plan::StepCache::off, plan::StepCache::reuse, plan::StepCache::tea, plan::StepCache::taylor}) {
+  for (plan::StepCache sc : {plan::StepCache::off, plan::StepCache::reuse, plan::StepCache::tea, plan::StepCache::taylor,
+                             plan::StepCache::liteca}) {
     for (plan::RefCache rc : {plan::RefCache::off, plan::RefCache::on, plan::RefCache::auto_, plan::RefCache::steps}) {
       plan::Settings s;
       s.variant = plan::Variant::spark;
@@ -266,6 +280,8 @@ void test_render_compat_matrix() {
   const Case cases[] = {
       {"windowed + dwd", &g_t2v, &win, {.has_dwd_adapter = true, .audio_mode = AM::generate}, "--dwd-adapter"},
       {"windowed + cfg>1", &g_t2v, &win, {.cfg_scale = 2.f, .audio_mode = AM::generate}, "--cfg"},
+      {"windowed + stop-after-step", &g_t2v, &win, {.audio_mode = AM::generate, .stop_after_step = 6}, "pass --window-frames 0"},
+      {"stop-after-step single-pass ok", &g_t2v, &single, {.audio_mode = AM::generate, .stop_after_step = 6}, ""},
       {"windowed + kf-until + kf", &g_kf, &win, {.keyframe_until = 0.8f, .audio_mode = AM::generate}, "--keyframe-until"},
       {"windowed + kf-until no kf", &g_t2v, &win, {.keyframe_until = 0.8f, .audio_mode = AM::generate}, ""},
       {"windowed + guide + codec", &g_guide_aud, &win, {.ref_tokens_mode = RT::codec, .audio_mode = AM::forced}, "--ref-tokens"},

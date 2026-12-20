@@ -28,29 +28,42 @@ Ensure the change earns its long-term maintenance cost (no one-off scripts, dupl
 ### Step 2 — Build & Local Gates
 
 ```bash
-# 1. Fail-fast static style & hot-path lint checks (must exit 0; matches CI lint job)
-python3 scripts/style_scan.py . --include-tests --strict
-python3 scripts/perf_lint.py --strict
-python3 scripts/test_profile_mem.py
-python3 scripts/test_style_scan.py
-python3 scripts/test_check_spills.py
+# 1. Fail-fast static style, hot-path lint, self-tests & ComfyUI tests (< 3 s; matches CI lint job)
+python3 scripts/premerge_gate.py --mode lint
 
 # 2. Full Release build (-j4: nvcc uses 2-4 GB RAM/TU; CUDA 12.8+ for compute_120, auto-enables
-#    sm_120f/sm_120a on tela_kernels_120a; include 75 as compile-only legacy guard when editing sm_75-capable kernels — sm_75 GPUs are unsupported per README.md) + CPU tests
+#    sm_120f/sm_120a on tela_kernels_120a; include 75 when editing sm_75-capable kernels — sm_75 is supported for self-builds per README.md; release fatbins stay 86;89;120)
 cmake -S native -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DTELA_TESTS=ON -DTELA_WARNINGS_AS_ERRORS=ON -DCMAKE_CUDA_ARCHITECTURES="86;89;120"
 cmake --build build --parallel 4
-ctest --test-dir build -L cpu --output-on-failure           # verify 0 ***Skipped; CI fails on exit-77 skips
 
-# 3. GPU / CUDA / memory gates (when touching CUDA, precision, loaders, or pipeline)
-ctest --test-dir build -L l0 --output-on-failure
-python3 scripts/check_spills.py build --strict-hot          # mandatory on .cu/.cuh
-bash scripts/racecheck.sh build                             # requires full build above (all hardcoded test_* binaries in scripts/racecheck.sh)
+# 3. Single-command pre-merge gate:
+#    --mode cpu : lint + 0-skip ctest -L cpu (CUDA_VISIBLE_DEVICES="", incl. c_abi_smoke/abi_exports/fuzz_corpus_replay/engine_serve) + 5x ctest -L mt
+#    --mode gpu : cpu + check_spills --strict-hot + ctest -L l0 + CUDA sanitizers
+python3 scripts/premerge_gate.py --build build --mode cpu
+python3 scripts/premerge_gate.py --build build --mode gpu
+
+# 4. Standalone GPU sanitizers & SASS spill baseline (when iterating on CUDA kernels or GPU runtime)
+python3 scripts/check_cuda_sanitizers.py --build build                  # memcheck+synccheck+racecheck across all -L l0 tests (--full adds initcheck + --leak-check full; --filter <regex>)
+python3 scripts/check_spills.py build --strict-hot --baseline scripts/spills_baseline.json
+
+# 5. Host sanitizers (when editing parsers, HTTP server, C ABI, RAII, or concurrency)
+cmake -S native -B build-asan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTELA_TESTS=ON -DTELA_SANITIZER=asan
+cmake --build build-asan --parallel 4
+ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:protect_shadow_gap=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+  CUDA_VISIBLE_DEVICES="" ctest --test-dir build-asan -L cpu --output-on-failure
+
+cmake -S native -B build-tsan -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DTELA_TESTS=ON -DTELA_SANITIZER=tsan
+cmake --build build-tsan --parallel 4
+TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1 \
+  CUDA_VISIBLE_DEVICES="" ctest --test-dir build-tsan -L mt --repeat until-fail:5 --output-on-failure
+
+# 6. Roofline & memory profiling (when touching CUDA kernels, precision, loaders, or pipeline)
 ctest --test-dir build -L bench -V --output-on-failure      # prints Silicon Ceilings & Cold-L2 % SOL (test_kernels_roofline + family harnesses; labeled `bench`, not `l0`)
 python3 scripts/profile_mem.py --repeat 2 -- <cmd>          # Linux: host RAM, warm SSD writes, 0.00 MiB VRAM leak
 ```
 
-- **Fast dev iteration:** Build narrow targets (`cmake --build build --parallel 4 --target tela-cli test_<touched>`; `tela-cli` builds `./build/tela`) and run `compute-sanitizer --tool synccheck` / `--tool racecheck` directly on built `test_kernels_*` binaries (`--tool memcheck` for lifecycle tests). Note: `l0` is a CTest label, not a CMake target — run `cmake --build build --parallel 4` before `bash scripts/racecheck.sh build`.
+- **Fast dev iteration:** Build narrow targets (`cmake --build build --parallel 4 --target tela-cli test_<touched>`; `tela-cli` builds `./build/tela`) and run `python3 scripts/check_cuda_sanitizers.py --build build --filter <regex>` (or `--fast` for `sanitizer_fast`-labeled L0 tests). Note: `l0` is a CTest label, not a CMake target — run `cmake --build build --parallel 4` before running `check_cuda_sanitizers.py` or `premerge_gate.py --mode gpu`.
 - **Windows MSVC checklist:** Keep `#ifdef _WIN32` strictly inside `core/os*`, route file I/O through `os::open_file_write()`/`os::atomic_replace()`, avoid VLAs/POSIX headers, and keep C++20 `/W4`-clean.
 - **Optional (H3 `--ref-tokens codec` only):** Build the patched LGPL-2.1+ FFmpeg 5.1 gazer and rebuild before testing:
   ```bash
@@ -65,7 +78,7 @@ python3 scripts/profile_mem.py --repeat 2 -- <cmd>          # Linux: host RAM, w
 When triggered (see **[BIG_CHIEF_UNSLOP.md](docs/HOUSE/BIG_CHIEF_UNSLOP.md)**), run `BIG_CHIEF_UNSLOP` on your branch and resolve all `BUG` / `CUT` / structural blockers before opening or finalizing the PR.
 
 ### Step 4 — `ROOFLINE_WARLORD` (Mandatory for `.cu`/`.cuh` Kernels)
-When adding or editing CUDA/PTX kernels, run **[ROOFLINE_WARLORD](docs/HOUSE/ROOFLINE_WARLORD.md)** alongside Step 2's CUDA gates (Cold-L2 CUDA Graph `% SOL` via `test_kernels_roofline` or a `bench`-labeled family Cold-L2 roofline harness, and registering new multi-warp L0 tests in `scripts/racecheck.sh`).
+When adding or editing CUDA/PTX kernels, run **[ROOFLINE_WARLORD](docs/HOUSE/ROOFLINE_WARLORD.md)** alongside Step 2's CUDA gates (Cold-L2 CUDA Graph `% SOL` via `test_kernels_roofline` or a `bench`-labeled family Cold-L2 roofline harness, and ensuring new multi-warp L0 tests pass `python3 scripts/check_cuda_sanitizers.py --build build`).
 
 ### Step 5 — Canonical Visual Gate & PR Proof
 Required for any **Visual** PR as classified in **[GENERAL_OF_PRS.md](docs/HOUSE/GENERAL_OF_PRS.md#visual-vs-non-visual-classification-fail-closed)** (full SSOT in **[FUCKING_BIG_DICK_BUILDER.md#canonical-visual-gate](docs/HOUSE/FUCKING_BIG_DICK_BUILDER.md#canonical-visual-gate)**):

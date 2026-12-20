@@ -189,6 +189,10 @@ int main() {
     const fs::path tok_out = on::preview(on::Spec{root / "direct" / "%model%_%w%x%h%.png", "", {}}, still);
     check::require(tok_out == root / "direct" / "Minimax-h3_v1.3_nvfp4_1024x576.png", "tokenized -o expansion");
 
+    const fs::path tok_wav = on::preview(on::Spec{root / "direct" / "out_%seed%.wav", "", {}}, full);
+    check::require(tok_wav == root / "direct" / "out_42.wav",
+                   "tokenized audio output keeps .wav extension instead of appending .mp4");
+
     const fs::path tok_dir_out = on::preview(on::Spec{fs::path((root / "tdir" / "%date%").string() + "/"), "shot_%counter%", {}}, still);
     check::require(tok_dir_out == root / "tdir" / "2026-12-02" / "shot_00001.png", "tokenized dir -o with trailing /");
 

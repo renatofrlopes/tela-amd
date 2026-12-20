@@ -55,8 +55,6 @@ class ReuseCache {
   gpu::Event ready_;
   gpu::Event done_;
   gpu::Event step_sync_;
-  gpu::Event h_ready_;
-  gpu::Event h_done_;
   std::byte* slot_ = nullptr;
   int blocks_ = 0;
   int heads_ = 0;
@@ -101,7 +99,6 @@ class ReblockCache {
   int blocks_ = 0, sparse_ = 0, heads_ = 0;
   int prefetched_block_ = -1;
   bool d2h_pending_ = false;
-  bool logged_stage_oom_ = false;
 };
 
 }

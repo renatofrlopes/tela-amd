@@ -176,6 +176,9 @@ void resolve_render_audio(tela_inputs& eff, PackSettings& pack, bool has_explici
       pack.audio_mode = AudioMode::locked_latent;
     return;
   }
+  if (pack.is_lock_video && !has_explicit_audio_mode && !pack.has_audio_window()) {
+    pack.audio_mode = AudioMode::generate;
+  }
   const bool usable_canvas_audio =
       canvas_frames > 1 && raw_guides.empty() && !has_external_audio && pack.audio_mode == AudioMode::forced &&
       canvas.audio_samples > 0 && canvas.audio_rate > 0 &&
@@ -304,6 +307,12 @@ Geometry geometry(const tela_inputs& in, const PackSettings& settings, const Key
     if (in.width % k_canvas_multiple || in.height % k_canvas_multiple || std::min(in.width, in.height) <= 0)
       refuse("the output size " + std::to_string(in.width) + "x" + std::to_string(in.height) + " is not a positive multiple of 32");
     g.width = in.width, g.height = in.height;
+  } else if (extend_geometry_is_inherited(settings) && g.frames > 1 && guides.empty() && !has_first && !has_last) {
+    // --extend keeps clip WxH
+    // with or without a --ref sheet
+    g.width = std::max(k_canvas_multiple, round_to(settings.extend_width, k_canvas_multiple));
+    g.height = std::max(k_canvas_multiple, round_to(settings.extend_height, k_canvas_multiple));
+    g.extend_canvas_inherited = true;
   } else if (!guides.empty()) {
     std::tie(g.width, g.height) = fit_mp(guides[0].width, guides[0].height, settings.megapixels, k_canvas_multiple);
   } else if (has_first) {
@@ -366,7 +375,10 @@ Geometry geometry(const tela_inputs& in, const PackSettings& settings, const Key
   for (std::size_t si = 0; si < pics.size(); ++si) {
     const tela_picture& pic = pics[si];
     const bool prompt_only = settings.is_prompt_sheet(si);
-    if (settings.is_remake && pic.megapixels <= 0 && !settings.sheet_megapixels) {
+    if (settings.sheet_short_edge > 0 && pic.megapixels <= 0 && !settings.sheet_megapixels) {
+      const auto [sw, sh] = size_short_edge(pic.width, pic.height, settings.sheet_short_edge, settings.sheet_short_edge);
+      g.sheets.push_back({sw, sh, sw, sh, pic.window_mask, prompt_only});
+    } else if (settings.is_remake && pic.megapixels <= 0 && !settings.sheet_megapixels) {
       const auto [sw, sh] = size_short_edge(pic.width, pic.height, remake_short_edge, remake_short_edge);
       g.sheets.push_back({sw, sh, 0, 0, pic.window_mask, prompt_only});
     } else if (settings.is_image_model && pic.megapixels <= 0 && !settings.sheet_megapixels) {

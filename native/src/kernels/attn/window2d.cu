@@ -214,7 +214,7 @@ __device__ __forceinline__ void apply_box_mask(const std::int32_t* coords, int t
 
 // 2 CTAs/SM fits inside 100 KB SMEM on sm_86/sm_89/sm_120 with 0 register spills across all archs.
 template <int D, int QHeadsPerCta, bool Clamp>
-__global__ void __launch_bounds__(k_cta_threads<D, QHeadsPerCta>, 2) attend_kernel(Args a) {
+__global__ void __launch_bounds__((k_cta_threads<D, QHeadsPerCta>), 2) attend_kernel(Args a) {  // tela-amd: parenthesized for HIP's macro
   static_assert(D == 64 || D == 128);
   static_assert(QHeadsPerCta == 1 || QHeadsPerCta == 4);
 

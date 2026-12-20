@@ -145,7 +145,7 @@ void test_to_spec_options(const fs::path& root) {
   adv["first_frame"] = id;
   const cli::RenderSpec j2 = to_spec(adv, store, "o.mp4");
   check::require(has(j2.options, "steps=8") && has(j2.options, "sampler=euler"), "steps + advanced");
-  check::require(j2.has_crf && j2.video_encode.crf == 18 && !has(j2.options, "crf=18"), "advanced crf is an encode setting, not an engine option");
+  check::require(j2.video_flags.has_crf && j2.video_encode.crf == 18 && !has(j2.options, "crf=18"), "advanced crf is an encode setting, not an engine option");
   json bad_crf = state_with();
   bad_crf["advanced"] = {{"crf", "x"}};
   check::require(check::error_of([&] { (void)to_spec(bad_crf, store, "o.mp4"); }).find("crf") != std::string::npos,

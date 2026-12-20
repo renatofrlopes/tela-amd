@@ -45,19 +45,22 @@ inside hipBLASLt/hipBLAS are not counted (the header's `kernel_s` against `wall_
 |---|---|---|
 | Runtime API (`cudaMalloc`, streams, events, graphs) | CUDA runtime | `hip/include/cuda_runtime.h` and friends: shim headers that map names onto HIP (`tela_hip/runtime.h`) |
 | Warp intrinsics (`__shfl_*_sync`, `__ballot_sync`, …) | native | mapped to wave32 HIP intrinsics (RDNA runs wave32: one CUDA warp is one AMD wave) |
-| Tensor-core PTX (`mma.sync`, `ldmatrix`, `cp.async`) | inline PTX | `tela_hip/ptx_emu.h`: the same register-fragment semantics, emulated with wave32 shuffles and scalar math |
+| Tensor-core PTX (`mma.sync`, `ldmatrix`, `cp.async`) | inline PTX (`kernels/common/mma.cuh`, `attn/common/ptx.cuh`) | `tela_hip/ptx_emu.h`: the same register-fragment semantics, emulated with wave32 shuffles and scalar math |
 | cuBLASLt dense GEMMs | `kernels/linear/blas.cpp` | `hip/src/blas_hip.cu`: hipBLASLt, falling back to hipBLAS |
 | CUTLASS INT8 GEMM (`int8.cu`) | CUTLASS | RDNA4 INT8 WMMA GEMM with the same plain, gate and SwiGLU epilogues |
-| CUTLASS conv3d (`convolve.cu`) | CUTLASS | WMMA implicit GEMM with the same epilogue and moments (INT8 bit-exact vs. a direct convolution, fp16 within 1 ulp); a 512x512 reference picture encodes in about 80 ms instead of 11 s |
+| CUTLASS conv3d (`convolve.cu`) | CUTLASS | WMMA implicit GEMM with the same epilogue (INT8 bit-exact vs. a direct convolution, fp16 within 1 ulp); a 512x512 reference picture encodes in about 80 ms instead of 11 s |
+| CUB radix sort (SeedVR2 colour fix) | CUB | hipCUB, through `hip/include/cub/` |
 | VMM heap (`cuMem*`) | driver API | `hipMem*` VMM API |
 | FP8 E4M3 conversions | `cuda_fp8.h` | software, bit-exact (`tela_hip/fp8.h`) |
 | NVFP4 (`*_120a.cu`) | Blackwell only | not built |
+| Turing fallbacks (`int8_sm75.cu`, `blas_sm75.cu`) | compute capability 7.5 only | not built: the GPU reports 8.6 |
 
 `tela_hip/runtime.h` makes the GPU report compute capability **8.6**. tela's existing feature gates then select the RTX 3090 code paths: INT8 Sage attention, no FP8, no NVFP4.
 It also reports the per-SM shared memory as the 64 KB per-workgroup limit. An RDNA WGP has 128 KB, but tela sizes single-CTA kernel shapes from the per-SM figure.
 
 ## Status
 
+- **Upstream v0.5.25 merge (December 2026):** the fork now tracks upstream `main` at v0.5.25: the h3 → tela rename, the shared `mma.cuh` PTX wrappers, and the new SeedVR2, RelayVSR, Ideogram 4, Wan VAE and latent-upscaler models. `hip.cmake` builds every new library and their `cpu` and `l0` tests. The HIP sources pass a clang syntax check for gfx1201 against ROCm headers, and the CUDA sources against CUDA 12.8 headers for sm_75 and sm_86. They have not yet been built with the HIP SDK or run on the RX 9070, so the `l0` results and the timings below predate the merge.
 - **Step 1 (this branch):** everything builds for gfx1201 and the CLI runs on the RX 9070. Kernels run through the PTX emulation, so results should match but the code is slow. The `l0` parity tests are the oracle: all 14 that need no extra data pass on the RX 9070, and 5 skip without `H3_DATA` or model files.
 - **tela studio:** a browser page for hand-driven renders (`tela studio`, see [`docs/studio.md`](../../docs/studio.md)).
 - **Native WMMA (in progress):** these kernels run on `v_wmma_i32_16x16x16_iu8` (`tela_hip/wmma.h`):
@@ -100,7 +103,7 @@ The license (BUSL-1.1) covers modified copies too. Every changed upstream file i
 - `native/CMakeLists.txt`: hook into `hip/hip.cmake`; the studio sources, assets and tests.
 - `native/src/core/heap.cpp`: HIP VMM driver table.
 - `native/src/kernels/common/l2.cuh`: synchronous `cp_async16`, and the `TELA_SCHED_BARRIER` macros.
-- `native/src/kernels/attn/common/ptx.cuh` and `native/src/kernels/linear/int4_common.cuh`: PTX wrappers routed to `ptx_emu.h`.
+- `native/src/kernels/common/mma.cuh`, `native/src/kernels/attn/common/ptx.cuh` and `native/src/kernels/linear/int4_common.cuh`: PTX wrappers routed to `ptx_emu.h`. `int4_common.cuh` also stages bf16 tiles unconverted, as on sm_80, since the emulated MMA takes bf16.
 - `native/src/kernels/linear/w4a8_gemm.cu` and `w4a8_swiglu.cu`: the HIP build launches the kernels of the new `w4a8_wmma.cuh`; the CUDA kernels and `int4_common.cuh`'s W4A8 `run_mainloop` compile for CUDA only.
 - `native/src/kernels/attn/spark/layout.cuh` and `native/src/kernels/attn/spark/reblock.cu`: `cp.async` and `div.full` replaced.
 - `native/src/kernels/linear/int4_gemm.cu`, `int4_swiglu.cu` and `int8.cu`: empty-asm barriers moved to a macro. `int8.cu` also gets the HIP INT8 WMMA GEMM.
@@ -108,8 +111,9 @@ The license (BUSL-1.1) covers modified copies too. Every changed upstream file i
   - `native/src/kernels/linear/int4_gemm.cu`: the group-256 GEMM uses one pipeline stage and a two-pass Plain/Gate epilogue (99,840 B → 49,920 B).
   - `native/src/kernels/linear/int4_swiglu.cu` and `w4a8_swiglu.cu`: the fused group-256 SwiGLU+quantize kernels keep the first SwiGLU half in registers during the second mainloop, and the INT4 kernel uses one A stage (99,584 B and 92,672 B → 65,536 B).
   - `native/src/kernels/linear/int4_common.cuh`: `quantize_and_lora_down_256` reads `lora_down` from global memory and stores the row scales directly.
-  - `native/src/kernels/attn/spark/reblock.cu`: `factor_kernel` stores only the lower triangle of the Gram matrix its Cholesky uses (82,432 B → 49,408 B; bit-exact against a CPU replay of the kernel's float operations). This lets `--spark on` run. The exact kernels in `spark/exact.cu` (`exact_sparse_wmma`, `exact_dense_wmma`) use native WMMA in the layout of `attend_dense_wmma`: bit-identical to the `mma.sync` emulation on all 200 launches of a 736×1024, 73-frame render, 22 ms instead of 602 ms per launch. That render samples in 60.1 s with `--spark on` against 69.8 s dense (previously 169 s).
-- `native/src/kernels/common/launch.cuh`: `configure_smem` names the requested size when it is above 64 KB.
+  - `native/src/kernels/linear/linear.h`: under HIP the fused SwiGLU + quantize kernels report their 65,536 B of LDS, so `linear.cpp` keeps the fused path.
+  - Spark: upstream's `spark/reblock_project.cu` now stores only the Gram matrix's lower triangle itself (50,688 B), which the fork used to patch in, so `--spark on` runs unmodified. The exact kernels in `spark/exact.cu` (`exact_sparse_wmma`, `exact_dense_wmma`) use native WMMA in the layout of `attend_dense_wmma`: bit-identical to the `mma.sync` emulation on all 200 launches of a 736×1024, 73-frame render, 22 ms instead of 602 ms per launch. That render samples in 60.1 s with `--spark on` against 69.8 s dense (previously 169 s).
+- `native/src/kernels/common/launch.cuh`: `configure_smem` names the requested size when it is above 64 KB, and `is_aligned8`, `is_aligned16` and `FastDiv` are defined under hipcc too.
 - `native/src/kernels/linear/int8.cu`: the HIP `multiply_swiglu` and `multiply_gate` enforce the same argument contract as the CUDA kernels.
 - Tests (`native/tests/l0/`):
   - `core_heap.cu`: under HIP the free-memory checks read `hipMemGetInfo` (this process only) and allow for Windows drift and for AMD's driver charging re-created VMM chunks more than their size.
@@ -121,17 +125,19 @@ The license (BUSL-1.1) covers modified copies too. Every changed upstream file i
 - `native/src/models/h3/kernels/video_vae_attn.cu`: the int4 output epilogue moves into `store_quant_rows`, and the HIP build launches `attend_dec_wmma` for the INT8 path.
 - `native/src/core/arena.h` and `arena.cpp`: the HIP `Arena` maps 64 MiB VMM pieces into one virtual range.
 - `native/src/kernels/linear/convrot.cuh`, `nvfp4_format.h` and `native/src/models/h3/kernels/audio_vae_kernels.cuh`: include and macro guards.
-- `native/src/kernels/common/pdl.cuh`: programmatic dependent launch becomes a plain load and a plain launch.
-- `native/src/kernels/linear/int4_common.cuh` and `native/src/models/h3/kernels/audio_vae_kernels.cu`: `rcp.approx` becomes `v_rcp_f32`.
+- `native/src/kernels/common/pdl.cuh`: programmatic dependent launch becomes a plain launch.
+- `native/src/kernels/linear/int4_common.cuh` and `native/src/kernels/conv/conv1d.cu`: `rcp.approx` becomes `v_rcp_f32`.
+- `native/src/kernels/common/convert.cuh`, `native/src/kernels/linear/int8_groupwise.cu` and `native/src/kernels/attn/dense.cu`: `ex2.approx`, the `.cs` global loads and stores, and an `ld.shared.v4` become plain HIP code.
+- `native/src/kernels/conv/conv3d_bf16.cu`, `native/src/kernels/linear/int8_groupwise.cu` and `native/src/models/ideogram4/kernels/ops.cu`: the empty-asm scheduling barriers use the AMDGPU `v` register constraint.
+- `native/src/kernels/attn/window2d.cu`: the `__launch_bounds__` argument is parenthesized, because HIP's macro splits the template argument's comma.
 - `native/src/kernels/attn/spark/exact.cu`: the epilogue's `%tid.x`/`%ctaid.x` reads become `threadIdx.x`/`blockIdx.x`.
 - `native/src/kernels/linear/int4_swiglu.cu`: one of two stacked `#pragma unroll 1` lines removed (clang rejects the pair).
-- `native/src/lora/branch.cu`: `alignas` moved before `__shared__`, which clang requires and nvcc accepts, and `ldmatrix_x4_trans` routed to `ptx_emu.h`.
-- `native/src/kernels/linear/int4_quant.cu`: the HIP build never picks `fused_q256_norm_lora_down_r32_g21_kernel` (93 KB of LDS); it runs `fused_q256_lora_down_r32_kernel`, as upstream does on GPUs with less than 32 MB of L2.
+- `native/src/lora/branch.cu`, `native/src/models/h3/kernels/tae.cu` and `native/src/kernels/linear/int8_groupwise.cu`: `alignas` moved before `__shared__`, which clang requires and nvcc accepts.
 - `native/src/core/cast.cuh`: the casts are `__host__ __device__` under hipcc too.
 - Tests: `native/tests/l0/core_heap_lifecycle.cpp` destroys its stream before the final VRAM check (an AMD stream holds about 73 MiB until it is destroyed); `native/tests/test_gpu_utils.h`'s `VramScope` adds one stream's VRAM (measured, 27 MiB on gfx1201) to upstream's 4 MiB leak slack, since the code under test keeps a stream alive across its checks (the engine's from `tela_open` to `tela_close`); and `native/tests/l0/core_io.cu` faults its fixture's mapping in before the Win32 lock tests, so `is_cached()`'s timed probe picks the cached path they expect.
 - `native/src/lora/branch.cu`: the HIP build never picks the LoRA branch's `mma.sync` paths (`lora_down_multi_kernel`, `lora_up_epilogue_kernel`, `kron_w1_tc_kernel`), which run emulated on RDNA; it runs the BLAS GEMMs and the scalar Kronecker kernels, as before the December 2026 merge. With the Pika rank-128 branch this takes the `crush` Spark DiT from `143.7 s` to `121.8 s`.
 - `native/src/core/os/proc.cpp`: the driver library is `amdhip64_7.dll` (`libamdhip64.so`), so the VRAM probe finds a driver.
-- Engine ABI (`tela_caps`, `tela_vram_held`), for tela studio: `native/include/tela/engine.h`, `native/src/engine/c_api.cpp`, `engine.cpp`, `engine_internal.h` and `pipeline.h` (`Pipeline::held_bytes`), `native/src/models/h3/pipeline.cpp`, `stages.h` and `codecs.cpp`, `native/src/models/qwen3vl/qwen3vl.h` and `qwen3vl.cpp`.
+- Engine ABI (`tela_caps`, `tela_vram_held`), for tela studio: `native/include/tela/engine.h`, `native/src/engine/c_api.cpp`, `engine.cpp`, `engine_internal.h` and `pipeline.h` (`Pipeline::held_bytes`), `native/src/models/h3/pipeline.cpp`, `stages.h` and `codecs.cpp` (which reads the text encoder's size from upstream's `text_encoder::vram_bytes`).
 - tela studio on the HTTP server: `native/apps/tela/cli.h` and `main.cpp` (`tela studio`, `--studio`), `serve.h` (`ServeConfig::studio`, the `RenderBackend` hub, store, caps and held bytes), `render_spec.h` (`is_studio`), `serve/internal.h`, `serve/routes.cpp` (the `/studio` routes and the streamed `/studio/upload`) and `serve/http.cpp` (the hub's render turn, progress and held-bytes snapshot). The studio itself is new code: `apps/tela/serve/studio.cpp`, `studio_serve.h`, `studio_hub.*`, `studio_store.*`, `apps/tela/studio/` and `tests/cpu/studio_*.cpp`.
 - `.github/workflows/cla.yml`: the CLA check runs only in `sfumato-ai/tela`, because the CLA is Sfumato AI's; in this fork it is skipped.
 - `skills/tela/SKILL.md`: the AMD build section. `README.md`: the fork note. `.gitignore`: local model, output and cache roots.

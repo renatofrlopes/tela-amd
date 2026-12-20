@@ -2,6 +2,7 @@
 
 #include "core/log.h"
 #include "models/common/sampler.h"
+#include "models/h3/adaln_prune.h"
 #include "models/h3/config.h"
 #include "models/h3/kernels/dit_embed.h"
 #include "models/h3/lora_policy.h"
@@ -54,6 +55,63 @@ void check_head_conflicts(const std::filesystem::path& ckpt_path, int pdd_steps,
     throw std::runtime_error(std::format("{}: AnyFlow 2.0 checkpoint cannot be combined with overlay / --dwd-adapter ({})",
                                          ckpt_path.filename().string(), ov));
   }
+}
+
+PddBlend blend_on_grid(std::span<const float> grid, int pdd_steps, float sigma, float sigma_next) {
+  if (pdd_steps < 1) throw std::runtime_error("pdd_span: pdd_steps must be positive");
+  const int gsz = std::min(pdd_steps + 1, int(grid.size()));
+  if (gsz < 2) throw std::runtime_error("pdd_span: grid needs at least 2 sigmas");
+  const int bins = gsz - 1;
+  const double hi = double(sigma);
+  const double lo = double(sigma_next);
+
+  double total = 0.0;
+  for (int k = 0; k < bins; ++k) {
+    const double ov = std::min(hi, double(grid[std::size_t(k)])) - std::max(lo, double(grid[std::size_t(k + 1)]));
+    if (ov > 0.0) total += ov;
+  }
+
+  if (!(total > 0.0)) {
+    const double mid = 0.5 * (hi + lo);
+    int pick = bins - 1;
+    if (mid >= double(grid[0])) {
+      pick = 0;
+    } else {
+      for (int k = 0; k < bins; ++k) {
+        if (mid >= double(grid[std::size_t(k + 1)])) {
+          pick = k;
+          break;
+        }
+      }
+    }
+    return {.start = pick, .count = 1, .weights = {1.f}};
+  }
+
+  constexpr double k_rel_eps = 1e-4;
+  const double min_ov = std::min(total * k_rel_eps, total / double(bins + 1));
+  int start = -1, stop = 0;
+  for (int k = 0; k < bins; ++k) {
+    const double ov = std::min(hi, double(grid[std::size_t(k)])) - std::max(lo, double(grid[std::size_t(k + 1)]));
+    if (ov > min_ov) {
+      if (start < 0) start = k;
+      stop = k + 1;
+    }
+  }
+  const int count = stop - start;
+  if (count > 64) throw std::runtime_error("pdd: span count exceeds max 64");
+  PddBlend out{.start = start, .count = count};
+  if (count == 1) return out;
+  std::array<double, 64> ovs{};
+  double kept = 0.0;
+  for (int i = 0; i < count; ++i) {
+    const int k = start + i;
+    const double ov =
+        std::max(0.0, std::min(hi, double(grid[std::size_t(k)])) - std::max(lo, double(grid[std::size_t(k + 1)])));
+    ovs[std::size_t(i)] = ov;
+    kept += ov;
+  }
+  for (int i = 0; i < count; ++i) out.weights[std::size_t(i)] = float(ovs[std::size_t(i)] / kept);
+  return out;
 }
 
 }
@@ -120,17 +178,8 @@ std::vector<float> pdd_grid(int pdd_steps, float flow_shift) {
 }
 
 PddSpan pdd_span(std::span<const float> grid, int pdd_steps, float sigma, float sigma_next) {
-  if (pdd_steps < 1) throw std::runtime_error("pdd_span: pdd_steps must be positive");
-  const int gsz = std::min(pdd_steps + 1, int(grid.size()));
-  if (gsz < 2) throw std::runtime_error("pdd_span: grid needs at least 2 sigmas");
-  auto nearest = [&](float s) {
-    int best = 0;
-    for (int k = 1; k < gsz; ++k)
-      if (std::fabs(grid[k] - s) < std::fabs(grid[best] - s)) best = k;
-    return best;
-  };
-  const int start = std::min(nearest(sigma), pdd_steps - 1);
-  return {start, std::min(std::max(nearest(sigma_next), start + 1), pdd_steps)};
+  const PddBlend blend = blend_on_grid(grid, pdd_steps, sigma, sigma_next);
+  return {blend.start, blend.start + blend.count};
 }
 
 PddBlend plan_pdd_blend(std::span<const float> pdd_sigmas, int pdd_steps, float cur_v, float next_v,
@@ -148,20 +197,11 @@ PddBlend plan_pdd_blend(std::span<const float> pdd_sigmas, int pdd_steps, float 
     for (std::size_t i = 0; i < pdd_sigmas.size(); ++i) owned[i] = shift_sigma(pdd_sigmas[i], shift_from, shift_to);
     grid = owned;
   }
-  const PddSpan span = pdd_span(grid, pdd_steps, cur, next);
-  const int count = span.stop - span.start;
-  if (count > 64) throw std::runtime_error("pdd: span count exceeds max 64");
-  PddBlend out{.start = span.start, .count = count};
-  if (count == 1) return out;
-  float dt_sum = 0.f;
-  for (int k = 0; k < count; ++k) dt_sum += (out.weights[k] = grid[span.start + k] - grid[span.start + k + 1]);
-  if (!(dt_sum > 0.f)) throw std::runtime_error("pdd: non-positive dt span");
-  for (int k = 0; k < count; ++k) out.weights[k] /= dt_sum;
-  return out;
+  return blend_on_grid(grid, pdd_steps, cur, next);
 }
 
 PddConfig probe_checkpoint_pdd(const Safetensors& ckpt, bool& has_audio) {
-  const std::string root = ckpt.has("adaln_t_table") ? "" : "model.diffusion_model.";
+  const std::string root(detect_h3_root(ckpt));
   has_audio = ckpt.has(root + "audio_patch_proj.weight");
   auto rows_of = [&](std::string_view rel) -> std::int64_t {
     const std::string full = root + std::string(rel);
@@ -175,6 +215,11 @@ PddConfig probe_checkpoint_pdd(const Safetensors& ckpt, bool& has_audio) {
 void validate_head_compat(const Safetensors& ckpt, const std::filesystem::path& checkpoint,
                           std::span<const lora::File> eff_loras, const std::filesystem::path& dwd_adapter,
                           const std::filesystem::path& overlay) {
+  if (!dwd_adapter.empty() && is_unpruned_adaln_checkpoint(ckpt)) {
+    throw std::runtime_error(std::format(
+        "{}: --dwd-adapter ({}) requires a pruned H3 checkpoint; use a pruned checkpoint or convert via `tela quantize`",
+        checkpoint.filename().string(), dwd_adapter.filename().string()));
+  }
   bool has_audio = true;
   const PddConfig pdd = probe_checkpoint_pdd(ckpt, has_audio);
   const auto streams = basis_streams(has_audio);

@@ -44,7 +44,7 @@ using namespace tela;
 
 constexpr int k_dit_dim = 5376, k_dit_ffn = 14336, k_dit_heads = 56, k_dit_head_dim = attn::k_head_dim;
 constexpr int k_dit_attn_dim = k_dit_heads * k_dit_head_dim, k_dit_qkv_dim = 3 * k_dit_attn_dim;
-constexpr int k_dit_m_crush = 30435, k_dit_vt_crush = 29760;
+constexpr int k_dit_m_crush = 30435, k_dit_vt_crush = 26026;
 constexpr int k_dit_m_still = 17644, k_dit_vt_still = 16428;
 constexpr int k_dit_rank = 32, k_dit_group = 256;
 constexpr float k_spark_topk = 0.2f;
@@ -953,7 +953,7 @@ void measure_vae_hbm(BenchCtx& ctx) {
     DevMem d_in(in_b * n_slots), d_out(out_b * n_slots);
     fill_f16(d_in.ptr, (in_b * n_slots) / 2, 0.3f, ctx.stream);
     auto t = measure_kernel_3way(n_slots, ctx.stream, [&](int slot, cudaStream_t s) {
-      vae::launch_swiglu_f16(d_in.as<__half>(slot * in_b), rows, d_out.as<__half>(slot * out_b), s);
+      vae::launch_swiglu_f16(d_in.as<__half>(slot * in_b), rows, ff, d_out.as<__half>(slot * out_b), s);
     });
     ctx.record_hbm("img_vae::swiglu_f16", std::to_string(rows) + "x4096", 3ull * rows * ff * sizeof(__half), t);
   }
@@ -1203,6 +1203,56 @@ void measure_dit_attn(BenchCtx& ctx, const ShapeCase& sc) {
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
     af.qkv = DevMem();
 
+    DevMem reference(out_b);
+    attn::spark::run_exact(dims, af.qperm.as<std::int32_t>(), af.ord.as<std::int32_t>(),
+                           attn::spark::carve(d_ws.ptr, dims), reference.as<__nv_bfloat16>(), dense_path,
+                           ctx.stream, ctx.has_fp8);
+    auto check_rows = [&](int first, int count) {
+      const std::size_t row_bytes = std::size_t(heads) * hd * sizeof(__nv_bfloat16);
+      const std::size_t bytes = std::size_t(count) * row_bytes;
+      std::vector<std::byte> want(4 << 20), got(want.size());
+      CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+      for (std::size_t off = 0; off < bytes; off += want.size()) {
+        const std::size_t n = std::min(bytes - off, want.size());
+        CUDA_CHECK(cudaMemcpy(want.data(), reference.as<void>(first * row_bytes + off), n, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got.data(), d_out.as<void>(off), n, cudaMemcpyDeviceToHost));
+        check::require(std::memcmp(want.data(), got.data(), n) == 0, "Spark benchmark disagrees with full dispatch");
+      }
+    };
+
+    const int sparse_rows = dims.sink_first * attn::tile;
+    auto measure_rows = [&](int first, int count) {
+      auto pass = dims;
+      pass.rows = pass.queries = count;
+      pass.video_tokens = std::min(count, dims.video_tokens - first);
+      pass.sink_first = pass.video_tokens / attn::tile;
+      fill_identity_i32(af.ord.as<std::int32_t>(), heads, count, ctx.stream);
+      fill_identity_i32(af.qperm.as<std::int32_t>(), heads, pass.video_tokens, ctx.stream);
+
+      const std::size_t elems = std::size_t(count) * heads;
+      DevMem q(elems * hd * n_slots), scales(elems * sizeof(float) * n_slots);
+      std::vector<attn::spark::Buffers> slots;
+      for (int i = 0; i < n_slots; ++i) {
+        auto b = attn::spark::carve(d_ws.as<void>(i * ws_b), dims);
+        auto* dst = q.as<std::int8_t>(i * elems * hd);
+        auto* scale = scales.as<float>(i * elems * sizeof(float));
+        CUDA_CHECK(cudaMemcpy2DAsync(dst, count * hd, b.q + first * hd, m * hd, count * hd, heads,
+                                     cudaMemcpyDeviceToDevice, ctx.stream));
+        CUDA_CHECK(cudaMemcpy2DAsync(scale, count * sizeof(float), b.q_scale + first, m * sizeof(float),
+                                     count * sizeof(float), heads, cudaMemcpyDeviceToDevice, ctx.stream));
+        b.q = dst;
+        b.q_scale = scale;
+        slots.push_back(b);
+      }
+      CUDA_CHECK(cudaMemsetAsync(d_out.ptr, 0xff, out_b, ctx.stream));
+      auto t = measure_kernel_3way(n_slots, ctx.stream, [&](int slot, cudaStream_t s) {
+        attn::spark::run_exact(pass, af.qperm.as<std::int32_t>(), af.ord.as<std::int32_t>(), slots[slot],
+                               d_out.as<__nv_bfloat16>(slot * out_b), dense_path, s, ctx.has_fp8);
+      });
+      check_rows(first, count);
+      return t;
+    };
+
     if (ctx.want("spark::exact_sparse", shape)) {
       auto b0 = attn::spark::carve(d_ws.ptr, dims);
       std::vector<std::int32_t> h_kc(std::size_t(heads) * dims.tiles);
@@ -1222,27 +1272,15 @@ void measure_dit_attn(BenchCtx& ctx, const ShapeCase& sc) {
             if ((lo | hi) != 0u) ++summary_groups;
           }
         }
-      attn::spark::Dims d_sp = dims;
-      d_sp.rows = d_sp.queries = dims.sink_first * attn::tile;
-      auto t = measure_kernel_3way(n_slots, ctx.stream, [&](int slot, cudaStream_t s) {
-        attn::spark::run_exact(d_sp, af.qperm.as<std::int32_t>(), af.ord.as<std::int32_t>(),
-                               attn::spark::carve(d_ws.as<void>(slot * ws_b), dims),
-                               d_out.as<__nv_bfloat16>(slot * out_b), dense_path, s, ctx.has_fp8);
-      });
+      const auto t = measure_rows(0, sparse_rows);
       ctx.record_tc("ATTN", "spark::exact_sparse", shape,
                     4.0 * double(exact_pairs + summary_groups) * double(attn::tile) * double(attn::tile) * double(hd),
                     t, ctx.attn_tc_lbl, ctx.attn_tc_ref);
     }
 
     if (ctx.want("spark::exact_dense", shape)) {
-      const int tail_rows = m - dims.sink_first * attn::tile;
-      attn::spark::Dims d_dn = dims;
-      d_dn.sink_first = 0; d_dn.rows = d_dn.queries = tail_rows;
-      auto t = measure_kernel_3way(n_slots, ctx.stream, [&](int slot, cudaStream_t s) {
-        attn::spark::run_exact(d_dn, af.qperm.as<std::int32_t>(), af.ord.as<std::int32_t>(),
-                               attn::spark::carve(d_ws.as<void>(slot * ws_b), dims),
-                               d_out.as<__nv_bfloat16>(slot * out_b), dense_path, s, ctx.has_fp8);
-      });
+      const int tail_rows = m - sparse_rows;
+      const auto t = measure_rows(sparse_rows, tail_rows);
       ctx.record_tc("ATTN", "spark::exact_dense", mtag + ",tail=" + std::to_string(tail_rows) + ",H56",
                     4.0 * double(heads) * double(tail_rows) * double(dims.tiles * attn::tile) * double(hd), t,
                     ctx.attn_tc_lbl, ctx.attn_tc_ref);

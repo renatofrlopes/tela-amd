@@ -5,13 +5,17 @@
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "models/common/quantize.h"
+#include "models/common/vram.h"
 #include "models/ideogram4/config.h"
+#include "models/ideogram4/dit.h"
 #include "models/ideogram4/lora_policy.h"
 #include "models/ideogram4/options.h"
 #include "models/ideogram4/pipeline.h"
 #include "models/ideogram4/snapback.h"
+#include "models/ideogram4/vae.h"
 #include "models/qwen3vl/qwen3vl.h"
 
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -174,7 +178,8 @@ void test_probe_and_options() {
   }
 
   const auto defs = option_defs();
-  bool saw_vae = false, saw_snapback = false;
+  bool saw_vae = false, saw_snapback = false, saw_canvas = false, saw_mask = false, saw_denoise = false,
+       saw_diff = false, saw_facefix = false;
   for (const auto& d : defs) {
     if (d.key == "vae") {
       saw_vae = true;
@@ -182,9 +187,29 @@ void test_probe_and_options() {
     } else if (d.key == "snapback") {
       saw_snapback = true;
       require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::flag, "snapback policy");
+    } else if (d.key == "canvas") {
+      saw_canvas = true;
+      require(d.http == engine::HttpPolicy::upload_only && d.kind == engine::OptionKind::media_input &&
+                  d.role == engine::OptionRole::edit_canvas,
+              "canvas policy and role");
+    } else if (d.key == "mask") {
+      saw_mask = true;
+      require(d.http == engine::HttpPolicy::upload_only && d.kind == engine::OptionKind::media_input &&
+                  d.role == engine::OptionRole::edit_mask,
+              "mask policy and role");
+    } else if (d.key == "denoise") {
+      saw_denoise = true;
+      require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::number, "denoise policy");
+    } else if (d.key == "diff-diffusion") {
+      saw_diff = true;
+      require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::text, "diff-diffusion policy");
+    } else if (d.key == "facefix") {
+      saw_facefix = true;
+      require(d.http == engine::HttpPolicy::allow && d.kind == engine::OptionKind::flag, "facefix policy");
     }
   }
-  require(saw_vae && saw_snapback, "option defs present");
+  require(saw_vae && saw_snapback && saw_canvas && saw_mask && saw_denoise && saw_diff && saw_facefix,
+          "all ideogram4 option defs present");
 
   {
     engine::Options o{};
@@ -258,6 +283,53 @@ void test_lora_policy() {
   require(o && o->target_key == "layers.5.attention.o" && o->row_offset == 0, "to_out.0 alias");
   require(w1 && w1->target_key == "layers.5.feed_forward.w13" && w1->row_offset == 0, "w1 alias");
   require(w3 && w3->target_key == "layers.5.feed_forward.w13" && w3->row_offset == 6144, "w3 dynamic offset");
+
+  const auto qs = pol.alias(pol.ctx, "transformer.layers.18.attention.qkv.q_slice");
+  const auto ks = pol.alias(pol.ctx, "lycoris_layers_18_attention_qkv_k_slice");
+  const auto vs = pol.alias(pol.ctx, "transformer.layers.18.attention.qkv.v_slice");
+  const auto vsu = pol.alias(pol.ctx, "lora_unet_layers_18_attention_qkv_v_slice");
+  require(qs && qs->target_key == "layers.18.attention.qkv" && qs->row_offset == 0, "qkv.q_slice alias");
+  require(ks && ks->target_key == "layers.18.attention.qkv" && ks->row_offset == 2048, "qkv.k_slice dynamic offset");
+  require(vs && vs->target_key == "layers.18.attention.qkv" && vs->row_offset == 4096, "qkv.v_slice dynamic offset");
+  require(vsu && vsu->target_key == "layers.18.attention.qkv" && vsu->row_offset == 4096, "underscore qkv_v_slice alias");
+}
+
+void test_lora_preciselock_layout() {
+  TempDir td("ideogram4_preciselock");
+  const fs::path lp = td.dir / "preciselock_skillbank.safetensors";
+  write_pack(lp, {
+      dummy("transformer.layers.18.attention.qkv.v_slice.lora_A", Dtype::bf16, {16, 256}),
+      dummy("transformer.layers.18.attention.qkv.v_slice.lora_B", Dtype::bf16, {256, 16}),
+      dummy("transformer.layers.20.attention.o.lora_A", Dtype::bf16, {8, 256}),
+      dummy("transformer.layers.20.attention.o.lora_B", Dtype::bf16, {256, 8}),
+      dummy("transformer.layers.20.feed_forward.w2.lora_A", Dtype::bf16, {8, 512}),
+      dummy("transformer.layers.20.feed_forward.w2.lora_B", Dtype::bf16, {256, 8}),
+  });
+  ArchConfig small{};
+  small.emb_dim = 256;
+  small.intermediate_size = 512;
+  const std::vector<lora::Linear> lins = {
+      {"layers.18.attention.qkv", 3 * 256, 256, 3 * 256, lora::BranchKind::kernel, false},
+      {"layers.20.attention.o", 256, 256, 256, lora::BranchKind::kernel, false},
+      {"layers.20.feed_forward.w2", 256, 512, 256, lora::BranchKind::kernel, false},
+  };
+  for (lora::Apply apply : {lora::Apply::fold, lora::Apply::branch}) {
+    const lora::Stack stack = lora::open(std::array{lora::File{lp, 0.75f, apply}}, lins, lora_policy(small));
+    require(stack.stats.size() == 1 && stack.stats[0].matched_adapters == 3 && stack.stats[0].skipped_tensors == 0,
+            "preciselock skillbank matches 3/3 with 0 skipped");
+    const auto qkv = lora::read_host(stack, apply, "layers.18.attention.qkv");
+    const auto ao = lora::read_host(stack, apply, "layers.20.attention.o");
+    const auto w2 = lora::read_host(stack, apply, "layers.20.feed_forward.w2");
+    require(qkv.items.size() == 1 && qkv.items[0].row_offset == 512 && qkv.items[0].out_rows == 256 &&
+                qkv.items[0].lora.rank == 16 && std::abs(qkv.items[0].scale - 0.75f) < 1e-6f,
+            "v_slice row_offset and default alpha=rank");
+    require(ao.items.size() == 1 && ao.items[0].row_offset == 0 && ao.items[0].lora.rank == 8 &&
+                std::abs(ao.items[0].scale - 0.75f) < 1e-6f,
+            "attention.o bare lora_A/B");
+    require(w2.items.size() == 1 && w2.items[0].row_offset == 0 && w2.items[0].lora.rank == 8 &&
+                std::abs(w2.items[0].scale - 0.75f) < 1e-6f,
+            "feed_forward.w2 bare lora_A/B");
+  }
 }
 
 void test_snapback_and_bicubic() {
@@ -367,13 +439,167 @@ void test_convrot_and_embed_dequant() {
   require(cos_sim > 0.999, "convrot embed_tokens dequant round-trip cosine > 0.999");
 }
 
+void test_vram_accounting_and_estimates() {
+  constexpr std::size_t MiB = std::size_t(1) << 20;
+  constexpr std::size_t GiB = std::size_t(1) << 30;
+
+  ArchConfig full{};
+  full.num_layers = 34;
+  full.emb_dim = 3840;
+  full.num_heads = 15;
+  full.head_dim = 256;
+  full.intermediate_size = 10240;
+  full.adaln_dim = 768;
+  full.in_channels = 128;
+  full.out_channels = 128;
+  full.ref_in_channels = 512;
+  full.llm_features_dim = 53248;
+  full.has_ref_cond = true;
+
+  const std::size_t est_i8 = Ideogram4Dit::estimate_vram_bytes(full, linear::Format::int8);
+  const std::size_t est_bf16 = Ideogram4Dit::estimate_vram_bytes(full, linear::Format::bf16);
+  const std::size_t est_i8_2k = Ideogram4Dit::estimate_vram_bytes(full, linear::Format::int8, 16896);
+  require(est_i8 >= 6 * GiB && est_i8 <= 11 * GiB, "Ideogram4 INT8 VRAM estimate matches production scale");
+  require(est_bf16 > est_i8 && est_bf16 >= 12 * GiB && est_bf16 <= 20 * GiB,
+          "Ideogram4 BF16 VRAM estimate exceeds INT8 and stays realistic");
+  require(est_i8_2k > est_i8, "Ideogram4 VRAM estimate scales up for >1024px token counts");
+
+  const std::size_t enc_512 = flux2_vae::AutoEncoder::encode_working_bytes(512, 512);
+  const std::size_t enc_1024 = flux2_vae::AutoEncoder::encode_working_bytes(1024, 1024);
+  const std::size_t dec_1024 = flux2_vae::AutoEncoder::decode_working_bytes(1024, 1024);
+  const std::size_t dec_2048 = flux2_vae::AutoEncoder::decode_working_bytes(2048, 2048);
+  const std::size_t dec_4096 = flux2_vae::AutoEncoder::decode_working_bytes(4096, 4096);
+  require(enc_1024 > enc_512, "VAE encode working bytes grows with resolution");
+  require(dec_2048 > dec_1024, "VAE decode working bytes grows up to 2048px");
+  require(dec_4096 == dec_1024, "VAE decode >2048px clamps working bytes to 1024px tile footprint");
+
+  const std::size_t te_vram = 3910 * MiB;
+  const std::size_t vae_vram = 100 * MiB;
+  const std::size_t dit_fixed = 250 * MiB;
+  const std::size_t total_mapped = te_vram + vae_vram + dit_fixed;
+  const std::size_t dit_peer = te_vram + vae_vram;
+  const std::size_t dit_need = 9 * GiB;
+
+  const std::size_t sim12_with_te =
+      vram::usable_from_free(22 * GiB - total_mapped, 22 * GiB - total_mapped, true, total_mapped, 12 * GiB, dit_peer);
+  require(sim12_with_te < dit_need, "12 GB cap must see resident text_enc and force eviction before DiT");
+
+  const std::size_t sim12_after_te =
+      vram::usable_from_free(22 * GiB - (vae_vram + dit_fixed), 22 * GiB - (vae_vram + dit_fixed), true,
+                             vae_vram + dit_fixed, 12 * GiB, vae_vram);
+  require(sim12_after_te >= dit_need, "12 GB cap fits DiT cleanly once text_enc VRAM is evicted");
+
+  const std::size_t roomy32_with_te =
+      vram::usable_from_free(30 * GiB - total_mapped, 30 * GiB - total_mapped, true, total_mapped, 0, dit_peer);
+  require(roomy32_with_te >= dit_need, "32 GB GPU keeps text_enc and VAE hot alongside DiT");
+
+  const std::vector<std::size_t> blocks(34, 220 * MiB);
+  const vram::RingPlan ultra_tight = vram::pick_ring_plan(0, blocks, 220 * MiB, 24.0, 2.5);
+  require(ultra_tight.resident_layers == 0 && ultra_tight.ring_slots == 1,
+          "ultra-tight budget selects 0 resident layers with 1-slot streaming ring");
+}
+
+void test_inpaint_options_and_patchify() {
+  auto expect_invalid = [](std::initializer_list<std::string> extra, std::string_view want_param, const char* msg) {
+    engine::Options o{};
+    o.extra.assign(extra.begin(), extra.end());
+    bool caught = false;
+    try {
+      validate(o);
+    } catch (const parse::ValidationError& e) {
+      caught = true;
+      require(want_param.empty() || e.param == want_param,
+              std::string(msg) + " (got param='" + e.param + "', want='" + std::string(want_param) + "')");
+    }
+    require(caught, msg);
+  };
+
+  expect_invalid({"mask=m.png"}, "mask", "--mask without --canvas must reject");
+  expect_invalid({"denoise=0.8"}, "denoise", "--denoise < 1 without --canvas must reject");
+  expect_invalid({"facefix=on"}, "facefix", "--facefix without --canvas must reject");
+  expect_invalid({"canvas=c.png", "facefix=on"}, "mask", "--facefix without --mask must reject");
+  expect_invalid({"canvas=clip.mp4"}, "canvas", "video --canvas must reject");
+  expect_invalid({"canvas=c.png", "mask=clip.mp4"}, "mask", "video --mask must reject");
+  expect_invalid({"canvas=c.png", "denoise=0"}, "denoise", "--denoise=0 must reject");
+  expect_invalid({"canvas=c.png", "denoise=1.2"}, "denoise", "--denoise > 1 must reject");
+  expect_invalid({"canvas=c.png", "diff-diffusion=bogus"}, "diff-diffusion", "invalid --diff-diffusion must reject");
+  expect_invalid({"diff-diffusion=on"}, "diff-diffusion", "--diff-diffusion on without --mask must reject");
+  expect_invalid({"canvas=c.png", "diff-diffusion=on"}, "diff-diffusion",
+                 "--diff-diffusion on with --canvas but without --mask must reject");
+
+  {
+    engine::Options o{};
+    o.extra = {"canvas=c.png", "mask=m.png:invert:grow=4:feather=20", "denoise=0.9", "diff-diffusion=on", "facefix=on"};
+    validate(o);
+    const Options parsed = models::ideogram4::parse(o);
+    require(parsed.canvas == "c.png" && parsed.mask.path == "m.png" && parsed.mask.invert &&
+                parsed.mask.grow_px == 4 && parsed.mask.feather_px == 20 &&
+                std::abs(parsed.denoise - 0.9f) < 1e-6f && parsed.diff_diffusion == engine::DiffDiffusion::on &&
+                parsed.is_facefix,
+            "valid inpaint options parse accurately");
+  }
+  {
+    engine::Options o{};
+    o.extra = {"canvas=c.png", "canvas=off"};
+    validate(o);
+    require(models::ideogram4::parse(o).canvas.empty(), "canvas=off clears canvas");
+  }
+
+  constexpr int grid_h = 2, grid_w = 3, ae_ch = 32;
+  constexpr int lh = grid_h * k_patch_size, lw = grid_w * k_patch_size;
+  std::vector<float> z_chw(static_cast<std::size_t>(ae_ch) * lh * lw);
+  for (int c = 0; c < ae_ch; ++c)
+    for (int y = 0; y < lh; ++y)
+      for (int x = 0; x < lw; ++x)
+        z_chw[(static_cast<std::size_t>(c) * lh + y) * lw + x] = float(c * 100 + y * 10 + x) * 0.01f;
+
+  const std::vector<float> z_tok = norm_patchify_2x2(z_chw, grid_h, grid_w, ae_ch);
+  require(z_tok.size() == static_cast<std::size_t>(grid_h) * grid_w * 128, "norm_patchify_2x2 output size");
+  for (int row = 0; row < grid_h; ++row) {
+    for (int col = 0; col < grid_w; ++col) {
+      for (int feat = 0; feat < 128; ++feat) {
+        const int c = feat % ae_ch;
+        const int sub = feat / ae_ch;
+        const int y = row * 2 + (sub >> 1);
+        const int x = col * 2 + (sub & 1);
+        const float denorm = z_tok[(static_cast<std::size_t>(row) * grid_w + col) * 128 + feat] *
+                                 k_latent_scale[static_cast<std::size_t>(feat)] +
+                             k_latent_shift[static_cast<std::size_t>(feat)];
+        const float orig = z_chw[(static_cast<std::size_t>(c) * lh + y) * lw + x];
+        require(std::abs(denorm - orig) < 1e-5f, "norm_patchify_2x2 is exact inverse of denorm_unpatchify_2x2");
+      }
+    }
+  }
+
+  std::vector<float> mask_ae(static_cast<std::size_t>(lh) * lw);
+  for (int y = 0; y < lh; ++y)
+    for (int x = 0; x < lw; ++x) mask_ae[static_cast<std::size_t>(y) * lw + x] = float(y * lw + x) / float(lh * lw);
+  const std::vector<float> m_tok = patchify_mask_2x2(mask_ae, grid_h, grid_w, ae_ch);
+  require(m_tok.size() == static_cast<std::size_t>(grid_h) * grid_w * 128, "patchify_mask_2x2 output size");
+  for (int row = 0; row < grid_h; ++row) {
+    for (int col = 0; col < grid_w; ++col) {
+      for (int feat = 0; feat < 128; ++feat) {
+        const int sub = feat / ae_ch;
+        const int y = row * 2 + (sub >> 1);
+        const int x = col * 2 + (sub & 1);
+        const float got = m_tok[(static_cast<std::size_t>(row) * grid_w + col) * 128 + feat];
+        const float want = mask_ae[static_cast<std::size_t>(y) * lw + x];
+        require(std::abs(got - want) < 1e-6f, "patchify_mask_2x2 matches exact 8x8 VAE sub-cell");
+      }
+    }
+  }
+}
+
 }
 
 int main() {
   test_probe_and_options();
   test_schedule_and_sinusoidal();
   test_lora_policy();
+  test_lora_preciselock_layout();
   test_snapback_and_bicubic();
   test_convrot_and_embed_dequant();
+  test_vram_accounting_and_estimates();
+  test_inpaint_options_and_patchify();
   return 0;
 }

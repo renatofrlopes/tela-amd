@@ -254,13 +254,14 @@ struct QkvStatsBank {
 };
 
 void copy_qkv_stats_branch0_d2h(const Buffers& b, QkvStatsBank& bank, std::size_t wi, cudaStream_t stream) {
-  CUDA_CHECK(cudaMemcpy2DAsync(bank.stats[wi].data(), bank.slot_bytes, b.qkv_stats, 2 * bank.slot_bytes, bank.slot_bytes,
-                               block_count, cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaMemcpy2DAsync(bank.stats[wi].data(), bank.slot_bytes, b.qkv_stats,
+                               k_qkv_branches * bank.slot_bytes, bank.slot_bytes, block_count, cudaMemcpyDeviceToHost,
+                               stream));
 }
 
 void copy_qkv_stats_branch0_h2d(const Buffers& b, const QkvStatsBank& bank, std::size_t wi, cudaStream_t stream) {
-  CUDA_CHECK(cudaMemcpy2DAsync(b.qkv_stats, 2 * bank.slot_bytes, bank.stats[wi].data(), bank.slot_bytes, bank.slot_bytes,
-                               block_count, cudaMemcpyHostToDevice, stream));
+  CUDA_CHECK(cudaMemcpy2DAsync(b.qkv_stats, k_qkv_branches * bank.slot_bytes, bank.stats[wi].data(), bank.slot_bytes,
+                               bank.slot_bytes, block_count, cudaMemcpyHostToDevice, stream));
 }
 
 struct SeqStaging {
@@ -335,6 +336,7 @@ struct WindowContext {
   std::vector<std::vector<norm::Range>> win_ranges;
   std::vector<std::vector<std::int32_t>> win_row_mod;
   std::vector<std::vector<std::int32_t>> win_video_head_t;
+  std::vector<std::vector<std::int32_t>> win_audio_head_t;
   std::vector<std::vector<__nv_bfloat16>> win_refined_text;
   int active_win_idx = 0;
   double refiner_ms = 0.0;
@@ -426,21 +428,25 @@ void build_window_modulations(const Buffers& b, const Request& base, std::span<c
   ctx.win_ranges.resize(windows.size());
   if (b.row_mod) ctx.win_row_mod.resize(windows.size());
   if (b.video_head_t) ctx.win_video_head_t.resize(windows.size());
+  if (b.audio_head_t) ctx.win_audio_head_t.resize(windows.size());
   for (std::size_t wi = 0; wi < windows.size(); ++wi) {
     ctx.win_curve_t[wi].assign(std::size_t(ctx.eval_count) * b.timesteps, 0.f);
     ctx.win_ranges[wi].resize(std::size_t(ctx.eval_count) * b.range_count);
     if (b.row_mod) ctx.win_row_mod[wi].assign(std::size_t(ctx.eval_count) * b.row_mod_stride, 0);
     if (b.video_head_t) ctx.win_video_head_t[wi].assign(std::size_t(ctx.eval_count) * b.video_head_stride, 0);
+    if (b.audio_head_t) ctx.win_audio_head_t[wi].assign(std::size_t(ctx.eval_count) * b.audio_head_stride, 0);
     const Request unpinned = (ctx.seq_steps > 0 && ctx.seq_steps < ctx.steps)
                                  ? build_window_request(base, windows[wi], false, false)
                                  : Request{};
     for (int idx = 0; idx < ctx.eval_count; ++idx) {
       const EvalPoint& ev = ctx.evals[std::size_t(idx)];
       const Request& req = (ev.step < ctx.seq_steps || ctx.seq_steps == 0) ? ctx.win_reqs[wi] : unpinned;
-      const Modulation mod = assign_modulation(req, ev.sigma, diff_threshold_for_step(req, ev.step));
+      const Modulation mod =
+          assign_modulation(req, ev.sigma, diff_threshold_for_step(req.sigmas, ev.step, req.diff_diffusion));
       if (int(mod.timesteps.size()) > b.timesteps || int(mod.ranges.size()) > b.range_count ||
           (mod.use_row_mod && !b.row_mod) || (b.row_mod && int(mod.row_mod.size()) > b.row_mod_stride) ||
-          (!mod.video_head_t.empty() && (!b.video_head_t || int(mod.video_head_t.size()) > b.video_head_stride)))
+          (!mod.video_head_t.empty() && (!b.video_head_t || int(mod.video_head_t.size()) > b.video_head_stride)) ||
+          (!mod.audio_head_t.empty() && (!b.audio_head_t || int(mod.audio_head_t.size()) > b.audio_head_stride)))
         throw std::runtime_error("sampler: arena modulation tables are undersized for context window");
       std::copy(mod.timesteps.begin(), mod.timesteps.end(), ctx.win_curve_t[wi].begin() + std::size_t(idx) * b.timesteps);
       std::copy(mod.ranges.begin(), mod.ranges.end(), ctx.win_ranges[wi].begin() + std::size_t(idx) * b.range_count);
@@ -450,6 +456,11 @@ void build_window_modulations(const Buffers& b, const Request& base, std::span<c
         auto dst = ctx.win_video_head_t[wi].begin() + std::size_t(idx) * b.video_head_stride;
         if (!mod.video_head_t.empty()) std::copy(mod.video_head_t.begin(), mod.video_head_t.end(), dst);
         else std::fill_n(dst, b.video_head_stride, mod.video_t);
+      }
+      if (b.audio_head_t) {
+        auto dst = ctx.win_audio_head_t[wi].begin() + std::size_t(idx) * b.audio_head_stride;
+        if (!mod.audio_head_t.empty()) std::copy(mod.audio_head_t.begin(), mod.audio_head_t.end(), dst);
+        else std::fill_n(dst, b.audio_head_stride, mod.audio_t);
       }
     }
   }
@@ -520,6 +531,7 @@ void activate_window(Model& model, std::span<const ContextWindow> windows, Windo
   upload(b.ranges, ctx.win_ranges[wi], stream);
   if (b.row_mod) upload(b.row_mod, ctx.win_row_mod[wi], stream);
   if (b.video_head_t) upload(b.video_head_t, ctx.win_video_head_t[wi], stream);
+  if (b.audio_head_t) upload(b.audio_head_t, ctx.win_audio_head_t[wi], stream);
   ctx.active_win_idx = int(wi);
 }
 
@@ -924,7 +936,7 @@ void normalize_windowed_output(const Request& base, const WindowContext& ctx, in
     }
   }
   if (ctx.has_video_mask && base.clean_video.size() >= ctx.total_v_floats) {
-    const float diff_t = diff_threshold_for_step(base, step, true);
+    const float diff_t = diff_threshold_for_step(base.sigmas, step, base.diff_diffusion, true);
     for (std::size_t i = 0; i < ctx.total_v_floats; ++i) {
       float m = base.mask_video[i];
       if (diff_t >= 0.f) m = (m > 1e-6f && m > diff_t) ? 1.f : 0.f;
@@ -953,12 +965,12 @@ void apply_host_step(const Request& base, const WindowContext& ctx, int step, St
        (ctx.total_a_floats > 0 && (std::size_t(step) >= base.step_noise_audio.size() || base.step_noise_audio[step].size() < ctx.total_a_floats))))
     throw std::runtime_error("sampler: missing step_noise for windowed step " + std::to_string(step));
   auto apply_linear = [&](std::vector<float>& x, const std::vector<float>& d0, const std::vector<float>* d1,
-                          const std::vector<float>* eps, std::size_t count) {
+                          const std::vector<float>* step_eps, std::size_t count) {
     for (std::size_t i = 0; i < count; ++i) {
       float acc = c.c_x != 0.f ? c.c_x * x[i] : 0.f;
       acc += c.w0 * d0[i];
       if (c.w1 != 0.f && d1 != nullptr) acc += c.w1 * (*d1)[i];
-      if (eps != nullptr) acc += c.c_eps * (*eps)[i];
+      if (step_eps != nullptr) acc += c.c_eps * (*step_eps)[i];
       x[i] = acc;
     }
   };
@@ -1067,6 +1079,8 @@ void run_joint_phase(Model& model, const Request& base, std::span<const ContextW
       if (qkv_bank.enabled) {
         model.buffers.qkv_stats_valid = qkv_bank.valid[wi];
         if (eidx > 0) copy_qkv_stats_branch0_h2d(b, qkv_bank, wi, stream);
+      } else if (windows.size() > 1) {
+        model.buffers.qkv_stats_valid.fill(false);
       }
       if (!restore_reblock.per_win.empty()) model.plan.reblock_cache = std::move(restore_reblock.per_win[wi]);
       if (!ctx.phase2_shared_tables) activate_window(model, windows, ctx, wi, stream, false);
@@ -1182,11 +1196,13 @@ Request make_window_request(const Request& base, std::span<const ContextWindow> 
       const Request cand = build_window_request(base, w, with_pins, false);
       for (const EvalPoint& ev : evals) {
         if (ev.step < s_beg || ev.step >= s_end) continue;
-        const Modulation m = assign_modulation(cand, ev.sigma, diff_threshold_for_step(cand, ev.step));
+        const Modulation m =
+            assign_modulation(cand, ev.sigma, diff_threshold_for_step(cand.sigmas, ev.step, cand.diff_diffusion));
         out.min_timesteps = std::max(out.min_timesteps, int(m.timesteps.size()));
         out.min_ranges = std::max(out.min_ranges, int(m.ranges.size()));
         out.force_row_mod = out.force_row_mod || m.use_row_mod;
         out.force_video_head_t = out.force_video_head_t || !m.video_head_t.empty();
+        out.force_audio_head_t = out.force_audio_head_t || !m.audio_head_t.empty();
       }
     };
     for (const ContextWindow& w : windows) {
@@ -1203,11 +1219,16 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
   if (!base.control_latent.empty())
     throw std::runtime_error("sampler: render_windowed does not support --controlnet yet; use --window-frames 0 or lower --frames/--size");
   if (base.cfg_scale > 1.0f)
-    throw std::runtime_error("sampler: render_windowed does not support CFG (--cfg > 1.0); use --cfg 1.0 or increase --window-frames");
+    throw std::runtime_error("sampler: render_windowed does not support CFG (--cfg > 1.0); use --cfg 1.0 or pass --window-frames 0");
   if (!base.dwd_adapter.empty())
-    throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or increase --window-frames");
+    throw std::runtime_error("sampler: render_windowed does not support --dwd-adapter; disable --dwd-adapter or pass --window-frames 0");
   if (base.stop_after_step > 0)
-    throw std::runtime_error("sampler: render_windowed does not support --stop-after-step; increase --window-frames");
+    throw std::runtime_error("sampler: render_windowed does not support --stop-after-step; pass --window-frames 0");
+  if (!base.guidance.is_default())
+    throw std::runtime_error(
+        "sampler: render_windowed does not support guidance (--guidance / --slg); "
+        "pass --window-frames 0 or drop the guidance flags");
+  model.buffers.video_locked = detail::is_video_locked(base);
   const int steps = int(base.sigmas.size()) - 1;
   if (steps < 1) throw std::runtime_error("sampler: render_windowed needs at least 2 sigmas");
 

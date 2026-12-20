@@ -14,10 +14,13 @@
 namespace tela::engine {
 
 inline constexpr int k_default_video_crf = 16;
+inline constexpr std::string_view k_default_video_codec = "libx264";
 
 struct VideoEncodeOptions {
   int crf = k_default_video_crf;
   std::string pix_fmt = "yuv420p";
+  std::string codec = std::string(k_default_video_codec);
+  std::string preset;
 };
 
 struct Clip {
@@ -28,6 +31,13 @@ struct Clip {
   double fps = 0.0;
   std::vector<float> audio;
   int audio_samples = 0;
+  int audio_rate = 0;
+};
+
+struct ClipProbe {
+  int width = 0, height = 0;
+  double fps = 0;
+  bool has_audio = false;
   int audio_rate = 0;
 };
 
@@ -63,8 +73,12 @@ struct ControlFrames {
 void check_file(const std::filesystem::path& file, const char* what);
 void validate_video_encode(const VideoEncodeOptions& opt);
 int default_video_crf();
+std::string default_video_codec();
+std::string default_video_preset();
 
 Clip read_clip(const std::filesystem::path& video, int max_frames = 0, double target_fps = 24.0);
+// ffprobe fields, no decode
+ClipProbe probe_clip(const std::filesystem::path& file);
 Picture read_picture(const std::filesystem::path& image);
 Pcm read_pcm(const std::filesystem::path& file);
 ControlFrames fit_control_frames(const std::uint8_t* src_rgb, int src_frames, int src_w, int src_h,
@@ -75,8 +89,10 @@ ControlFrames load_control_frames(const std::filesystem::path& path, int target_
 void write_clip(const tela_outputs& outputs, const std::filesystem::path& mp4,
                 const VideoEncodeOptions& encode = {}, double fps = 24.0,
                 std::string_view metadata_comment = {});
+void remux_video_with_audio(const std::filesystem::path& src_video, const float* pcm, int samples, int rate,
+                            const std::filesystem::path& out_path, std::string_view metadata_comment = {});
 void write_image(const tela_outputs& outputs, const std::filesystem::path& image,
-                 std::string_view metadata_json = {});
+                 std::string_view metadata_json = {}, int compression = -1);
 void concat_clips(std::span<const std::filesystem::path> inputs, const std::filesystem::path& mp4,
                   const VideoEncodeOptions& encode = {}, std::string_view metadata_comment = {});
 std::optional<std::string> read_png_metadata(const std::filesystem::path& png);

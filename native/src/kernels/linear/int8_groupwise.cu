@@ -35,10 +35,14 @@ __device__ __forceinline__ float max_nan(float a, float b) {
 
 __device__ __forceinline__ void load_bf16x8(const __nv_bfloat16* ptr, bool aligned16, float (&out)[8]) {
   if (aligned16) {
+#if defined(TELA_HIP)  // tela-amd: no PTX
+    const uint4 raw = *reinterpret_cast<const uint4*>(ptr);
+#else
     uint4 raw;
     asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w)
                  : "l"(ptr));
+#endif
     tela::kernels::unpack_bf16x8(raw, out);
   } else {
 #pragma unroll
@@ -82,7 +86,11 @@ __device__ __forceinline__ void finish_quant_subwarp(const float (&v)[8], bool a
   const std::uint32_t hi = quant_pack_inv_i8x4(v[4], v[5], v[6], v[7], scale, inv_scale);
   tela::l2::store_u32x2_cs(codes_dst, make_uint2(lo, hi));
   if (sub_lane == 0) {
+#if defined(TELA_HIP)  // tela-amd: no PTX
+    *scale_dst = scale;
+#else
     asm volatile("st.global.cs.f32 [%0], %1;" :: "l"(scale_dst), "f"(scale) : "memory");
+#endif
   }
 }
 
@@ -417,7 +425,11 @@ grouped_gemm_k64_kernel(const std::int8_t* __restrict__ a_ptr, const float* __re
       }
 
       // Prevents ptxas from hoisting DEPBAR.LE above kk=0 IMMAs.
+#if defined(TELA_HIP)  // tela-amd: AMDGPU register constraint
+      asm volatile("" :: "v"(dot[k_wm - 1][0][0]) : "memory");
+#else
       asm volatile("" :: "r"(dot[k_wm - 1][0][0]) : "memory");
+#endif
       tela::kernels::cp_async_wait<k_stages - 2>();
       __syncthreads();
 
@@ -497,8 +509,8 @@ grouped_gemm_16x64_kernel(const std::int8_t* __restrict__ a_ptr, const float* __
   constexpr int k_bn = 64;
   constexpr int k_threads = 128;
 
-  __shared__ alignas(16) std::int8_t smem_a[2][k_bm * 64];
-  __shared__ alignas(16) std::int8_t smem_b[2][k_bn * 64];
+  alignas(16) __shared__ std::int8_t smem_a[2][k_bm * 64];  // tela-amd: alignas first (clang HIP)
+  alignas(16) __shared__ std::int8_t smem_b[2][k_bn * 64];  // tela-amd: alignas first (clang HIP)
 
   const int tid = static_cast<int>(threadIdx.x);
   const int warp = tid >> 5;

@@ -7,6 +7,7 @@
 #include "models/common/hessian.h"
 #include "models/common/quantize.h"
 #include "models/common/vram.h"
+#include "models/h3/adaln_prune.h"
 #include "models/h3/dit.h"
 
 #include <algorithm>
@@ -27,7 +28,7 @@
 
 namespace tela::model::detail {
 
-inline constexpr std::string_view root = "model.diffusion_model.";
+inline constexpr std::string_view root = k_h3_default_root;
 
 struct Load {
   const std::filesystem::path& path;
@@ -37,6 +38,7 @@ struct Load {
   cudaStream_t stream;
   ::tela::PinnedUploader* uploader = nullptr;
   std::shared_ptr<const Safetensors> checkpoint_owner{};
+  std::shared_ptr<const UnprunedAdaln> unpruned_adaln{};
   std::string_view root = detail::root;
   const std::filesystem::path* overlay_path = nullptr;
   const Safetensors* overlay = nullptr;
@@ -89,7 +91,12 @@ void swap_row_halves(T* data, int rows, std::size_t row_elems) {
   std::rotate(data, data + half, data + 2 * half);
 }
 
-std::string_view detect_root(const Safetensors& file);
+inline std::string_view detect_root(const Safetensors& file) noexcept { return detect_h3_root(file); }
+inline void validate_unpruned_adaln(const Load& l, std::string_view rel, int rows) {
+  validate_unpruned_adaln_layer(l.file, l.path, std::string(l.root) + std::string(rel), rows);
+}
+void load_adaln_linear(const Load& l, std::string_view rel_prefix, int rows, const __nv_bfloat16*& dst_w,
+                       const float*& dst_b);
 std::string_view detect_overlay_root(const Safetensors& file);
 std::optional<OverlayMatch> resolve_overlay_name(const Safetensors& overlay, std::string_view overlay_root,
                                                  std::string_view rel_name);
@@ -151,6 +158,9 @@ void save_stage_range(Model& model, const Load& l, std::size_t heap_off, const s
                       std::size_t bytes);
 void finish_block(Model& model, Load& l, int i, std::byte* stage_buf);
 std::size_t load_arena_floor_bytes(const Model& model);
+bool heap_contains(const Heap& heap, const void* ptr, std::size_t bytes, std::size_t& out_off) noexcept;
+void read_heap_to_host(const Heap& heap, const void* ptr, std::size_t bytes, void* host_dst,
+                       PinnedUploader* uploader, cudaStream_t stream);
 
 template <class LinearBytesFn, class OnPlanFn, class LoadLinearFn, class OnBlockFn>
 int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_budget_bytes, std::size_t scratch_full,
@@ -285,8 +295,8 @@ int load_dit_blocks(Model& model, Load& l, Heap& scratch, std::size_t effective_
 
 inline bool has_non_block_tensors(const Safetensors& file) {
   const std::string r(detect_root(file));
-  return file.has(r + "adaln_t_table") && file.has(r + "token_refiner.final_norm.weight") &&
-         file.has(r + "condition_proj.weight");
+  const bool has_time = file.has(r + "adaln_t_table") || file.has(r + "time_embedder.proj_in.weight");
+  return has_time && file.has(r + "token_refiner.final_norm.weight") && file.has(r + "condition_proj.weight");
 }
 
 struct ExportBiasSpec {
@@ -295,10 +305,16 @@ struct ExportBiasSpec {
   Dtype out_dtype = Dtype::f32;
 };
 
+struct ExportProjectedAdaln {
+  std::string rel_prefix;
+  int rows = 0;
+};
+
 struct ExportPrefix {
   std::vector<ResolvedTensor> verbatim;
   std::vector<ExportBiasSpec> folded_biases;
   std::vector<lora::Linear> bf16_linears;
+  std::vector<ExportProjectedAdaln> projected_adalns;
   std::vector<TensorSpec> specs;
   std::size_t max_value_bytes = 0;
   std::size_t max_stage_bytes = 0;
@@ -309,14 +325,31 @@ struct ExportPrefix {
 ExportPrefix prepare_export_prefix(const Load& l, const H3Linears& linears, bool inspect_blocks);
 void write_export_prefix(Load& l, const ExportPrefix& prefix, void* d_ref_out, SafetensorsStreamWriter& writer);
 
+struct ActSamples {
+  std::vector<__nv_bfloat16> rows;
+  int m_vid = 0;
+  int m_aud = 0;
+};
+
 struct HessianSource {
+  std::filesystem::path root_dir;
   std::filesystem::path video_dir;
   std::filesystem::path audio_dir;
   std::unordered_map<std::string, hessian::LoadedEntry> video_entries;
   std::unordered_map<std::string, hessian::LoadedEntry> audio_entries;
+  std::optional<Safetensors> video_samples;
+  std::optional<Safetensors> audio_samples;
+  std::optional<Safetensors> combined_samples;
 
   static HessianSource open(const std::filesystem::path& dir);
-  std::vector<float> load_tri(std::string_view layer_prefix, int expected_dim) const;
+  std::vector<float> load_tri(std::string_view layer_prefix, int expected_dim, float av_lambda = 0.25f) const;
+  std::vector<__nv_bfloat16> load_av_act_scales(
+      std::string_view layer_prefix, int expected_dim, float av_lambda = 0.35f, float ratio_cap = 6.0f,
+      hessian::AvScaleMode mode = hessian::AvScaleMode::rms_blend) const;
+  std::pair<std::vector<float>, std::vector<__nv_bfloat16>> load_layer(
+      std::string_view layer_prefix, int expected_dim, float av_lambda, float ratio_cap = 6.0f,
+      hessian::AvScaleMode mode = hessian::AvScaleMode::rms_blend) const;
+  ActSamples load_act_samples(std::string_view layer_prefix, int expected_dim) const;
 };
 
 inline PddConfig detect_pdd_config(const Safetensors& file, const Load& l) {

@@ -68,9 +68,13 @@ __device__ __forceinline__ uint4 pack_s8x16(const float (&v)[16], float inv_scal
 }
 
 __device__ __forceinline__ float ex2_approx_ftz(float x) {
+#if !defined(TELA_HIP)
   float y;
   asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
+#else  // tela-amd: v_exp_f32 has no PTX spelling
+  return exp2f(x);
+#endif
 }
 
 // Cody-Waite 2*pi reduction before hardware __sincosf avoids libm local-memory stack spills.
@@ -89,18 +93,6 @@ __device__ __forceinline__ float sigmoid_f32(float x) {
 
 __device__ __forceinline__ float silu_f32(float x) {
   return x / (1.0f + expf(-x));
-}
-
-__device__ __forceinline__ float block_reduce_sum_256(float v, float* sm8) {
-  return block_reduce_sum<256>(v, sm8);
-}
-
-__device__ __forceinline__ double warp_reduce_sum_f64(double v) {
-  return warp_reduce_sum(v);
-}
-
-__device__ __forceinline__ double block_reduce_sum_256_f64(double v, double* sm8) {
-  return block_reduce_sum<256>(v, sm8);
 }
 
 __device__ __forceinline__ uint32_t float_order_key(float f) {

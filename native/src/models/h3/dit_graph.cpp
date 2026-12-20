@@ -1,5 +1,6 @@
 #include "models/h3/dit_graph.h"
 #include "models/h3/controlnet.h"
+#include "models/h3/dit_liteca.h"
 
 #include "core/check.h"
 #include "core/cuda_raii.h"
@@ -7,6 +8,7 @@
 #include "core/log.h"
 #include "core/perf.h"
 #include "models/common/vram.h"
+#include "nn/linear.h"
 
 #include <algorithm>
 #include <bit>
@@ -42,6 +44,7 @@ std::uint64_t hash_weights(const Model& model) {
   mix_ptr(model.weights.head.audio_b);
 
   for (const Block& blk : model.weights.blocks) {
+    mix(static_cast<std::uint64_t>(blk.format));
     mix_ptr(blk.qkv.codes);
     mix_ptr(blk.qkv.scale);
     mix_ptr(blk.qkv.lora_down);
@@ -72,14 +75,15 @@ int current_graph_device(const Model& model) {
   return dev;
 }
 
-WarmShapeKey make_warm_shape_key(const Model& model, int rows) {
+WarmShapeKey make_warm_shape_key(const Model& model, int rows, bool liteca_accum) {
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
   return {current_graph_device(model), rows, b.qkv_chunk, b.head_groups, b.swiglu_chunk,
-          b.swiglu_quant, p.weights, p.linear, p.dense, p.sparse};
+          b.swiglu_quant, liteca_accum, p.weights, p.linear, p.dense, p.sparse};
 }
 
-GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool has_lagged, cudaStream_t stream) {
+GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool has_lagged, cudaStream_t stream,
+                        const LiteCaPass* liteca) {
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
   return {
@@ -93,6 +97,8 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .range_count = b.range_count,
       .cfg_branch = b.qkv_cfg_branch,
       .has_lagged = has_lagged,
+      .liteca_accum = liteca != nullptr,
+      .liteca_va_begin = liteca ? liteca->va_begin : 0,
       .weights = p.weights,
       .linear = p.linear,
       .dense = p.dense,
@@ -118,6 +124,9 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .step_row_mod_ptr = reinterpret_cast<std::uintptr_t>(b.row_mod ? b.step_row_mod : nullptr),
       .qkv_stats_ptr = reinterpret_cast<std::uintptr_t>(b.qkv_stats),
       .qkv_v_peak_next_ptr = reinterpret_cast<std::uintptr_t>(b.qkv_v_peak_next),
+      .liteca_w_ptr = (liteca && liteca->cache) ? liteca->cache->w_ptr() : 0,
+      .liteca_accum_ptr = (liteca && liteca->cache) ? liteca->cache->accum_ptr() : 0,
+      .liteca_active_hash = (liteca && liteca->cache) ? liteca->cache->graph_hash() : 0,
       .weights_hash = hash_weights(model),
   };
 }
@@ -133,35 +142,6 @@ void stage_step_tables(const Buffers& b, int step, cudaStream_t stream) {
   }
 }
 
-GraphPerfSnapshot take_perf_snapshot() {
-  const perf::State& s = perf::state();
-  return {s.qkv_chunk, s.quant_norm, s.attn_gate, s.swiglu_quant, s.mlp_gate};
-}
-
-void set_perf_fusions(const GraphPerfSnapshot& snap) {
-  perf::State& s = perf::state();
-  s.qkv_chunk = snap.qkv_chunk;
-  s.quant_norm = snap.quant_norm;
-  s.attn_gate = snap.attn_gate;
-  s.swiglu_quant = snap.swiglu_quant;
-  s.mlp_gate = snap.mlp_gate;
-}
-
-void merge_fusion(perf::Fusion& dst, const perf::Fusion& src) {
-  if (!src.seen) return;
-  if (!src.off) dst.hit(true);
-  else dst.hit(false, src.reason, src.warn_off);
-}
-
-void merge_perf_snapshot(const GraphPerfSnapshot& snap) {
-  perf::State& s = perf::state();
-  merge_fusion(s.qkv_chunk, snap.qkv_chunk);
-  merge_fusion(s.quant_norm, snap.quant_norm);
-  merge_fusion(s.attn_gate, snap.attn_gate);
-  merge_fusion(s.swiglu_quant, snap.swiglu_quant);
-  merge_fusion(s.mlp_gate, snap.mlp_gate);
-}
-
 struct StagingGuard {
   bool& flag;
   explicit StagingGuard(bool& f) noexcept : flag(f) { flag = true; }
@@ -172,7 +152,7 @@ struct StagingGuard {
 
 bool all_qkv_stats_valid(const Buffers& b) {
   for (int blk = 0; blk < block_count; ++blk)
-    if (!b.qkv_stats_valid[blk * 2 + b.qkv_cfg_branch]) return false;
+    if (!b.qkv_stats_valid[blk * k_qkv_branches + b.qkv_cfg_branch]) return false;
   return true;
 }
 
@@ -183,67 +163,71 @@ void DitGraphCache::evict_branch(int cfg_branch) noexcept {
 }
 
 GraphGate check_graph_gate(const Model& model, const Request& request, int step, int steps, float sigma,
-                           const plan::Settings& attention, cudaStream_t stream) {
-  if (attention.cuda_graph == plan::CudaGraph::off) return {false, "disabled"};
-  if (gpu::is_paced()) return {false, "gpu_limit"};
-  if (model.hessian_capture != nullptr) return {false, "hessian_capture"};
-  if (stream == nullptr) return {false, "default_stream"};
-  if (model.resident_blocks < block_count) return {false, "streamed_blocks"};
-  if (model.buffers.branch_streamed) return {false, "streamed_branch"};
-  if (request.layout_no_kf.rows > 0) return {false, "dynamic_layout"};
-  if (controlnet::is_on(request, sigma)) return {false, "controlnet"};
+                           const plan::Settings& attention, cudaStream_t stream, std::uint64_t skip_block_mask) {
+  if (attention.cuda_graph == plan::CudaGraph::off) return {false, perf::k_off_user};
+  if (skip_block_mask != 0) return {false, k_off_slg};
+  if (gpu::is_paced()) return {false, perf::k_off_gpu_limit};
+  if (model.hessian_capture != nullptr) return {false, nn::k_off_hessian_capture};
+  if (stream == nullptr) return {false, perf::k_off_default_stream};
+  if (model.resident_blocks < block_count) return {false, perf::k_off_streamed_blocks};
+  if (model.buffers.branch_streamed) return {false, k_off_streamed_branch};
+  if (request.layout_no_kf.rows > 0) return {false, perf::k_off_dynamic_layout};
+  if (request.spectral.active()) return {false, k_off_spectral_trace};
+  if (controlnet::is_on(request, sigma)) return {false, k_off_controlnet};
 
   const layout::Layout& layout = request.layout;
   if (((plan::reuse_max_blocks(attention, block_count) > 0 && step >= attention.reuse_anchor) ||
        plan::ref_cache_active(attention, layout.plan)) &&
       plan::reusable_begin(layout.plan) < layout.rows) {
-    return {false, "reuse_cache"};
+    return {false, k_off_reuse_cache};
   }
 
   const plan::Position at0{.step = step, .steps = steps, .block = 0, .blocks = block_count, .layout = &layout.plan};
-  if (!plan::is_dense_step(attention, at0)) return {false, "spark_reblock"};
+  if (!plan::is_dense_step(attention, at0)) return {false, k_off_spark_reblock};
 
   const int ref_begin = layout.ref_video_begin;
   const int ref_end = std::min(layout.ref_video_end, layout.rows);
-  if (model.ref_lora != nullptr && ref_end > ref_begin) return {false, "ref_lora"};
+  if (model.ref_lora != nullptr && ref_end > ref_begin) return {false, k_off_ref_lora};
 
   const Buffers& b = model.buffers;
   if (b.step_curve == nullptr || b.step_ranges == nullptr || b.timesteps <= 0 || b.range_count <= 0 ||
       b.range_count > b.step_ranges_cap || (b.row_mod != nullptr && b.step_row_mod == nullptr)) {
-    return {false, "no_staging"};
+    return {false, perf::k_off_no_staging};
   }
 
   if (attention.cuda_graph == plan::CudaGraph::auto_) {
     constexpr int k_auto_large_tokens = 16384;
     constexpr int k_auto_min_amortize_steps = 8;
     if (model.profile.facts.cc < 90 && layout.rows > k_auto_large_tokens && steps < k_auto_min_amortize_steps)
-      return {false, "short_run"};
+      return {false, perf::k_off_short_run};
     const std::size_t graph_headroom =
         std::max<std::size_t>(std::size_t(block_count) * (2ull << 20), std::size_t(64) << 20);
     const int dev = current_graph_device(model);
     gpu::NothrowDeviceGuard dev_guard(dev);
     std::size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+      const std::size_t lc_vram = model.liteca_cache ? model.liteca_cache->vram_bytes() : 0;
       const std::size_t owned = vram::sat_add(
           vram::sat_add(model.heap.mapped(), model.branch_heap.mapped()),
-          vram::sat_add(model.arena.capacity(), vram::k_ctx_overhead_bytes));
+          vram::sat_add(vram::sat_add(model.arena.capacity(), lc_vram), vram::k_ctx_overhead_bytes));
       const std::size_t avail =
           model.vram_budget > 0 ? std::min(free_b, vram::sat_sub(model.vram_budget, owned)) : free_b;
-      if (avail < graph_headroom) return {false, "low_vram"};
+      if (avail < graph_headroom) return {false, perf::k_off_low_vram};
     } else {
       (void)cudaGetLastError();
     }
   }
 
-  return {true, nullptr};
+  return {true, perf::k_off_none};
 }
 
 void dispatch_dit_blocks(Model& model, const Request& request, int step, int steps, float sigma,
-                         const plan::Settings& attention, cudaStream_t stream, EagerBlocksFn run_eager, void* ctx) {
+                         const plan::Settings& attention, cudaStream_t stream, EagerBlocksFn run_eager, void* ctx,
+                         std::uint64_t skip_block_mask, const LiteCaPass* liteca) {
   const layout::Layout& layout = request.active_layout(sigma);
-  const GraphGate gate = check_graph_gate(model, request, step, steps, sigma, attention, stream);
+  const GraphGate gate = check_graph_gate(model, request, step, steps, sigma, attention, stream, skip_block_mask);
   if (!gate.eligible) {
-    perf::state().cuda_graph.record_off(gate.reason);
+    perf::state().record_graph_off(gate.reason);
     run_eager(ctx, true);
     return;
   }
@@ -251,90 +235,71 @@ void dispatch_dit_blocks(Model& model, const Request& request, int step, int ste
   if (!model.graph_cache) model.graph_cache = std::make_unique<DitGraphCache>();
   DitGraphCache& cache = *model.graph_cache;
   Buffers& b = model.buffers;
-  const WarmShapeKey shape = make_warm_shape_key(model, layout.rows);
+  const WarmShapeKey shape = make_warm_shape_key(model, layout.rows, liteca != nullptr);
   const bool chunked_qkv = b.qkv_chunk > 0 && linear::is_quantized(model.profile.precision.weights);
   const bool has_lagged = chunked_qkv && all_qkv_stats_valid(b);
 
   if (chunked_qkv && !has_lagged) {
     run_eager(ctx, true);
     cache.mark_warmed(shape);
-    if (steps < 2) perf::state().cuda_graph.record_off("single_step");
+    if (steps < 2) perf::state().record_graph_off(perf::k_off_single_step);
     return;
   }
 
-  const GraphKey key = make_graph_key(model, layout, has_lagged, stream);
+  const GraphKey key = make_graph_key(model, layout, has_lagged, stream, liteca);
   const bool cached = cache.contains(key);
   if (!cached) {
     if (!cache.is_warmed(shape)) {
       run_eager(ctx, true);
       cache.mark_warmed(shape);
-      if (steps < 2) perf::state().cuda_graph.record_off("single_step");
+      if (steps < 2) perf::state().record_graph_off(perf::k_off_single_step);
       return;
     }
     if (attention.cuda_graph == plan::CudaGraph::auto_ && steps < 2) {
-      perf::state().cuda_graph.record_off("single_step");
+      perf::state().record_graph_off(perf::k_off_single_step);
       run_eager(ctx, true);
       return;
     }
   }
 
   stage_step_tables(b, step, stream);
-  GraphPerfSnapshot saved_perf{};
-  std::size_t pdl_before = 0;
-  bool pdl_seen_before = false;
+  perf::FusionList saved_fusions;
   if (!cached) {
-    saved_perf = take_perf_snapshot();
-    set_perf_fusions({});
-    pdl_before = perf::state().pdl.launches.load(std::memory_order_acquire);
-    pdl_seen_before = perf::state().pdl.seen.load(std::memory_order_acquire);
+    saved_fusions = perf::state().snapshot().fusions;
+    perf::state().set_fusions({});
   }
-  auto rollback_capture_perf = [&] {
-    if (cached) return;
-    set_perf_fusions(saved_perf);
-    perf::state().pdl.launches.store(pdl_before, std::memory_order_relaxed);
-    perf::state().pdl.seen.store(pdl_seen_before, std::memory_order_release);
-  };
+  ScopeGuard restore_fusions([&] {
+    if (!cached) perf::state().set_fusions(saved_fusions);
+  });
 
   GraphEntry* entry = nullptr;
-  GraphCaptureResult res{};
-  try {
-    res = capture_or_replay(
-        cache, key, stream,
-        [&] {
-          StagingGuard stage_guard(b.use_step_staging);
-          run_eager(ctx, false);
-        },
-        [&] {
-          GraphPerfSnapshot snap = take_perf_snapshot();
-          const std::size_t pdl_after = perf::state().pdl.launches.load(std::memory_order_acquire);
-          snap.pdl_launches = pdl_after >= pdl_before ? (pdl_after - pdl_before) : 0;
-          set_perf_fusions(saved_perf);
-          return snap;
-        },
-        &entry);
-  } catch (...) {
-    rollback_capture_perf();
-    throw;
-  }
+  const GraphCaptureResult res = capture_or_replay(
+      cache, key, stream,
+      [&] {
+        StagingGuard stage_guard(b.use_step_staging);
+        run_eager(ctx, false);
+      },
+      [&] {
+        perf::FusionList snap = perf::state().snapshot().fusions;
+        perf::state().set_fusions(saved_fusions);
+        return snap;
+      },
+      &entry);
 
   if (res.status == GraphReplay::fallback) {
     (void)cudaGetLastError();
-    rollback_capture_perf();
-    perf::state().cuda_graph.record_off("capture_failed");
-    if (attention.cuda_graph == plan::CudaGraph::on && res.error) perf::state().note("cuda_graph", res.error);
+    if (!cached) perf::state().set_fusions(saved_fusions);
+    restore_fusions.dismiss();
+    if (attention.cuda_graph == plan::CudaGraph::on && res.error) perf::state().note("cuda_graph_error", res.error);
     run_eager(ctx, true);
     return;
   }
 
-  merge_perf_snapshot(entry->payload);
-  const int graph_nodes = entry->node_count;
+  restore_fusions.dismiss();
+  perf::state().merge_fusions(entry->payload);
   if (res.status == GraphReplay::captured) {
-    perf::state().cuda_graph.record_capture(graph_nodes);
-    log("cuda_graph", std::format("captured nodes={} rows={}", graph_nodes, layout.rows));
-  } else if (entry->payload.pdl_launches > 0) {
-    perf::state().pdl.record_launch(entry->payload.pdl_launches);
+    log("cuda_graph", std::format("captured nodes={} rows={}", entry->node_count, layout.rows));
   }
-  perf::state().cuda_graph.record_replay(graph_nodes);
 }
 
 }

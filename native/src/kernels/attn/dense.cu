@@ -312,10 +312,14 @@ __device__ __forceinline__ void scores_and_scale_fp8(uint32_t kt, uint32_t ks_s,
       else if (grp == 0) ldsm4(b[cur ^ 1], kt + swizzle_xor8(4 * 8 + r, col, head_dim));
       mma_s8(s[n], qa[2], b[cur][0], b[cur][1]);
       mma_s8(s[n], qa[3], b[cur][2], b[cur][3]);
+#if defined(TELA_HIP)  // tela-amd: no PTX
+      const float4 kq = *static_cast<const float4*>(tela_hip_shared_ptr(ks_lane + uint32_t((base_n + n) * 64)));
+#else
       float4 kq;
       asm("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];"
           : "=f"(kq.x), "=f"(kq.y), "=f"(kq.z), "=f"(kq.w)
           : "r"(ks_lane + uint32_t((base_n + n) * 64)));
+#endif
       t[base_n + n][0] = fmaf(s32_to_f32_biased(s[n][0]), kq.x, kq.y);
       t[base_n + n][1] = fmaf(s32_to_f32_biased(s[n][1]), kq.z, kq.w);
       t[base_n + n][2] = fmaf(s32_to_f32_biased(s[n][2]), kq.x, kq.y);

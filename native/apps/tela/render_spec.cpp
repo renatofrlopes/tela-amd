@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -133,21 +134,6 @@ bool is_bare_asset_spec(std::string_view value, bool allow_colon_suffix) noexcep
   return true;
 }
 
-fs::path extract_media_option_path(std::string_view value) {
-  const std::string low = ascii_lower(value);
-  if (low.empty() || low == "off" || low == "none") return {};
-  std::string path_str(value);
-  const std::size_t sep = path_str.find_last_of("/\\");
-  while (true) {
-    const std::size_t colon = path_str.rfind(':');
-    if (colon == std::string::npos || (sep != std::string::npos && colon <= sep)) break;
-    const std::string sfx = ascii_lower(std::string_view(path_str).substr(colon + 1));
-    if (sfx == "invert" || sfx.starts_with("grow=") || sfx.starts_with("feather=")) path_str.erase(colon);
-    else break;
-  }
-  return parse::path_from_utf8(path_str);
-}
-
 std::optional<engine::ProbedModel> probe_in_roots(std::string_view model, std::span<const parse::ModelRoot> roots) {
   if (model.empty()) return std::nullopt;
   std::error_code ec;
@@ -186,6 +172,52 @@ void normalize_prompt_file_bytes(std::string& text, const fs::path& file) {
   text.resize(end == std::string::npos ? 0 : end + 1);
 }
 
+bool is_digits(std::string_view sv) {
+  if (sv.empty()) return false;
+  for (char ch : sv)
+    if (ch < '0' || ch > '9') return false;
+  return true;
+}
+
+bool is_signed_digits(std::string_view sv) {
+  if (sv.empty()) return false;
+  return is_digits(sv[0] == '-' ? sv.substr(1) : sv);
+}
+
+bool is_extend_modifier(std::string_view sfx) {
+  return sfx == "soft" || sfx == "audio" || sfx == "no-audio" || sfx == "no_audio" || is_digits(sfx) ||
+         (sfx.starts_with("at=") && is_signed_digits(sfx.substr(3)));
+}
+
+}
+
+std::pair<std::string_view, std::string_view> split_media_option_modifiers(std::string_view value,
+                                                                            std::string_view key) {
+  const bool extend = ascii_lower(key) == "extend";
+  std::size_t end = value.size();
+  const std::size_t sep = value.find_last_of("/\\");
+  const bool drive_relative =
+      value.size() > 1 && value[1] == ':' && std::isalpha(static_cast<unsigned char>(value[0])) != 0;
+  while (true) {
+    const std::size_t colon = value.substr(0, end).rfind(':');
+    if (colon == std::string_view::npos) break;
+    if (drive_relative && colon == 1) break;
+    if (sep != std::string_view::npos && colon <= sep) break;
+    const std::string sfx = ascii_lower(value.substr(colon + 1, end - colon - 1));
+    if (sfx == "invert" || sfx.starts_with("grow=") || sfx.starts_with("feather=") ||
+        (extend && is_extend_modifier(sfx))) {
+      end = colon;
+    } else {
+      break;
+    }
+  }
+  return {value.substr(0, end), value.substr(end)};
+}
+
+fs::path extract_media_option_path(std::string_view value, std::string_view key) {
+  const std::string low = ascii_lower(value);
+  if (low.empty() || low == "off" || low == "none") return {};
+  return parse::path_from_utf8(split_media_option_modifiers(value, key).first);
 }
 
 namespace base64 {
@@ -491,10 +523,58 @@ bool serves_preloaded_codecs(const std::vector<std::string>& engine_options) {
   return true;
 }
 
+bool serves_strict_fastpath(const std::vector<std::string>& engine_options) {
+  for (auto opt = engine_options.rbegin(); opt != engine_options.rend(); ++opt) {
+    const auto [key, value, has_eq] = parse::split_pair(*opt, true);
+    if (has_eq && key == "strict-fastpath") {
+      const std::string low = ascii_lower(value);
+      return !(low == "off" || low == "0" || low == "false" || low == "no");
+    }
+  }
+  return parse::default_strict_fastpath();
+}
+
+std::filesystem::path dub_source_video(const std::vector<std::string>& options) {
+  std::string dub;
+  for (const std::string& opt : options) {
+    const auto [key, value, has_eq] = parse::split_pair(opt, true);
+    if (key == "reset") {
+      const std::string low = ascii_lower(value);
+      if (!has_eq || low.empty() || low == "on" || low == "1" || low == "true") dub.clear();
+    } else if (key == "dub" && has_eq) {
+      const std::string low = ascii_lower(value);
+      if (low.empty() || low == "off" || low == "none") dub.clear();
+      else dub = std::string(value);
+    }
+  }
+  return dub.empty() ? fs::path{} : parse::path_from_utf8(dub);
+}
+
+OwnedOutput copy_output(const tela_outputs& out) {
+  OwnedOutput owned;
+  owned.meta = out;
+  if (out.frames && out.frame_count > 0 && out.width > 0 && out.height > 0) {
+    const std::size_t n = std::size_t(out.frame_count) * out.width * out.height * 3;
+    owned.frames.assign(out.frames, out.frames + n);
+  }
+  if (out.audio && out.audio_samples > 0)
+    owned.audio.assign(out.audio, out.audio + std::size_t(out.audio_samples) * 2);
+  return owned;
+}
+
 void write_output_media(const tela_outputs& outputs, const fs::path& path, const engine::VideoEncodeOptions& encode,
-                        double fps, std::string_view metadata_json) {
-  if (is_image_output_ext(path)) engine::write_image(outputs, path, metadata_json);
-  else engine::write_clip(outputs, path, encode, fps, metadata_json);
+                        double fps, std::string_view metadata_json, const fs::path& remux_video,
+                        int image_compression) {
+  if (!outputs.frames && outputs.audio && outputs.audio_samples > 0) {
+    if (is_image_output_ext(path))
+      throw std::runtime_error("dub: cannot write audio-only output to image path " + parse::utf8_from_path(path));
+    engine::remux_video_with_audio(remux_video, outputs.audio, outputs.audio_samples, outputs.audio_rate, path,
+                                   metadata_json);
+  } else if (is_image_output_ext(path)) {
+    engine::write_image(outputs, path, metadata_json, image_compression);
+  } else {
+    engine::write_clip(outputs, path, encode, fps, metadata_json);
+  }
 }
 
 MetadataMode parse_metadata_mode(std::string_view raw) {
@@ -760,13 +840,29 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
   if (key == "crf") {
     int v = 0;
     if (!read_integer(value, v) || v < 0 || v > 51) throw BadRequest("'crf' must be in 0..51", param);
-    spec.video_encode.crf = v, spec.has_crf = true;
+    spec.video_encode.crf = v, spec.video_flags.has_crf = true;
     return;
   }
   if (key == "pix-fmt") {
     spec.video_encode.pix_fmt = ascii_lower(value);
-    try { engine::validate_video_encode(spec.video_encode); }
+    try { engine::validate_video_encode({.crf = spec.video_encode.crf, .pix_fmt = spec.video_encode.pix_fmt}); }
     catch (const std::exception& e) { throw BadRequest(e.what(), param); }
+    return;
+  }
+  if (key == "video-codec") {
+    spec.video_encode.codec = ascii_lower(value);
+    spec.video_flags.has_codec = true;
+    try { engine::validate_video_encode({.crf = spec.video_encode.crf, .pix_fmt = spec.video_encode.pix_fmt, .codec = spec.video_encode.codec}); }
+    catch (const std::exception& e) { throw BadRequest(e.what(), param); }
+    return;
+  }
+  if (key == "video-preset") {
+    spec.video_encode.preset = ascii_lower(value);
+    spec.video_flags.has_preset = true;
+    try {
+      engine::validate_video_encode(
+          {.crf = spec.video_encode.crf, .pix_fmt = spec.video_encode.pix_fmt, .codec = "auto", .preset = spec.video_encode.preset});
+    } catch (const std::exception& e) { throw BadRequest(e.what(), param); }
     return;
   }
   if (key == "out") {
@@ -794,7 +890,8 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
         !(res.allow_local_paths && !value.starts_with("data:"))) {
       const auto& field = key == "canvas" && value.starts_with("data:") ? key : param;
       try {
-        spec.options.push_back(key + "=" + res.resolve_media(field, value));
+        const auto [media_base, media_suffix] = split_media_option_modifiers(value, key);
+        spec.options.push_back(key + "=" + res.resolve_media(field, media_base) + std::string(media_suffix));
       } catch (BadRequest& e) {
         if (e.param) e.param = param;
         throw;
@@ -872,6 +969,7 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
     }
     const bool must_be_string =
         norm == "prompt" || norm == "prompt-neg" || norm == "model" || norm == "out" || norm == "pix-fmt" ||
+        norm == "video-codec" || norm == "video-preset" ||
         (def && (def->kind == engine::OptionKind::media_input || def->kind == engine::OptionKind::model_asset ||
                  def->kind == engine::OptionKind::host_path));
     if (must_be_string && !val.is_string()) throw BadRequest("'" + raw_key + "' must be a string", raw_key);
@@ -880,6 +978,10 @@ void parse_spec_json(const nlohmann::json& j, RenderSpec& spec, SpecPolicy polic
   }
   if (require_prompt && !has_prompt && !has_prompt_source(spec.options, family))
     throw BadRequest("missing required string field 'prompt'", "prompt");
+  if (spec.video_flags.has_codec || (spec.video_flags.has_preset && policy == SpecPolicy::local_fs)) {
+    try { engine::validate_video_encode(spec.video_encode); }
+    catch (const std::exception& e) { throw BadRequest(e.what(), "video_preset"); }
+  }
 }
 
 nlohmann::json spec_to_json(const RenderSpec& spec) {
@@ -912,9 +1014,12 @@ nlohmann::json spec_to_json(const RenderSpec& spec) {
     }
     if (!opts.empty()) j["options"] = std::move(opts);
   }
-  if (spec.has_crf || spec.video_encode.crf != engine::k_default_video_crf) j["crf"] = spec.video_encode.crf;
+  if (spec.video_flags.has_crf || spec.video_encode.crf != engine::k_default_video_crf) j["crf"] = spec.video_encode.crf;
   if (!spec.video_encode.pix_fmt.empty() && spec.video_encode.pix_fmt != "yuv420p")
     j["pix_fmt"] = spec.video_encode.pix_fmt;
+  if (!spec.video_encode.codec.empty() && spec.video_encode.codec != engine::k_default_video_codec)
+    j["video_codec"] = spec.video_encode.codec;
+  if (!spec.video_encode.preset.empty()) j["video_preset"] = spec.video_encode.preset;
   return j;
 }
 
@@ -969,12 +1074,24 @@ void validate_spec_geometry(const RenderSpec& spec) {
 
 void validate_local_media_inputs(const RenderSpec& spec, const engine::Family* family) {
   check_refs_exist(parse_refs(spec.refs));
+  std::vector<std::pair<std::string, std::string>> active_media;
   for (const std::string& opt : spec.options) {
     const auto [k, v, has_eq] = parse::split_pair(opt, true);
+    if (k == "reset") {
+      const std::string low = ascii_lower(v);
+      if (!has_eq || low.empty() || low == "on" || low == "1" || low == "true") active_media.clear();
+      continue;
+    }
     if (!has_eq) continue;
     const engine::OptionDef* def = find_known_option(k, family);
     if (!def || def->kind != engine::OptionKind::media_input) continue;
-    const fs::path p = extract_media_option_path(v);
+    if (!def->repeatable) {
+      std::erase_if(active_media, [&](const auto& p) { return p.first == k; });
+    }
+    active_media.emplace_back(k, std::string(v));
+  }
+  for (const auto& [k, v] : active_media) {
+    const fs::path p = extract_media_option_path(v, k);
     if (!p.empty() && !fs::exists(p)) {
       std::string label = k;
       std::replace(label.begin(), label.end(), '-', ' ');
@@ -1001,6 +1118,7 @@ void preflight_validate_options(std::span<const std::string> opts, const engine:
       engine::validate_control(parsed, *eff_spec, true);
       engine::validate_dials(parsed, *eff_spec);
       engine::validate_prompt_refs(parsed, *eff_spec);
+      engine::validate_spectral_trace(parsed, *eff_spec);
     }
     if (target && target->validate) { target->validate(parsed); return; }
     std::exception_ptr first_err;
@@ -1089,6 +1207,22 @@ std::vector<std::string> build_effective_options(const ServeOptionPolicy& policy
     if (parse::split_pair(o, true).key != "checkpoint") eff.push_back(o);
   if (!resolved_ckpt.empty() && has_job_ckpt && !suppress_startup_ckpt) eff.push_back("checkpoint=" + resolved_ckpt);
   return eff;
+}
+
+std::vector<std::string> build_shot_options(std::span<const std::string> base_opts,
+                                            std::span<const std::string> shot_opts,
+                                            std::string_view ff_key, std::string_view ff_val,
+                                            std::string_view lf_key, std::string_view lf_val,
+                                            std::string_view prompt_refs_val) {
+  std::vector<std::string> out;
+  out.reserve(1 + base_opts.size() + shot_opts.size() + 3);
+  out.emplace_back("reset=on");
+  out.insert(out.end(), base_opts.begin(), base_opts.end());
+  out.insert(out.end(), shot_opts.begin(), shot_opts.end());
+  if (!ff_key.empty()) out.push_back(std::string(ff_key) + "=" + std::string(ff_val));
+  if (!lf_key.empty()) out.push_back(std::string(lf_key) + "=" + std::string(lf_val));
+  out.push_back("prompt-refs=" + std::string(prompt_refs_val));
+  return out;
 }
 
 std::string checkpoint_format_label(std::string_view name) {
@@ -1191,7 +1325,8 @@ nlohmann::json scan_diffusion_models(std::span<const parse::ModelRoot> roots, st
                       {"video", e.spec.supports_video},
                       {"audio", e.spec.supports_audio},
                       {"controlnet", e.spec.supports_controlnet},
-                      {"dials", e.spec.supports_dials}}},
+                      {"dials", e.spec.supports_dials},
+                      {"spectral", e.spec.supports_spectral_trace}}},
                     {"default_fps", e.spec.default_fps}});
   }
   return {{"object", "list"}, {"data", std::move(data)}};

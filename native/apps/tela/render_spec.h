@@ -43,6 +43,12 @@ struct BadRequest : std::runtime_error {
   std::optional<std::string> code;
 };
 
+struct VideoEncodeFlags {
+  bool has_crf = false;
+  bool has_codec = false;
+  bool has_preset = false;
+};
+
 struct RenderSpec {
   std::string prompt, prompt_neg, model, size, out;
   std::vector<std::string> refs, options;
@@ -51,7 +57,8 @@ struct RenderSpec {
   float cfg = 0.0f;
   std::uint64_t seed = 0;
   engine::VideoEncodeOptions video_encode{};
-  bool has_crf = false;
+  VideoEncodeFlags video_flags{};
+  int output_compression = -1;
   bool is_studio = false;  // tela-amd: a studio page render, so the render lock can report whose turn it is
 };
 
@@ -100,6 +107,7 @@ struct OwnedOutput {
     return v;
   }
 };
+OwnedOutput copy_output(const tela_outputs& out);
 
 struct ScopedTempFiles {
   std::vector<std::filesystem::path> paths;
@@ -139,6 +147,10 @@ std::string encode(std::string_view input);
 std::string decode(std::string_view input);
 }
 
+std::pair<std::string_view, std::string_view> split_media_option_modifiers(std::string_view value,
+                                                                            std::string_view key = {});
+std::filesystem::path extract_media_option_path(std::string_view value, std::string_view key = {});
+
 template <class T>
 inline bool read_integer(std::string_view text, T& out) {
   if (text.empty()) return false;
@@ -176,9 +188,12 @@ inline bool output_needs_ffmpeg(const std::filesystem::path& path) {
   return ext != ".safetensors" && ext != ".png";
 }
 bool serves_preloaded_codecs(const std::vector<std::string>& engine_options);
+bool serves_strict_fastpath(const std::vector<std::string>& engine_options);
+std::filesystem::path dub_source_video(const std::vector<std::string>& options);
 void write_output_media(const tela_outputs& outputs, const std::filesystem::path& path,
                         const engine::VideoEncodeOptions& encode = {}, double fps = 24.0,
-                        std::string_view metadata_json = {});
+                        std::string_view metadata_json = {}, const std::filesystem::path& remux_video = {},
+                        int image_compression = -1);
 MetadataMode parse_metadata_mode(std::string_view raw);
 std::filesystem::path metadata_sidecar_path(const std::filesystem::path& output_path);
 void write_metadata_sidecar(const std::filesystem::path& output_path, const RenderSpec& spec);
@@ -221,6 +236,11 @@ void partition_startup_options(std::span<const std::string> engine_options, Serv
 std::vector<std::string> build_effective_options(const ServeOptionPolicy& policy, const std::string& resolved_ckpt,
                                                  const std::string& target_family,
                                                  std::span<const std::string> job_opts);
+std::vector<std::string> build_shot_options(std::span<const std::string> base_opts,
+                                            std::span<const std::string> shot_opts,
+                                            std::string_view ff_key, std::string_view ff_val,
+                                            std::string_view lf_key, std::string_view lf_val,
+                                            std::string_view prompt_refs_val);
 
 std::string checkpoint_format_label(std::string_view name);
 bool is_probeable_model_entry(const std::filesystem::path& p);

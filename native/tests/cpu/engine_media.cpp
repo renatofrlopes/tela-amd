@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <sstream>
 #include <string>
 
 using namespace tela;
@@ -28,15 +29,127 @@ double psnr(const std::uint8_t* a, const std::uint8_t* b, std::size_t n) {
   return 10 * std::log10(255.0 * 255.0 * double(n) / std::max(sum, 1e-9));
 }
 
-std::string probe_pix_fmt(const fs::path& mp4) {
+double rms(const float* a, std::size_t n) {
+  double sum = 0;
+  for (std::size_t i = 0; i < n; ++i) sum += double(a[i]) * double(a[i]);
+  return std::sqrt(sum / std::max<std::size_t>(n, 1));
+}
+
+struct VideoColorTags {
+  std::string pix_fmt;
+  std::string color_range;
+  std::string color_space;
+  std::string color_transfer;
+  std::string color_primaries;
+};
+
+VideoColorTags probe_video_color_tags(const fs::path& mp4) {
   os::Process proc({"ffprobe", "-v", "error", "-select_streams", "v:0",
-                    "-show_entries", "stream=pix_fmt", "-of", "csv=p=0", mp4.string()},
+                    "-show_entries", "stream=pix_fmt,color_range,color_space,color_transfer,color_primaries",
+                    "-of", "default=noprint_wrappers=1", mp4.string()},
                    false, true);
   const std::vector<std::uint8_t> out = proc.read_all();
   check::require(proc.finish() == 0, "ffprobe failed on " + mp4.string());
-  std::string text(out.begin(), out.end());
-  while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == ' ')) text.pop_back();
-  return text;
+  VideoColorTags tags;
+  std::istringstream in(std::string(out.begin(), out.end()));
+  for (std::string line; std::getline(in, line);) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+    const std::size_t eq = line.find('=');
+    if (eq == std::string::npos) continue;
+    const std::string key = line.substr(0, eq), val = line.substr(eq + 1);
+    if (key == "pix_fmt") tags.pix_fmt = val;
+    else if (key == "color_range") tags.color_range = val;
+    else if (key == "color_space") tags.color_space = val;
+    else if (key == "color_transfer") tags.color_transfer = val;
+    else if (key == "color_primaries") tags.color_primaries = val;
+  }
+  return tags;
+}
+
+void require_bt709_tags(const fs::path& mp4, const std::string& want_pix_fmt, const std::string& label) {
+  const VideoColorTags t = probe_video_color_tags(mp4);
+  check::require(t.pix_fmt == want_pix_fmt, label + ": expected pix_fmt=" + want_pix_fmt + ", got '" + t.pix_fmt + "'");
+  check::require(t.color_range == "tv", label + ": expected color_range=tv, got '" + t.color_range + "'");
+  check::require(t.color_space == "bt709", label + ": expected color_space=bt709, got '" + t.color_space + "'");
+  check::require(t.color_transfer == "bt709", label + ": expected color_transfer=bt709, got '" + t.color_transfer + "'");
+  check::require(t.color_primaries == "bt709", label + ": expected color_primaries=bt709, got '" + t.color_primaries + "'");
+}
+
+void test_mp4_bt709_color_and_vui(const fs::path& dir) {
+  constexpr int w = 64, h = 48, frames = 4;
+  std::vector<std::uint8_t> bars(std::size_t(frames) * h * w * 3);
+  for (int f = 0; f < frames; ++f) {
+    for (int y = 0; y < h; ++y) {
+      for (int x = 0; x < w; ++x) {
+        const std::size_t off = ((std::size_t(f) * h + y) * w + x) * 3;
+        if (x < 22) {
+          bars[off + 0] = 0, bars[off + 1] = 255, bars[off + 2] = 0;
+        } else if (x < 44) {
+          bars[off + 0] = 255, bars[off + 1] = 0, bars[off + 2] = 0;
+        } else {
+          bars[off + 0] = 0, bars[off + 1] = 0, bars[off + 2] = 255;
+        }
+      }
+    }
+  }
+  tela_outputs out{};
+  out.frames = bars.data(), out.frame_count = frames, out.width = w, out.height = h;
+
+  const struct {
+    const char* name;
+    engine::VideoEncodeOptions opt;
+  } cases[] = {
+      {"bt709_yuv420p", {16, "yuv420p"}},
+      {"bt709_yuv444p", {0, "yuv444p"}},
+  };
+  for (const auto& c : cases) {
+    const fs::path mp4 = dir / (std::string(c.name) + ".mp4");
+    engine::write_clip(out, mp4, c.opt);
+    require_bt709_tags(mp4, c.opt.pix_fmt, c.name);
+
+    // Force BT.709 limited-range decode to prove the YUV samples themselves use BT.709 (not BT.601).
+    os::Process dec({"ffmpeg", "-v", "error", "-nostdin", "-i", mp4.string(), "-frames:v", "1",
+                     "-vf", "scale=in_color_matrix=bt709:in_range=tv", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"},
+                    false, true);
+    const std::vector<std::uint8_t> rgb = dec.read_all();
+    check::require(dec.finish() == 0, std::string(c.name) + ": forced BT.709 decode failed");
+    const std::size_t frame_bytes = std::size_t(w) * h * 3;
+    check::require(rgb.size() == frame_bytes, std::string(c.name) + ": unexpected decoded frame size");
+
+    double green_g_sum = 0.0;
+    int green_n = 0;
+    for (int y = 8; y < 40; ++y) {
+      for (int x = 4; x < 18; ++x) {
+        green_g_sum += double(rgb[(std::size_t(y) * w + x) * 3 + 1]);
+        ++green_n;
+      }
+    }
+    const double green_g = green_g_sum / double(green_n);
+    double mae = 0.0;
+    for (std::size_t i = 0; i < frame_bytes; ++i) mae += std::abs(double(rgb[i]) - double(bars[i]));
+    mae /= double(frame_bytes);
+    check::require(green_g > 250.0 && mae < 2.0,
+                   std::string(c.name) + ": BT.709 matrix mismatch (green_g=" + std::to_string(green_g) +
+                       ", mae=" + std::to_string(mae) + ")");
+  }
+
+  // Audio-muxed encode and -c copy concat must preserve all BT.709 VUI/container tags.
+  constexpr int rate = 48000, samples = 8000;
+  std::vector<float> pcm(std::size_t(samples) * 2, 0.f);
+  tela_outputs av_out = out;
+  av_out.audio = pcm.data(), av_out.audio_samples = samples, av_out.audio_rate = rate;
+  const fs::path av_mp4 = dir / "bt709_av.mp4";
+  engine::write_clip(av_out, av_mp4);
+  require_bt709_tags(av_mp4, "yuv420p", "bt709_av");
+
+  const fs::path cat_mp4 = dir / "bt709_concat.mp4";
+  const std::vector<fs::path> parts = {av_mp4, av_mp4};
+  engine::concat_clips(parts, cat_mp4);
+  require_bt709_tags(cat_mp4, "yuv420p", "bt709_concat");
+}
+
+std::string probe_pix_fmt(const fs::path& mp4) {
+  return probe_video_color_tags(mp4).pix_fmt;
 }
 
 bool has_tool(const char* name) {
@@ -315,11 +428,26 @@ int main() {
 
     {
       const engine::VideoEncodeOptions def{};
-      check::require(def.crf == 16 && def.pix_fmt == "yuv420p", "default encode options are crf=16 yuv420p");
+      check::require(def.crf == 16 && def.pix_fmt == "yuv420p" && def.codec == "libx264" && def.preset.empty(),
+                     "default encode options are crf=16 yuv420p libx264");
 
       {
         check::EnvGuard guard("TELA_CRF");
+        check::EnvGuard cguard("TELA_VIDEO_CODEC");
+        check::EnvGuard pguard("TELA_VIDEO_PRESET");
         check::require(engine::default_video_crf() == 16, "unset TELA_CRF defaults to 16");
+        check::require(engine::default_video_codec() == "libx264", "unset TELA_VIDEO_CODEC defaults to libx264");
+        check::require(engine::default_video_preset().empty(), "unset TELA_VIDEO_PRESET defaults to empty");
+        os::set_env("TELA_VIDEO_CODEC", "H264_NVENC");
+        check::require(engine::default_video_codec() == "h264_nvenc", "TELA_VIDEO_CODEC lowercases h264_nvenc");
+        os::set_env("TELA_VIDEO_CODEC", "auto");
+        check::require(engine::default_video_codec() == "auto", "TELA_VIDEO_CODEC accepts auto");
+        os::set_env("TELA_VIDEO_CODEC", "vp9");
+        check::require(check::error_of([] { (void)engine::default_video_codec(); }).find("TELA_VIDEO_CODEC") !=
+                           std::string::npos,
+                       "bad TELA_VIDEO_CODEC rejected");
+        os::set_env("TELA_VIDEO_PRESET", "VeryFast");
+        check::require(engine::default_video_preset() == "veryfast", "TELA_VIDEO_PRESET lowercases");
         os::set_env("TELA_CRF", "0");
         check::require(engine::default_video_crf() == 0, "TELA_CRF=0");
         os::set_env("TELA_CRF", "12");
@@ -356,6 +484,25 @@ int main() {
         check::require(err.find("pix-fmt") != std::string::npos && err.find(std::string("'") + bad_fmt + "'") != std::string::npos,
                        std::string("bad pix_fmt not rejected with value: ") + bad_fmt + " -> " + err);
       }
+      for (const char* bad_codec : {"vp9", "", "libx265", "libx264;echo"}) {
+        const std::string err = check::error_of([&] {
+          engine::validate_video_encode({16, "yuv420p", bad_codec, ""});
+        });
+        check::require(err.find("video-codec") != std::string::npos,
+                       std::string("bad codec not rejected: ") + bad_codec + " -> " + err);
+      }
+      check::require(check::error_of([] {
+                       engine::validate_video_encode({16, "yuv420p", "libx264", "p4"});
+                     }).find("video-preset") != std::string::npos,
+                     "libx264 must reject nvenc preset p4");
+      check::require(check::error_of([] {
+                       engine::validate_video_encode({16, "yuv420p", "h264_nvenc", "veryfast"});
+                     }).find("video-preset") != std::string::npos,
+                     "h264_nvenc must reject x264 preset veryfast");
+      engine::validate_video_encode({16, "yuv420p", "libx264", "veryfast"});
+      engine::validate_video_encode({16, "yuv420p", "h264_nvenc", "p4"});
+      engine::validate_video_encode({16, "yuv420p", "auto", "veryfast"});
+      engine::validate_video_encode({16, "yuv420p", "auto", "p4"});
 
       check::require(has_tool("ffmpeg") && has_tool("ffprobe"), "ffmpeg and ffprobe must be on PATH");
 
@@ -370,6 +517,73 @@ int main() {
                      "default crf=16 PSNR too low");
       check::require(def_back.audio.empty(), "clip written without sound must have no audio track");
 
+      const fs::path fast_mp4 = dir / "x264-veryfast.mp4";
+      engine::write_clip(sout, fast_mp4, {16, "yuv420p", "libx264", "veryfast"});
+      require_bt709_tags(fast_mp4, "yuv420p", "libx264/veryfast");
+      const engine::Clip fast_back = engine::read_clip(fast_mp4);
+      check::require(fast_back.count == sf && psnr(synth.data(), fast_back.frames.data(), synth.size()) > 35.0,
+                     "libx264 veryfast PSNR too low");
+
+      if constexpr (!os::k_is_windows) {
+        const fs::path log_file = dir / "mock_ffmpeg_args.log";
+        const fs::path mock_ff = dir / "mock_ffmpeg.sh";
+        check::write_text(
+            mock_ff,
+            "#!/bin/sh\n"
+            "for a in \"$@\"; do\n"
+            "  if [ \"$a\" = \"-encoders\" ]; then\n"
+            "    printf ' V....D libx264\\n V....D h264_nvenc\\n'\n"
+            "    exit 0\n"
+            "  fi\n"
+            "done\n"
+            "printf '%s\\n' \"$*\" >> \"" +
+                log_file.string() +
+                "\"\n"
+                "if [ -n \"$MOCK_FAIL_NVENC\" ]; then\n"
+                "  for a in \"$@\"; do\n"
+                "    if [ \"$a\" = \"h264_nvenc\" ]; then exit 1; fi\n"
+                "  done\n"
+                "fi\n"
+                "cat > /dev/null\n"
+                "exit 0\n");
+        std::error_code ec;
+        fs::permissions(mock_ff,
+                        fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec,
+                        fs::perm_options::replace, ec);
+        check::EnvGuard ff_guard("TELA_FFMPEG", mock_ff.string());
+        check::EnvGuard fail_guard("MOCK_FAIL_NVENC");
+
+        engine::write_clip(sout, dir / "nvenc_vbr.mp4", {16, "yuv420p", "h264_nvenc", "p4"});
+        engine::write_clip(sout, dir / "nvenc_lossless.mp4", {0, "yuv444p", "h264_nvenc", ""});
+        os::set_env("MOCK_FAIL_NVENC", "1");
+        std::vector<std::uint8_t> large_rgb(std::size_t(2) * 256 * 256 * 3, 0x5a);
+        tela_outputs large_out{};
+        large_out.frames = large_rgb.data(), large_out.frame_count = 2, large_out.width = 256, large_out.height = 256;
+        engine::write_clip(large_out, dir / "auto_fallback.mp4", {16, "yuv420p", "auto", "p2"});
+
+        std::ifstream in(log_file);
+        std::vector<std::string> lines;
+        for (std::string ln; std::getline(in, ln);) lines.push_back(std::move(ln));
+        check::require(lines.size() == 4, "expected 4 mock ffmpeg calls (vbr, lossless, auto nvenc fail, auto x264 fallback)");
+        check::require(lines[0].find("-c:v h264_nvenc") != std::string::npos &&
+                           lines[0].find("-preset p4") != std::string::npos &&
+                           lines[0].find("-rc vbr -cq 16 -b:v 0") != std::string::npos &&
+                           lines[0].find("-colorspace bt709") != std::string::npos &&
+                           lines[0].find("-movflags +faststart") != std::string::npos,
+                       "h264_nvenc VBR args mismatch: " + lines[0]);
+        check::require(lines[1].find("-c:v h264_nvenc") != std::string::npos &&
+                           lines[1].find("-preset p4") != std::string::npos &&
+                           lines[1].find("-tune lossless -rc constqp -qp 0") != std::string::npos &&
+                           lines[1].find("-profile:v high444p") != std::string::npos,
+                       "h264_nvenc lossless yuv444p args mismatch: " + lines[1]);
+        check::require(lines[2].find("-c:v h264_nvenc") != std::string::npos &&
+                           lines[2].find("-preset p2") != std::string::npos,
+                       "auto first attempt must try h264_nvenc: " + lines[2]);
+        check::require(lines[3].find("-c:v libx264") != std::string::npos &&
+                           lines[3].find("-preset veryfast") != std::string::npos,
+                       "auto fallback must retry libx264 with mapped preset veryfast: " + lines[3]);
+      }
+
       const fs::path loss_mp4 = dir / "lossless-yuv444p.mp4";
       engine::write_clip(sout, loss_mp4, {0, "yuv444p"});
       check::require(probe_pix_fmt(loss_mp4) == "yuv444p", "custom write_clip must emit yuv444p");
@@ -379,6 +593,7 @@ int main() {
                   def_fmt.c_str(), loss_psnr);
       check::require(loss_back.count == sf && loss_psnr > 45.0, "crf=0 yuv444p PSNR too low");
 
+      test_mp4_bt709_color_and_vui(dir);
       test_png_and_mp4_metadata(dir);
 
       const struct {
@@ -455,6 +670,84 @@ int main() {
       odd_out.frames = odd_rgb.data(), odd_out.frame_count = sf, odd_out.width = 65, odd_out.height = sh;
       check::require(!check::error_of([&] { engine::write_clip(odd_out, dir / "odd.mp4"); }).empty(),
                      "an odd frame size was written as h264");
+    }
+
+    {
+      constexpr int w = 64, h = 64, frames = 13, rate = 32000;
+      const int samples = int(std::floor(double(frames) * rate / 24.0));
+      std::vector<std::uint8_t> rgb(std::size_t(frames) * w * h * 3);
+      for (int f = 0; f < frames; ++f)
+        for (int y = 0; y < h; ++y)
+          for (int x = 0; x < w; ++x) {
+            const std::size_t off = (std::size_t(f) * w * h + std::size_t(y) * w + x) * 3;
+            rgb[off] = static_cast<std::uint8_t>((x * 3 + f * 17) & 0xFF);
+            rgb[off + 1] = static_cast<std::uint8_t>((y * 3 + f * 9) & 0xFF);
+            rgb[off + 2] = static_cast<std::uint8_t>(((x + y) * 2) & 0xFF);
+          }
+      tela_outputs src_out{};
+      src_out.frames = rgb.data(), src_out.frame_count = frames, src_out.width = w, src_out.height = h;
+      const fs::path src_mp4 = dir / "dub_src.mp4";
+      engine::write_clip(src_out, src_mp4, {}, 24.0, R"({"prompt":"stale source tag"})");
+
+      std::vector<float> sine(std::size_t(samples) * 2);
+      for (int i = 0; i < samples; ++i) {
+        const float v = 0.25f * std::sin(2.f * 3.14159265f * 440.f * float(i) / float(rate));
+        sine[2 * std::size_t(i)] = v;
+        sine[2 * std::size_t(i) + 1] = -v;
+      }
+
+      const fs::path remuxed_mp4 = dir / "dub_remux.mp4";
+      const std::string dub_meta = R"({"prompt":"new dub foley","options":["dub=dub_src.mp4"]})";
+      engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_mp4, dub_meta);
+      require_bt709_tags(remuxed_mp4, "yuv420p", "dub_remux");
+      const std::optional<std::string> got_meta = engine::read_media_comment(remuxed_mp4);
+      check::require(got_meta.has_value() && *got_meta == dub_meta,
+                     "remuxed mp4 embeds new dub metadata comment instead of stale source tag");
+      const fs::path remuxed_clean = dir / "dub_remux_clean.mp4";
+      engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_clean);
+      const std::optional<std::string> cleared_meta = engine::read_media_comment(remuxed_clean);
+      check::require(!cleared_meta.has_value() || cleared_meta->empty(),
+                     "remuxed mp4 with empty metadata clears inherited source comment");
+      for (const auto& entry : fs::directory_iterator(dir)) {
+        const std::string name = entry.path().filename().string();
+        check::require(name.find(".f32") == std::string::npos, "remux left behind temp file: " + name);
+      }
+      const engine::Clip orig = engine::read_clip(src_mp4);
+      const engine::Clip back = engine::read_clip(remuxed_mp4);
+      check::require(orig.count == frames, "source mp4 holds the full non-multiple-of-3 frame count");
+      check::require(back.count == orig.count && back.width == orig.width && back.height == orig.height,
+                     "remuxed mp4 preserves exact video dimensions and frame count");
+      check::require(back.frames == orig.frames, "lossless -c:v copy remux preserves identical decoded video frames");
+      check::require(back.audio_samples > 0 && rms(back.audio.data(), back.audio.size()) > 0.05,
+                     "remuxed mp4 carries non-silent generated audio track");
+
+      const fs::path audio_wav = dir / "dub_only.wav";
+      engine::remux_video_with_audio({}, sine.data(), samples, rate, audio_wav);
+      check::require(fs::exists(audio_wav) && fs::file_size(audio_wav) > 1024,
+                     "audio-only remux writes standalone wav without source video");
+      const engine::Pcm wav_back = engine::read_pcm(audio_wav);
+      check::require(wav_back.count > 0 && rms(wav_back.samples.data(), wav_back.samples.size()) > 0.05,
+                     "standalone wav reads back with matching non-silent audio");
+
+      const fs::path inplace_mp4 = dir / "dub_inplace.mp4";
+      fs::copy_file(src_mp4, inplace_mp4, fs::copy_options::overwrite_existing);
+      engine::remux_video_with_audio(inplace_mp4, sine.data(), samples, rate, inplace_mp4);
+      const engine::Clip inplace_back = engine::read_clip(inplace_mp4);
+      check::require(inplace_back.frames == orig.frames && inplace_back.audio_samples > 0 &&
+                         rms(inplace_back.audio.data(), inplace_back.audio.size()) > 0.05,
+                     "in-place remux atomically replaces source video without corruption");
+
+      const fs::path remuxed_webm = dir / "dub_remux.webm";
+      try {
+        engine::remux_video_with_audio(src_mp4, sine.data(), samples, rate, remuxed_webm);
+        const engine::Clip webm_back = engine::read_clip(remuxed_webm);
+        check::require(webm_back.count == orig.count && webm_back.audio_samples > 0,
+                       "webm remux preserves video and attaches opus audio");
+      } catch (const std::runtime_error& e) {
+        const std::string msg = e.what();
+        check::require(msg.find("ffmpeg remux failed") != std::string::npos && msg.size() > 30,
+                       "webm remux surfaces ffmpeg stderr diagnostics when codec/container rejects h264-in-webm");
+      }
     }
   });
 }
