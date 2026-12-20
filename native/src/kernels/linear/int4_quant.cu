@@ -507,6 +507,30 @@ __global__ void __launch_bounds__(256, kInnerCfg == 1 ? 4 : 3)
       if (tid < kStepM && bm_ot + tid < scale_stride)
         s_x[std::size_t(g) * scale_stride + bm_ot + tid] = (bm_ot + tid < rows) ? sSc[tid] : __float2half(0.f);
 
+#if defined(TELA_HIP)
+      // tela-rocm: the emulated MMA rounds each step, so the summation order is visible. Sum as the fused SwiGLU
+      // epilogue does (epilogue_lora_down_r32 + reduce_lora_t_r32): each group's 256 columns in order from zero, then
+      // the group partials, so the split and fused paths agree bit for bit. A warp owns a row tile instead of a K half.
+      static_assert(kInner <= 2 && kOuter == 1);
+      const int my_it = kInner == 2 ? wk : (wk == 0 ? 0 : -1);
+#pragma unroll
+      for (int it = 0; it < kInner; ++it) {
+        if (it != my_it) continue;
+        float part[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int hq = 0; hq < 4; ++hq) {
+#pragma unroll
+          for (int ks = 0; ks < 4; ++ks) {
+            std::uint32_t b0, b1, a0, a1, a2, a3;
+            ldmatrix_x2(b0, b1, &sL[hq][swz_bf16_64(b_r, ks * 16 + b_c)]);
+            ldmatrix_x4(a0, a1, a2, a3, &sX[hq][swz_bf16_64(it * kTileM + a_r, ks * 16 + a_c)]);
+            mma_bf16_staged_m16n8k16(part[0], part[1], part[2], part[3], a0, a1, a2, a3, b0, b1);
+          }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[ot][it][i] += part[i];
+      }
+#else
       const int q_base = wk * 2;
 #pragma unroll
       for (int qi = 0; qi < 2; ++qi) {
@@ -524,14 +548,29 @@ __global__ void __launch_bounds__(256, kInnerCfg == 1 ? 4 : 3)
           }
         }
       }
+#endif
       __syncthreads();
     }
   }
 
-  float* sRed = reinterpret_cast<float*>(&sX[0][0]);
   const int gid = lane >> 2, t4 = lane & 3;
   const int lr0 = gid, lr1 = gid + 8;
   const int c0 = wn * 8 + t4 * 2;
+#if defined(TELA_HIP)
+#pragma unroll
+  for (int it = 0; it < kInner; ++it) {
+    if (it != (kInner == 2 ? wk : (wk == 0 ? 0 : -1))) continue;
+    const int r0 = bm + it * kTileM + lr0, r1 = bm + it * kTileM + lr1;
+    if (r0 < rows)
+      *reinterpret_cast<__nv_bfloat162*>(t_out + std::size_t(r0) * kR + c0) =
+          __floats2bfloat162_rn(acc[0][it][0], acc[0][it][1]);
+    if (r1 < rows)
+      *reinterpret_cast<__nv_bfloat162*>(t_out + std::size_t(r1) * kR + c0) =
+          __floats2bfloat162_rn(acc[0][it][2], acc[0][it][3]);
+  }
+  return;
+#endif
+  float* sRed = reinterpret_cast<float*>(&sX[0][0]);
 #pragma unroll
   for (int ot = 0; ot < kOuter; ++ot) {
 #pragma unroll

@@ -782,10 +782,10 @@ __device__ __forceinline__ void pack_swiglu(const float (&acc)[4][8][4], std::ui
   for (int mi = 0; mi < 4; ++mi) {
 #pragma unroll
     for (int ni = 0; ni < 4; ++ni) {
-      const __nv_bfloat162 lo = __floats2bfloat162_rn(swiglu(acc[mi][ni][0], acc[mi][ni + 4][0]),
-                                                      swiglu(acc[mi][ni][1], acc[mi][ni + 4][1]));
-      const __nv_bfloat162 hi = __floats2bfloat162_rn(swiglu(acc[mi][ni][2], acc[mi][ni + 4][2]),
-                                                      swiglu(acc[mi][ni][3], acc[mi][ni + 4][3]));
+      const __nv_bfloat162 lo = __floats2bfloat162_rn(fast_swiglu(acc[mi][ni][0], acc[mi][ni + 4][0]),
+                                                      fast_swiglu(acc[mi][ni][1], acc[mi][ni + 4][1]));
+      const __nv_bfloat162 hi = __floats2bfloat162_rn(fast_swiglu(acc[mi][ni][2], acc[mi][ni + 4][2]),
+                                                      fast_swiglu(acc[mi][ni][3], acc[mi][ni + 4][3]));
       memcpy(&out[mi][ni][0], &lo, sizeof(std::uint32_t));
       memcpy(&out[mi][ni][1], &hi, sizeof(std::uint32_t));
     }
