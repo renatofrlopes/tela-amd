@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 using check::require;
 
@@ -292,7 +292,8 @@ void test_resolve_options_and_pack(const fs::path& dir) {
     fs::create_directories(rm_comfy / "refmods");
     fs::create_directories(rm_cwd);
     check::EnvGuard g_home("HOME", rm_home.string()), g_up("USERPROFILE", rm_home.string()),
-                           g_tm("TELA_MODELS"), g_cm("COMFYUI_MODELS");
+                           g_tm("TELA_MODELS"), g_cm("COMFYUI_MODELS"),
+                           g_hf("HF_HOME"), g_hfc("HF_HUB_CACHE"), g_xdg("XDG_CACHE_HOME");
 
     const fs::path comfy_rm = rm_comfy / "refmods" / "comfy_hero.safetensors";
     refmod::save(comfy_rm, std::span(&img, 1));
@@ -321,6 +322,10 @@ void test_resolve_options_and_pack(const fs::path& dir) {
 
   const auto sp = refmod::parse_spec("r25_hero:0.6:3");
   require(sp.path == "r25_hero" && std::abs(sp.strength - 0.6f) < 1e-6f && sp.copies == 3, "parse_spec");
+  const auto sp_url = refmod::parse_spec("https://civitai.com/models/2890588/:0.7:2");
+  require(tela::parse::utf8_from_path(sp_url.path) == "https://civitai.com/models/2890588/" &&
+              std::abs(sp_url.strength - 0.7f) < 1e-6f && sp_url.copies == 2,
+          "parse_spec trailing-slash URL");
   require(!check::error_of([] { (void)refmod::parse_spec("hero:1.5"); }).empty(), "strength > 1 rejected");
   require(!check::error_of([] { (void)refmod::parse_spec("hero:0.5:11"); }).empty(), "copies > 10 rejected");
 
@@ -335,10 +340,10 @@ void test_resolve_options_and_pack(const fs::path& dir) {
   engine::PackSettings ps;
   ps.knots = {1.f, 0.5f, 0.f};
   ps.audio_mode = engine::AudioMode::generate;
-  h3_inputs in{};
+  tela_inputs in{};
   in.width = 256, in.height = 256, in.frames = 5, in.seed = 7, in.prompt = "refmod parity";
   std::vector<std::uint8_t> dummy_rgb(256 * 256 * 3, 128);
-  h3_inputs in_sheet = in;
+  tela_inputs in_sheet = in;
   in_sheet.sheet = dummy_rgb.data(), in_sheet.sheet_width = 256, in_sheet.sheet_height = 256;
 
   engine::Encoded e_sheet;

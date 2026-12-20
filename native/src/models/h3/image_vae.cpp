@@ -4,6 +4,7 @@
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/os.h"
+#include "core/parse.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
@@ -25,36 +26,20 @@
 #include <array>
 #include <cstring>
 #include <initializer_list>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
-namespace h3::vae {
+namespace tela::vae {
 
 namespace {
 
 constexpr int k_img_tile_overlap = 64;
 constexpr int k_max_tile_batch = 32;
-constexpr std::size_t k_upload_slot_bytes = std::size_t(8) << 20;
-
-constexpr std::array<float, k_latent_channels> k_default_latents_mean = {
-    0.858090341091156f,   -0.9606591463088989f, 1.0661640167236328f,  -0.5090325474739075f,
-    -0.2727581858634949f, -1.3675414323806763f, -0.2553254961967468f, -0.26907554268836975f,
-    -0.5376840829849243f, -0.0464097298681736f, 0.6657370328903198f,  0.19690127670764923f,
-    -0.5460608005523682f, -0.4035342037677765f, -0.23683024942874908f, 0.25928452610969543f,
-    -0.30133944749832153f, 0.211341992020607f,  -1.1206848621368408f, 0.3581933379173279f,
-    -0.04225143790245056f, 0.2604829967021942f, 0.22864092886447906f, 0.7056031823158264f,
-};
-
-constexpr std::array<float, k_latent_channels> k_default_latents_std = {
-    1.2223774194717407f,  1.2767263650894165f,  1.68317747116088865f, 1.7549455165863037f,
-    1.5636216402053833f,  2.194143533706665f,   0.96531379222869875f, 1.05698859691619875f,
-    0.841948926448822f,   0.7729952931404114f,  1.8955937623977661f,  0.946841835975647f,
-    0.7996809482574463f,  0.44988900423049925f, 0.7197399735450745f,  0.69362932443618775f,
-    2.961095094680786f,   2.7694199085235595f,  3.0496184825897215f,  2.1088054180145265f,
-    3.276226282119751f,   3.1627357006073f,     2.28168129920959475f, 2.6127843856811525f,
-};
+constexpr std::size_t k_upload_slot_bytes = std::size_t(32) << 20;
 
 struct ImageStatic {
   float *latents_mean = nullptr, *latents_std = nullptr;
@@ -70,24 +55,6 @@ struct ImageStatic {
     s.latents_std = b.alloc<float>(k_latent_channels, 64);
     carve_vit_static(b, s, {layers, k_img_dim, k_img_reg_tokens, k_img_proj_dim, 64, 128});
     return s;
-  }
-};
-
-struct ImageLayer {
-  __half *qkv_w = nullptr, *qkv_b = nullptr, *out_w = nullptr, *out_b = nullptr;
-  __half *w1_w = nullptr, *w1_b = nullptr, *w2_w = nullptr, *w2_b = nullptr;
-
-  static ImageLayer carve(Bump& b) {
-    return {
-        .qkv_w = b.alloc<__half>(std::size_t(k_img_qkv_dim) * k_img_dim, 128),
-        .qkv_b = b.alloc<__half>(k_img_qkv_dim, 128),
-        .out_w = b.alloc<__half>(std::size_t(k_img_dim) * k_img_dim, 128),
-        .out_b = b.alloc<__half>(k_img_dim, 128),
-        .w1_w = b.alloc<__half>(std::size_t(k_img_ff_w1_dim) * k_img_dim, 128),
-        .w1_b = b.alloc<__half>(k_img_ff_w1_dim, 128),
-        .w2_w = b.alloc<__half>(std::size_t(k_img_dim) * k_img_ff_dim, 128),
-        .w2_b = b.alloc<__half>(k_img_dim, 128),
-    };
   }
 };
 
@@ -107,7 +74,7 @@ void gemm_f16(nn::Ctx& c, const __half* w, const __half* x, __half* y, const __h
                      .workspace = ws.data, .workspace_bytes = ws.bytes});
 }
 
-void run_image_layer(nn::Ctx& c, int layer, const ImageLayer& lw, const ImageStatic& sw, nn::Tensor<__half> x,
+void run_image_layer(nn::Ctx& c, int layer, const VitFp16Layer& lw, const ImageStatic& sw, nn::Tensor<__half> x,
                      const float2* rope, const std::int32_t* segs, const nn::Workspace& blas_ws, int batch_tiles) {
   const int rows = x.rows;
   const std::size_t v_off = std::size_t(layer) * k_img_dim;
@@ -125,7 +92,7 @@ void run_image_layer(nn::Ctx& c, int layer, const ImageLayer& lw, const ImageSta
                       .with_segments(segs, batch_tiles));
 
     gemm_f16(c, lw.out_w, attn.data, norm.data, lw.out_b, rows, k_img_dim, k_img_dim, blas_ws);
-    if (!c.is_measuring()) launch_add_scaled_f16(x.data, norm.data, vec(sw.scale1), rows, c.stream);
+    if (!c.is_measuring()) launch_add_scaled_f16(x.data, norm.data, vec(sw.scale1), rows, k_img_dim, c.stream);
   }
 
   {
@@ -134,15 +101,16 @@ void run_image_layer(nn::Ctx& c, int layer, const ImageLayer& lw, const ImageSta
     auto w1 = c.alloc<__half>(rows, k_img_ff_w1_dim);
     gemm_f16(c, lw.w1_w, norm.data, w1.data, lw.w1_b, rows, k_img_ff_w1_dim, k_img_dim, blas_ws);
     auto mid = c.alloc<__half>(rows, k_img_ff_dim);
-    if (!c.is_measuring()) launch_swiglu_f16(w1.data, rows, mid.data, c.stream);
+    if (!c.is_measuring()) launch_swiglu_f16(w1.data, rows, k_img_ff_dim, mid.data, c.stream);
     gemm_f16(c, lw.w2_w, mid.data, norm.data, lw.w2_b, rows, k_img_dim, k_img_ff_dim, blas_ws);
-    if (!c.is_measuring()) launch_add_scaled_f16(x.data, norm.data, vec(sw.scale2), rows, c.stream);
+    if (!c.is_measuring()) launch_add_scaled_f16(x.data, norm.data, vec(sw.scale2), rows, k_img_dim, c.stream);
   }
 }
 
 void run_decode(nn::Ctx& c, const ImagePlan& p, std::size_t static_bytes, std::size_t layer_bytes, int layers,
                 const std::byte* host_static, const LayerTable* table, PinnedUploader* uploader,
-                const float* latent, std::vector<int>* tile_yx_host, std::vector<std::uint8_t>* out_host) {
+                const float* latent, std::vector<int>* tile_yx_host, std::vector<std::uint8_t>* out_host,
+                std::byte* pinned_d2h = nullptr) {
   const std::size_t weights_bytes = static_bytes + std::size_t(p.resident ? layers : k_ring_slots) * layer_bytes;
   const int max_oy = p.y_tiles.overlap.empty() ? 0 : *std::max_element(p.y_tiles.overlap.begin(), p.y_tiles.overlap.end());
   const int max_ox = p.x_tiles.overlap.empty() ? 0 : *std::max_element(p.x_tiles.overlap.begin(), p.x_tiles.overlap.end());
@@ -164,11 +132,6 @@ void run_decode(nn::Ctx& c, const ImagePlan& p, std::size_t static_bytes, std::s
     Bump sb = Bump::over(weights_base, static_bytes);
     sw = ImageStatic::carve(sb, layers);
     uploader->upload(weights_base, host_static, static_bytes, c.stream);
-    if (p.resident) {
-      for (int l = 0; l < layers; ++l) {
-        uploader->upload(weights_base + static_bytes + std::size_t(l) * layer_bytes, table->source(l), c.stream);
-      }
-    }
     uploader->upload(dev_latent.data, latent, dev_latent.bytes(), c.stream);
     for (int i = 0; i < p.ny; ++i) {
       for (int j = 0; j < p.nx; ++j) {
@@ -180,6 +143,10 @@ void run_decode(nn::Ctx& c, const ImagePlan& p, std::size_t static_bytes, std::s
     CUDA_CHECK(cudaMemcpyAsync(dev_tile_yx.data, tile_yx_host->data(), dev_tile_yx.bytes(), cudaMemcpyHostToDevice,
                                c.stream));
     launch_build_rope_2d(p.batch_max, p.th_lat, p.tw_lat, dev_rope.data, dev_segs.data, c.stream);
+    if (p.resident) {
+      for (int l = 0; l < layers; ++l)
+        uploader->upload(weights_base + static_bytes + std::size_t(l) * layer_bytes, table->source(l), c.stream);
+    }
   }
 
   int out_y = 0, out_x = 0;
@@ -213,12 +180,12 @@ void run_decode(nn::Ctx& c, const ImagePlan& p, std::size_t static_bytes, std::s
 
     for (int l = 0; l < (c.is_measuring() ? 1 : layers); ++l) {
       Ring::Guard lease;
-      ImageLayer lw{};
+      VitFp16Layer lw{};
       if (!c.is_measuring()) {
         const std::byte* l_ptr = p.resident ? (weights_base + static_bytes + std::size_t(l) * layer_bytes)
                                             : (lease = ring->lease(pass * layers + l)).ptr;
         Bump lb = Bump::over(const_cast<std::byte*>(l_ptr), layer_bytes);
-        lw = ImageLayer::carve(lb);
+        lw = VitFp16Layer::carve(lb, k_img_dim, k_img_ff_dim);
       }
       run_image_layer(c, l, lw, sw, x, dev_rope.data, dev_segs.data, blas_ws, batch_tiles);
     }
@@ -246,7 +213,8 @@ void run_decode(nn::Ctx& c, const ImagePlan& p, std::size_t static_bytes, std::s
   auto dev_out_u8 = c.alloc<std::uint8_t>(p.H, p.W * k_rgb_channels);
   if (!c.is_measuring()) {
     launch_finalize_frames(dev_canvas.data, 1, p.H, p.W, dev_out_u8.data, nullptr, c.stream);
-    CUDA_CHECK(cudaMemcpyAsync(out_host->data(), dev_out_u8.data, out_host->size(), cudaMemcpyDeviceToHost, c.stream));
+    void* dst_host = pinned_d2h ? static_cast<void*>(pinned_d2h) : static_cast<void*>(out_host->data());
+    CUDA_CHECK(cudaMemcpyAsync(dst_host, dev_out_u8.data, out_host->size(), cudaMemcpyDeviceToHost, c.stream));
   }
 }
 
@@ -327,8 +295,36 @@ ImageHeaderInfo inspect_image_header(const Safetensors& st, const std::filesyste
   (void)ImageStatic::carve(ms, info.layers);
   info.static_bytes = ms.bytes(256);
   Bump ml = Bump::measure();
-  (void)ImageLayer::carve(ml);
+  (void)VitFp16Layer::carve(ml, k_img_dim, k_img_ff_dim);
   info.layer_bytes = ml.bytes(256);
+  return info;
+}
+
+struct HeaderCacheEntry {
+  std::uintmax_t size = 0;
+  std::filesystem::file_time_type mtime{};
+  ImageHeaderInfo info{};
+};
+
+ImageHeaderInfo cached_image_header(const std::filesystem::path& path) {
+  std::error_code sz_ec, mt_ec;
+  const std::uintmax_t sz = std::filesystem::file_size(path, sz_ec);
+  const auto mt = std::filesystem::last_write_time(path, mt_ec);
+  const bool stamp_ok = !sz_ec && !mt_ec;
+  const std::string key = parse::utf8_from_path(path);
+  static std::mutex mu;
+  static std::unordered_map<std::string, HeaderCacheEntry> cache;
+  if (stamp_ok) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (auto it = cache.find(key); it != cache.end() && it->second.size == sz && it->second.mtime == mt)
+      return it->second.info;
+  }
+  const Safetensors st(path);
+  const ImageHeaderInfo info = inspect_image_header(st, path);
+  if (stamp_ok) {
+    std::lock_guard<std::mutex> lk(mu);
+    cache[key] = {sz, mt, info};
+  }
   return info;
 }
 
@@ -339,6 +335,7 @@ struct ImageDecoder::Impl {
   std::size_t static_bytes = 0, layer_bytes = 0, vram_budget_bytes = 0;
   std::unique_ptr<Pinned> static_buf;
   LayerTable table;
+  mutable std::unique_ptr<Pinned> pinned_out;
   mutable PinnedUploader uploader;
 
   explicit Impl(int threads = PinnedUploader::k_default_threads)
@@ -385,7 +382,7 @@ struct ImageDecoder::Impl {
       queue_or_convert(st, p + "scale2", {k_img_dim}, sw.scale2 + off, batch);
 
       Bump lb = Bump::over(table.stage(l), layer_bytes);
-      ImageLayer lw = ImageLayer::carve(lb);
+      VitFp16Layer lw = VitFp16Layer::carve(lb, k_img_dim, k_img_ff_dim);
       queue_or_convert(st, p + "attn.to_qkv.weight", {k_img_qkv_dim, k_img_dim}, lw.qkv_w, batch);
       queue_or_convert(st, p + "attn.to_qkv.bias", {k_img_qkv_dim}, lw.qkv_b, batch);
       queue_or_convert(st, p + "attn.to_out.weight", {k_img_dim, k_img_dim}, lw.out_w, batch);
@@ -422,16 +419,14 @@ bool ImageDecoder::is_image_vae_file(const std::filesystem::path& path) {
 }
 
 std::size_t ImageDecoder::host_bytes(const std::filesystem::path& checkpoint) {
-  const Safetensors st(checkpoint);
-  const ImageHeaderInfo info = inspect_image_header(st, checkpoint);
+  const ImageHeaderInfo info = cached_image_header(checkpoint);
   return info.static_bytes + LayerTable::ram_bytes(info.layer_bytes, info.layers);
 }
 
 std::size_t ImageDecoder::scratch_bytes(const std::filesystem::path& checkpoint, int h_lat, int w_lat,
                                         std::size_t vram_budget) {
   if (h_lat <= 0 || w_lat <= 0) throw std::invalid_argument("ImageDecoder::scratch_bytes: non-positive dimensions");
-  const Safetensors st(checkpoint);
-  const ImageHeaderInfo info = inspect_image_header(st, checkpoint);
+  const ImageHeaderInfo info = cached_image_header(checkpoint);
   return make_plan(h_lat, w_lat, info.static_bytes, info.layer_bytes, info.layers, vram_budget).scratch_bytes;
 }
 
@@ -447,8 +442,14 @@ ImageDecoder::ImageDecoder(std::unique_ptr<Impl> impl) noexcept : impl_(std::mov
 ImageDecoder::~ImageDecoder() = default;
 int ImageDecoder::num_layers() const { return impl_->layers; }
 int ImageDecoder::dim() const { return k_img_dim; }
+std::size_t ImageDecoder::host_bytes() const noexcept {
+  return impl_->static_bytes + LayerTable::ram_bytes(impl_->layer_bytes, impl_->layers);
+}
 void ImageDecoder::set_vram_budget(std::size_t bytes) { impl_->vram_budget_bytes = bytes; }
-void ImageDecoder::release_gpu() const noexcept { impl_->uploader.release_gpu(); }
+void ImageDecoder::release_gpu() const noexcept {
+  impl_->uploader.release_gpu();
+  impl_->pinned_out.reset();
+}
 
 std::size_t ImageDecoder::scratch_bytes(int h_lat, int w_lat) const {
   if (h_lat <= 0 || w_lat <= 0) throw std::invalid_argument("ImageDecoder::scratch_bytes: non-positive dimensions");
@@ -471,14 +472,23 @@ std::vector<std::uint8_t> ImageDecoder::decode(const float* latent, int h_lat, i
   if (!p.resident) (void)impl_->table.pin(0, "image_vae_pin");
   Pinned::UnpinGuard unpin_guard(!p.resident ? impl_->table.ram() : nullptr);
 
-  std::vector<std::uint8_t> out_u8(std::size_t(p.H) * p.W * k_rgb_channels);
+  const std::size_t out_bytes = std::size_t(p.H) * p.W * k_rgb_channels;
+  if (!impl_->pinned_out || impl_->pinned_out->size() < out_bytes) {
+    impl_->pinned_out.reset();
+    impl_->pinned_out = try_pin(out_bytes, os::host_pin_headroom_bytes());
+    if (impl_->pinned_out && !impl_->pinned_out->is_pinned()) impl_->pinned_out.reset();
+  }
+  std::byte* pinned_d2h = (impl_->pinned_out && impl_->pinned_out->is_pinned()) ? impl_->pinned_out->data() : nullptr;
+
+  std::vector<std::uint8_t> out_u8(out_bytes);
   std::vector<int> tile_yx(std::size_t(p.total_tiles) * 2);
   gpu::StreamSyncGuard sync_guard(stream);
   PinnedUploader::DrainGuard drain_guard(impl_->uploader);
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
   run_decode(c, p, impl_->static_bytes, impl_->layer_bytes, impl_->layers, impl_->static_buf->data(),
-             &impl_->table, &impl_->uploader, latent, &tile_yx, &out_u8);
+             &impl_->table, &impl_->uploader, latent, &tile_yx, &out_u8, pinned_d2h);
   gpu::sync_download(stream);
+  if (pinned_d2h) std::memcpy(out_u8.data(), pinned_d2h, out_bytes);
   impl_->uploader.drain();
   sync_guard.dismiss();
   return out_u8;

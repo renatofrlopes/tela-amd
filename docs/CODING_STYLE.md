@@ -24,7 +24,7 @@ Do not accept messy code merely because it works. Always prioritize structural s
    ```cpp
    // GOOD split: one unchanged public header, pure domain subfiles, zero fat internal.h.
    // core/os.h
-   namespace h3::os {
+   namespace tela::os {
    HostMemInfo host_mem_info() noexcept;                                // core/os/mem.cpp
    int run_subprocess_stdin(const std::vector<std::string>& args, ...); // core/os/proc.cpp
    bool is_tty(int fd) noexcept;                                        // core/os/term.cpp
@@ -72,13 +72,21 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> app
   - Every model family owns ONE config header (`models/<family>/config.h`) or `Config::load(const Safetensors&)` probe as its single source of truth for layer counts, dims, heads, channels, and defaults.
   - Family options live in `models/<family>/options.{h,cpp}` extending `engine::Options` via `extra`; prompt templates live in `models/<family>/prompt_format.{h,cpp}` calling `Tokenizer::special_id()`.
   - Shared layers (`core/`, `kernels/`, `nn/`, `lora/`, `plan/`, `models/common/`, `engine/`, `apps/tela/`) NEVER hardcode model dimensions or magic byte literals — pass dims via value structs or explicit parameters, query `ModelSpec`, and derive byte budgets from `Placer` / `nn::Ctx::measure()` / `Slots`.
-- **Explicit per-model CMake targets:** List sources explicitly for `h3_nn`, `h3_common`, and each model target — zero `GLOB_RECURSE` on `models/`. Keep standalone `tela_w4a4` isolated.
+- **Explicit per-model CMake targets:** List sources explicitly for `tela_nn`, `tela_common`, and each model target — zero `GLOB_RECURSE` on `models/`. Keep standalone `tela_w4a4` isolated.
 - **Move-only RAII, `nn::Ctx`, convergent mutators & single-source planning:**
   - Every GPU/host resource (`gpu::Stream`, `gpu::Event`, `gpu::DeviceGuard`, `Ring::Guard`, `Ring::DualGuard`, `Heap`, `Arena`, `Pinned`) is move-only (`= delete` copy) with `noexcept` teardown. Use `Ring::lease_pair(p0, p1)` (`DualGuard`) whenever two ring pieces are live simultaneously so teardown and partial-failure rollback stay FIFO.
   - Size every scratch arena through `nn::Ctx::measure()` and execute through `nn::Ctx::over(ptr, bytes, stream)` with scoped `c.scope()` lifetimes. Never pass a fake 0-byte `Ctx::over(ptr, 0, stream)` or keep legacy raw scratch structs alongside it.
   - Memory and residency mutators must be **bidirectional and convergent** (`Heap::pin_host_tail(from_bytes)`, `set_vram_budget(bytes)`), handling grow, shrink, and reset cleanly — never one-way `shrink_X()` mutators.
   - Route every stage's VRAM budget and residency selection through model-agnostic `models/common/vram.{h,cpp}` (`vram::usable_bytes()`, `vram::fit_resident()`, `vram::pick()`).
   - Every shape/topology/precision knob (`device`, `rows`, `qkv_chunk`, `head_groups`, `swiglu_chunk`, precision) MUST be a member of both `WarmShapeKey` and `GraphKey`; live binding addresses (`buffer pointers`, `stream`, `weights_hash`) MUST be members of `GraphKey`, and any residency/shape transition must clear `graph_cache`.
+
+### Porting a New Model Family — Unified Memory & Multi-Request Contract
+
+Every model family pipeline in `models/<family>/` must obey four non-negotiable residency invariants:
+1. **Zero persistent phase scratch across requests:** Share the pipeline `Arena` or release transient activation/conditioning scratch at stage exit via `ScopeGuard` so idle VRAM holds only retained weights.
+2. **One unified phase-transition eviction seam:** Route every stage handoff through one budget-checked helper that evicts all competing stages against the full incoming footprint (`resident_heap + ring_arena + workspace`, including `resident_blocks == 0`) with zero duplicated magic slack constants.
+3. **Mandatory `rebudget()` on DiT restore/unpark:** Never blindly remap stale `resident_blocks_` on restore; re-evaluate `vram::usable_bytes()` + `vram::pick_ring_plan()` against live VRAM and peer residency.
+4. **Mandatory tight-budget multi-request serve test:** Ship an L0 regression test running 2+ consecutive `Pipeline::render()` requests under a tight `--vram-budget` simulating a 12 GB GPU across resident, parked, and `resident_blocks == 0` streamed paths.
 
 ---
 
@@ -88,7 +96,7 @@ core/ -> kernels/ -> lora/ -> nn/ -> models/{common,<family>}/ -> engine/ -> app
 - **Keep `.h` and `.cpp` NVCC-free.** Put host interfaces/code in `.h`/`.cpp` (compiled by `g++`/`clang++`/`cl`; CUDA Toolkit C headers like `<cuda_runtime_api.h>` and `<cuda_bf16.h>` are allowed, but zero `__device__`, `__global__`, `<<<>>>`, or PTX) and device/PTX templates strictly in `.cu`/`.cuh`.
 - **Explicit bounds everywhere.** Every arena, ring, cache, and loop carries an explicit byte or count bound (`Bump::limit`, `slot_bytes`, `k_max_*`). Zero unbounded host or VRAM allocations inside render loops.
 - **Short functions (~60 lines max).** Split by execution phase (`validate -> plan -> launch`), not arbitrary one-line wrappers.
-- **Runtime hardware dispatch, device-only ISA guards.** Select kernels, tiles, grids, and precision at runtime from `gpu::Facts` (`cc`, `sms`, `l2`, `smem`, `vram`, `has_fp8`, `has_fp4`) — never `#ifdef` or `if (sms >= 100)` / `if (cc == 89)` GPU-model branches in host code. `#if __CUDA_ARCH__ >= 890` is allowed **only** inside low-level `.cu`/`.cuh` PTX/intrinsic leaves.
+- **Runtime hardware dispatch, device-only ISA guards.** Select kernels, tiles, grids, and precision at runtime from `gpu::Facts` (`cc`, `sms`, `l2`, `smem`, `vram`, `has_fp8`, `has_fp4`) — never `#ifdef` or `if (sms >= 100)` / `if (cc == 89)` GPU-model branches in host code. `#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890` is allowed **only** inside low-level `.cu`/`.cuh` PTX/intrinsic leaves (always guard with `defined(__CUDA_ARCH__)`).
 
 ```cpp
 // BAD: speculative virtual hierarchy + 1-line pass-through forwarder
@@ -114,7 +122,7 @@ void launch_head(const StepHead& h, DeviceBuf& scratch, cudaStream_t s) {
 ## 4. Naming, Types & Units (Zero Stutter)
 
 - **Namespace = noun, function = 1–2 word verb.** Never repeat the module or type name, never use vague verbs (`put`, `place`, `do_work`), and never write opaque booleans (`fast_lagged`).
-- **Avoid `std::` / C collisions.** Keep 1-word verbs as methods (`heap.trim()`, `ring.acquire()`) or sub-namespace-qualified calls (`lora::fold()`, `geometry::fit_mp()`). Never put bare `move`, `swap`, `copy`, `open`, `close`, or `free` in root namespace. `extern "C"` ABI symbols always keep the flat prefix (`tela_*` / `h3_*`).
+- **Avoid `std::` / C collisions.** Keep 1-word verbs as methods (`heap.trim()`, `ring.acquire()`) or sub-namespace-qualified calls (`lora::fold()`, `geometry::fit_mp()`). Never put bare `move`, `swap`, `copy`, `open`, `close`, or `free` in root namespace. `extern "C"` ABI symbols always keep the flat prefix (`tela_*`).
 - **Units last, descending significance (`TIGER_STYLE`).** Attach `_bytes`, `_ms`, `_rows`, `_elems`, `_mb` when units are non-obvious, qualifiers last (`vram_bytes_max`, `step_ms`, `slot_stride_bytes`, `workspace_bytes`).
 - **Signed dims, 64-bit byte math.** Use `int` for tensor dimensions and loop indices (`rows`, `cols`, `heads`, `step`); promote to `std::size_t` before multiplying for byte offsets (`std::size_t(rows) * cols * sizeof(T)`) to prevent 32-bit overflow.
 - **Casing:** `PascalCase` types/enums, `snake_case` functions/variables/enum values, `member_` trailing underscore for private fields, `k_...` for `constexpr` constants.
@@ -142,6 +150,29 @@ Keep lifecycle and execution entry points uniform across every model family (`h3
 | **Codecs / VAEs** | `vae::Encoder`, `vae::Decoder`, `vae::ImageDecoder`, `audio_vae::*`, `SolH3DWDHead` | `load`, `encode`, `decode` | Static `T::load(...)` returns `std::unique_ptr<T>`; overloaded `encode(...)` / `decode(...)` on distinct input types. |
 | **Layers** | `nn::` | `forward` (`operator()`) | Stateless layer compute over `nn::Ctx` (`RmsNorm`, `LayerNorm`, `Linear`, `Mlp`). |
 
+### Model Folder & File Layout
+
+Every folder under `native/src/models/` follows one zero-stutter file layout:
+
+- **Entry header carries the component name:** Shared encoders and VAEs keep the folder name on their public entry pair, such as `models/qwen3vl/qwen3vl.h`, `models/wan_vae/wan_vae.h`, or `models/t5gemma/t5gemma.h`. That keeps `#include "models/<name>/<name>.h"` unambiguous across include lists, build logs, and IDE tabs. Full generative pipelines use uniform `pipeline.h`, `config.h`, and `options.h` entry points instead.
+- **Sibling files drop the folder name:** The folder already carries the namespace. Name sibling files `weights.cpp`, `tokens.{h,cpp}`, `encode.cpp`, and `kernels/ops.{h,cu}` — never `qwen3vl_weights.cpp` or `qwen3vl_kernels.cu`.
+- **Sub-component prefixes stay only for distinct sub-models:** Keep prefixes such as `dit_weights.cpp`, `vae_weights.cpp`, or `audio_vae_weights.cpp` when one family folder holds multiple sub-models. Never smash unrelated files together or cross host `.cpp` and CUDA `.cu` CMake target boundaries just to force fewer files.
+
+| Role | Full Model Family (`models/<family>/`) | Shared Component (`models/<component>/`) |
+| --- | --- | --- |
+| **Public entry** | `config.h`, `options.{h,cpp}`, `pipeline.{h,cpp}` | `<component>.h`, `<component>.cpp` |
+| **Backbone & weights** | `dit.{h,cpp}`, `dit_weights.cpp` | `weights.cpp` |
+| **Optional sub-models & helpers** | `vae.{h,cpp}`, `vae_weights.cpp`, `lora_policy.{h,cpp}` | `tokens.{h,cpp}`, `encode.cpp` |
+| **Family-local CUDA kernels** | `kernels/ops.{h,cu}` | `kernels/ops.{h,cu}` |
+
+**Creating a new model checklist:**
+
+1. **Create the folder with canonical filenames:** Use `models/<family>/` for a generative pipeline or `models/<component>/` for a shared encoder or VAE, dropping folder-name prefixes on sibling files.
+2. **Reuse `models/common/` primitives:** Build on shared `graph`, `sampler`, `tokenizer`, `vram`, `fit`, `tile`, `hessian`, and `quantize` primitives instead of duplicating runtime code.
+3. **Register `engine::Family` cleanly:** Wire the new family only in `engine/registry.cpp`, with zero model-specific branches in `core/`, `engine/`, `lora/`, or `apps/tela/`.
+4. **Wire explicit CMake targets:** List NVCC-free `.cpp` files and CUDA `.cu` files explicitly in `native/CMakeLists.txt` with zero `GLOB_RECURSE`.
+5. **Add tests and run the gate:** Add CPU unit tests and L0 GPU oracle tests under `native/tests/`, then verify with `python3 scripts/premerge_gate.py`.
+
 ---
 
 ## 5. CUDA & Hot-Loop Discipline
@@ -150,7 +181,7 @@ Keep lifecycle and execution entry points uniform across every model family (`h3
 - **Zero stalls or allocations in hot loops.** Never call `cudaDeviceSynchronize`, `cudaMalloc`, `cudaFree`, `std::vector` reallocations, or uncached `cublasLtMatmulAlgoGetHeuristic` per block or per step. Pass non-owning views (`std::span<const T>`, raw pointers + counts).
 - **Cache cuBLASLt plans** keyed by `{m, n, k, dtype, bias, batches}` in `kernels/linear/blas.cpp` (`O(1)` hot-path lookup).
 - **Check every CUDA call and kernel launch.** Wrap CUDA APIs in `CUDA_CHECK(...)` (`core/check.h`, throws `std::runtime_error` with `format_oom` on OOM) and cuBLASLt in `check_blas(...)`. After `<<<...>>>` launches, call `CUDA_CHECK(cudaGetLastError())` — async, zero sync, immediate launch validation. Never swallow `cudaGetLastError()`.
-- **Semantic cold-path helpers over inline pragmas.** `scripts/perf_lint.py --strict` scans `native/src/` and `native/apps/` with zero file-level exemptions. Never sprinkle `// perf-lint-ok:` in hot model/kernel/plan/LoRA files for routine cold paths — route through `core/check.h` (`gpu::sync_download`, `gpu::sync_setup`, `gpu::sync_diagnostic`, `gpu::drain_teardown`), `Arena`+`Bump`, and `h3::try_pin(bytes)`. Reserve `// perf-lint-ok: <reason>` strictly for genuinely irreducible raw barriers (`cudaDeviceSynchronize()` in VMM unmap teardown `core/heap.cpp` or benchmark timing fences in `native/apps/bench/`).
+- **Semantic cold-path helpers over inline pragmas.** `scripts/perf_lint.py --strict` scans `native/src/` and `native/apps/` with zero file-level exemptions. Never sprinkle `// perf-lint-ok:` in hot model/kernel/plan/LoRA files for routine cold paths — route through `core/check.h` (`gpu::sync_download`, `gpu::sync_setup`, `gpu::sync_diagnostic`, `gpu::drain_teardown`), `Arena`+`Bump`, and `tela::try_pin(bytes)`. Reserve `// perf-lint-ok: <reason>` strictly for genuinely irreducible raw barriers (`cudaDeviceSynchronize()` in VMM unmap teardown `core/heap.cpp` or benchmark timing fences in `native/apps/bench/`).
 - **Zero silent fallbacks — emit `[tela:perf]` once.** Every degraded path (VRAM staging skip, precision fallback, cuBLASLt fallback) must emit one structured `[tela:perf]` line latched per render (`bool`) or process (`std::call_once`).
 - **Pack scratch with `Arena` + `Bump`, not raw `cudaMalloc` lists.**
 - **Device kernel hygiene & zero hot spills:** Mark non-aliasing pointers `__restrict__`, pass tile/head dims as `template <int ...>`, vectorize loads (`float4`, `uint4`), never use STL containers/allocators on device (`<cstdint>`, `<cmath>`, `<cassert>`, `memcpy` are fine), and verify `python3 scripts/check_spills.py <build_dir> --strict-hot` reports `0` hot register spills across all target arches (`sm_86`/`sm_89`/`sm_120`/`sm_120a`). Do not merge distinct hot `__global__` kernels with different tile shapes, `launch_bounds`, or L2 schedules into unreadable `if constexpr` mega-templates.
@@ -163,7 +194,7 @@ Keep lifecycle and execution entry points uniform across every model family (`h3
   1. **Compile-time (`static_assert`):** Struct sizes, alignments, tile divisibility, and warp counts.
   2. **Host boundaries (always on, throw `std::runtime_error`):** Check non-null pointers, positive dims, alignment, and non-overlapping workspaces (when `__restrict__` requires disjointness) *before* kernel launch — never rely on `assert()`, which compiles out under `-DNDEBUG`.
   3. **Device hot loops:** **Zero** runtime `assert()` in Release `__global__`/`__device__` kernels; gate device invariant traps strictly behind `#ifndef NDEBUG`.
-- **Error propagation:** Throw `std::runtime_error` on runtime/CUDA/I/O/invalid-input errors; never throw from destructors (`noexcept`) or across `extern "C"` (`engine/c_api.cpp::guarded` catches and populates `h3_error()` / `tela_error()`). Validate invalid options and incompatible feature combinations upfront before loading weights.
+- **Error propagation:** Throw `std::runtime_error` on runtime/CUDA/I/O/invalid-input errors; never throw from destructors (`noexcept`) or across `extern "C"` (`engine/c_api.cpp::guarded` catches and populates `tela_error()`). Validate invalid options and incompatible feature combinations upfront before loading weights.
 - **Concurrency & device discipline:** Every device-bound object stores its `device_` and wraps device ops in `gpu::DeviceGuard(device_)`. Protect shared mutable caches and HTTP/worker state cleanly — verify under ThreadSanitizer (`-fsanitize=thread`, `5×` loops, `0` reports) and ASan/UBSan.
 - **Test oracle & production-code discipline:**
   - Tests execute **real production code** (zero toy simulators). Never place host reference oracles inside `native/src/` — put them in `native/tests/*_oracle.h`.
@@ -171,7 +202,7 @@ Keep lifecycle and execution entry points uniform across every model family (`h3
   - **Mandatory general regression test for every issue:** Every bug or user-issue fix must ship with a general regression test covering the full failure class (fails before the fix, passes after, `0` silent `exit 77` skips in `-L cpu` on Linux and Windows) — never a narrow single-case mock.
 - **Mandatory hardware proof gates (no optimization, memory policy, or kernel ships unverified):**
   - **Determinism & CUDA Graph:** Any GEMM, SwiGLU, attention, or reduction change must pass `test_model_cuda_graph` bit-exact (`max_abs_diff == 0.0`, CFG=1 and CFG=2 — no cross-CTA FP `atomicAdd` non-determinism).
-  - **Multi-warp sanitizers & spills:** Every new or modified multi-warp CUDA kernel must be covered by `scripts/racecheck.sh` (`0` `synccheck`/`racecheck` hazards) and pass `scripts/check_spills.py <build_dir> --strict-hot` (`0` hot spills across target arches).
+  - **Multi-warp sanitizers & spills:** Every new or modified multi-warp CUDA kernel must be covered by `scripts/check_cuda_sanitizers.py` (`0` `memcheck`/`synccheck`/`racecheck` hazards) and pass `scripts/check_spills.py <build_dir> --strict-hot` (`0` hot spills across target arches).
   - **Host RAM, SSD writes & VRAM leaks:** Any loader, cache, mmap, NVMe spill, or VRAM/RAM planner change must pass `scripts/profile_mem.py` (including `--repeat 2 --warm-max-write-mb` and `--ram-cap`) with `0` VRAM leak and zero unexpected warm SSD writes; low-VRAM/low-RAM paths must never regress normal 16–24 GB VRAM / 32–64 GB RAM machines (test `50/50` resident `:branch` LoRA and warm repeat renders).
   - **Dual-GPU visual & PSNR A/B renders:** Any precision, attention, quantization, LoRA, or sampler change must pass same-seed canonical renders (`docs/calibration/canonical_scenes.md`) on both `sm_86` and `sm_89` with measured PSNR/SSIM and visual verification before merge.
 
@@ -187,7 +218,7 @@ Keep lifecycle and execution entry points uniform across every model family (`h3
      asm volatile("" : "+r"(br) : "r"(dep));
      ```
   2. **Irreducible raw barrier guards:** `// perf-lint-ok: <reason>` strictly for VMM unmap teardown or benchmark timing fences.
-- **Pre-merge unslop gates:** Run `python3 scripts/style_scan.py . --include-tests --strict`, `python3 scripts/perf_lint.py --strict`, and `python3 scripts/check_spills.py <build_dir> --strict-hot`. Verify zero dead/zero-caller files (`git grep`), clean Git and HuggingFace file trees, and net `-LOC` where possible.
+- **Pre-merge unslop gates:** Run `python3 scripts/premerge_gate.py --build <build_dir> --mode cpu` (or `--mode gpu` on GPU edits — runs `style_scan.py --include-tests --strict` incl. header/source reachability, `perf_lint.py --strict`, 0-skip CPU + `5×` MT CTest, `abi_exports`, and on GPU: `check_spills.py --strict-hot`, L0, and CUDA sanitizers). Verify clean Git and HuggingFace file trees, and net `-LOC` where possible.
 
 ---
 

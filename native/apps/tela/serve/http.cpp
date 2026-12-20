@@ -1,10 +1,14 @@
 #include "serve/internal.h"
-#include "studio_hub.h"    // tela-amd
-#include "studio_serve.h"  // tela-amd
-#include "studio_store.h"  // tela-amd
+#include "studio_hub.h"    // tela-rocm
+#include "studio_serve.h"  // tela-rocm
+#include "studio_store.h"  // tela-rocm
 
+#include "core/check.h"
+#include "core/fetch.h"
+#include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
+#include "serve/auth.h"
 
 #include <cuda_runtime.h>
 
@@ -14,6 +18,7 @@
 #include <csignal>
 #include <cstdio>
 #include <filesystem>
+#include <format>
 #include <locale>
 #include <memory>
 #include <mutex>
@@ -26,10 +31,10 @@
 #include <utility>
 #include <vector>
 
-namespace h3::cli {
+namespace tela::cli {
 
 bool has_header_crlf(std::string_view value) noexcept {
-  return value.find('\r') != std::string_view::npos || value.find('\n') != std::string_view::npos;
+  return auth::has_crlf(value);
 }
 
 std::pair<std::string, int> parse_listen_addr(std::string_view addr) {
@@ -61,6 +66,21 @@ using serve_detail::since_ms;
 std::atomic<bool> g_stop{false};
 static_assert(std::atomic<bool>::is_always_lock_free);
 
+std::string strip_ansi_escapes(std::string_view s) {
+  std::string out;
+  out.reserve(s.size());
+  for (std::size_t i = 0; i < s.size();) {
+    if (s[i] == '\x1b' && i + 1 < s.size() && s[i + 1] == '[') {
+      i += 2;
+      while (i < s.size() && !(static_cast<unsigned char>(s[i]) >= '@' && static_cast<unsigned char>(s[i]) <= '~')) ++i;
+      if (i < s.size()) ++i;
+      continue;
+    }
+    out.push_back(s[i++]);
+  }
+  return out;
+}
+
 void handle_signal(int) { g_stop.store(true, std::memory_order_release); }
 
 std::pair<std::uint64_t, std::uint64_t> query_vram_mb(int device) {
@@ -73,30 +93,30 @@ std::pair<std::uint64_t, std::uint64_t> query_vram_mb(int device) {
 }
 
 struct ServerState {
-  h3_engine* engine = nullptr;
-  std::atomic<h3_engine*> cancel_engine{nullptr};
+  tela_engine* engine = nullptr;
+  std::atomic<tela_engine*> live_engine{nullptr};
   int device = 0;
   engine::VideoEncodeOptions video_encode{};
   ServeOptionPolicy policy;
   std::vector<parse::ModelRoot> model_roots;
   std::vector<std::string> last_options;
   std::mutex render_mu;
-  std::shared_ptr<studio::Hub> hub;  // tela-amd: null unless tela studio is enabled
-  HeldSnapshot held;                 // tela-amd: refreshed under render_mu
+  std::shared_ptr<studio::Hub> hub;  // tela-rocm: null unless tela studio is enabled
+  HeldSnapshot held;                 // tela-rocm: refreshed under render_mu
 };
 
-constexpr auto k_held_period = std::chrono::milliseconds(250);  // tela-amd: the page polls at about this rate
+constexpr auto k_held_period = std::chrono::milliseconds(250);  // tela-rocm: the page polls at about this rate
 
 struct RelayCtx {
   const ProgressFn* on_progress = nullptr;
   int last_pct = 0;
-  studio::Hub* hub = nullptr;      // tela-amd: set while a studio page watches
-  HeldSnapshot* held = nullptr;    // tela-amd: set with hub, so the engine figure follows the render
-  const h3_engine* engine = nullptr;
+  studio::Hub* hub = nullptr;      // tela-rocm: set while a studio page watches
+  HeldSnapshot* held = nullptr;    // tela-rocm: set with hub, so the engine figure follows the render
+  const tela_engine* engine = nullptr;
   Clock::time_point next_held{};
 };
 
-void observe_studio(RelayCtx& ctx, const h3_progress_event& ev) {  // tela-amd: the render thread holds render_mu
+void observe_studio(RelayCtx& ctx, const tela_progress_event& ev) {  // tela-rocm: the render thread holds render_mu
   if (!ctx.hub || !ctx.hub->watching()) return;
   ctx.hub->observe(ev);  // the hub has its own lock, so no race with /studio/state
   const auto now = Clock::now();
@@ -106,7 +126,7 @@ void observe_studio(RelayCtx& ctx, const h3_progress_event& ev) {  // tela-amd: 
   ctx.hub->sample(ctx.held->bytes());
 }
 
-struct HeldRefresh {  // tela-amd: refreshes the snapshot on success and failure; declare after the render_mu lock
+struct HeldRefresh {  // tela-rocm: refreshes the snapshot on success and failure; declare after the render_mu lock
   ServerState& st;
   explicit HeldRefresh(ServerState& s) : st(s) {}
   ~HeldRefresh() { if (st.hub) st.held.refresh(st.engine); }  // only /studio/state reads it
@@ -114,7 +134,7 @@ struct HeldRefresh {  // tela-amd: refreshes the snapshot on success and failure
   HeldRefresh& operator=(const HeldRefresh&) = delete;
 };
 
-struct ReloadGuard {  // tela-amd: the studio page shows "reloading weights" while h3_set runs
+struct ReloadGuard {  // tela-rocm: the studio page shows "reloading weights" while tela_set runs
   studio::Hub* hub = nullptr;
   explicit ReloadGuard(studio::Hub* h) : hub(h) { if (hub) hub->reloading(true); }
   ~ReloadGuard() { if (hub) hub->reloading(false); }
@@ -122,82 +142,103 @@ struct ReloadGuard {  // tela-amd: the studio page shows "reloading weights" whi
   ReloadGuard& operator=(const ReloadGuard&) = delete;
 };
 
-void relay_progress(void* raw, const h3_progress_event* ev) {
+void relay_progress(void* raw, const tela_progress_event* ev) {
   auto* ctx = static_cast<RelayCtx*>(raw);
   if (!ctx || !ev) return;
-  observe_studio(*ctx, *ev);  // tela-amd
+  observe_studio(*ctx, *ev);  // tela-rocm
   if (!ctx->on_progress || !*ctx->on_progress) return;
   int pct = ctx->last_pct;
   switch (ev->stage) {
-    case H3_STAGE_ENCODE_START: pct = 5; break;
-    case H3_STAGE_ENCODE_DONE: pct = 15; break;
-    case H3_STAGE_SAMPLE_START: pct = 18; break;
-    case H3_STAGE_BLOCK:
+    case TELA_STAGE_ENCODE_START: pct = 5; break;
+    case TELA_STAGE_ENCODE_DONE: pct = 15; break;
+    case TELA_STAGE_SAMPLE_START: pct = 18; break;
+    case TELA_STAGE_BLOCK:
       if (ev->steps > 0 && ev->blocks > 0)
         pct = 18 + int(std::clamp((double(ev->step) + double(ev->block) / ev->blocks) / ev->steps, 0.0, 1.0) * 67.0);
       break;
-    case H3_STAGE_STEP_X0:
+    case TELA_STAGE_STEP_X0:
       if (ev->steps > 0) pct = 18 + int(std::clamp(double(ev->step + 1) / ev->steps, 0.0, 1.0) * 67.0);
       break;
-    case H3_STAGE_DECODE_START: pct = 86; break;
-    case H3_STAGE_DECODE_DONE: pct = 95; break;
-    case H3_STAGE_DONE: pct = 99; break;
+    case TELA_STAGE_DECODE_START: pct = 86; break;
+    case TELA_STAGE_DECODE_DONE: pct = 95; break;
+    case TELA_STAGE_DONE: pct = 99; break;
     default: break;
   }
   if (pct > ctx->last_pct) { ctx->last_pct = pct; (*ctx->on_progress)(pct); }
 }
 
 RenderResult execute_render(ServerState& st, const RenderSpec& job, const ProgressFn& on_progress) {
+  const fetch::ScopedOffline no_remote_fetch;
   const auto t0 = Clock::now();
+  if (output_needs_ffmpeg(parse::path_from_utf8(job.out)))
+    engine::require_media_tool("ffmpeg", "the served output " + job.out);
   const RefBundle refs = parse_refs(job.refs);
   check_audio_ref_mode(refs.audios.size(), job.options);
-  const LoadedRefs media = load_render_refs(refs, job.frames);
 
   const std::string req_model = !job.model.empty() ? job.model : find_option_value(job.options, "checkpoint");
-  std::string resolved_ckpt = st.policy.startup_checkpoint, target_family = st.policy.startup_family;
+  const std::string job_up = find_option_value(job.options, "upscaler");
+  const std::string job_up_low = ascii_lower(job_up);
+  const bool has_job_upscaler = !job_up.empty() && job_up_low != "off" && job_up_low != "none";
+  const bool standalone_http_upscale =
+      req_model.empty() &&
+      (st.policy.startup_is_upscaler || (has_job_upscaler && job.prompt.empty() && !has_prompt_source(job.options)));
+  const LoadedRefs media = load_render_refs(refs, job.frames, standalone_http_upscale ? 0.0 : 24.0);
+
+  std::string resolved_ckpt = standalone_http_upscale ? std::string{} : st.policy.startup_checkpoint;
+  std::string target_family = standalone_http_upscale ? std::string{} : st.policy.startup_family;
   if (!req_model.empty() && ascii_lower(req_model) != "default" && ascii_lower(req_model) != "tela") {
-    const fs::path ckpt_path = parse::resolve_model(req_model, "diffusion_models", st.model_roots, "checkpoint");
+    const fs::path ckpt_path = parse::resolve_model(req_model, "diffusion_models", st.model_roots, "checkpoint", true, false);
     resolved_ckpt = ckpt_path.string();
     if (auto p = probe_cached(ckpt_path); p && p->family)
       target_family = p->spec.family ? std::string(p->spec.family) : std::string(p->family->name);
   }
-  const std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
+  std::vector<std::string> eff = build_effective_options(st.policy, resolved_ckpt, target_family, job.options);
+  if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
   engine::VideoEncodeOptions encode = st.video_encode;
-  if (job.has_crf) encode.crf = job.video_encode.crf;
+  if (job.video_flags.has_crf) encode.crf = job.video_encode.crf;
   if (!job.video_encode.pix_fmt.empty()) encode.pix_fmt = job.video_encode.pix_fmt;
-  engine::validate_video_encode(encode);
+  if (job.video_flags.has_codec) encode.codec = job.video_encode.codec;
+  if (job.video_flags.has_preset) encode.preset = job.video_encode.preset;
+  try { engine::validate_video_encode(encode); }
+  catch (const std::exception& e) { throw BadRequest(e.what(), "video_preset"); }
 
-  const studio::Turn turn(st.render_mu, st.hub.get(), job.is_studio);  // tela-amd: render_mu, and whose turn
-  if (!st.engine) throw std::runtime_error("engine is not loaded");
-  const HeldRefresh after_render{st};  // tela-amd
-  studio::Hub* watcher = st.hub && st.hub->watching() ? st.hub.get() : nullptr;  // tela-amd
-  if (eff != st.last_options) {
-    const HeldRefresh after_set{st};    // tela-amd
-    const ReloadGuard reload(watcher);  // tela-amd
-    std::vector<std::string> reset_opts{"reset=on"};
-    reset_opts.insert(reset_opts.end(), eff.begin(), eff.end());
-    std::vector<const char*> ptrs;
-    for (const std::string& o : reset_opts) ptrs.push_back(o.c_str());
-    if (h3_set(st.engine, ptrs.data(), int(ptrs.size()))) { st.last_options.clear(); throw std::runtime_error(h3_error(st.engine)); }
-    st.last_options = eff;
+  OwnedOutput owned;
+  double fps = double(k_default_video_fps);
+  {
+    const studio::Turn turn(st.render_mu, st.hub.get(), job.is_studio);  // tela-rocm: render_mu, and whose turn
+    if (!st.engine) throw std::runtime_error("engine is not loaded");
+    const HeldRefresh after_render{st};  // tela-rocm
+    studio::Hub* watcher = st.hub && st.hub->watching() ? st.hub.get() : nullptr;  // tela-rocm
+    if (eff != st.last_options) {
+      const HeldRefresh after_set{st};    // tela-rocm
+      const ReloadGuard reload(watcher);  // tela-rocm
+      std::vector<std::string> reset_opts{"reset=on"};
+      reset_opts.insert(reset_opts.end(), eff.begin(), eff.end());
+      std::vector<const char*> ptrs;
+      for (const std::string& o : reset_opts) ptrs.push_back(o.c_str());
+      if (tela_set(st.engine, ptrs.data(), int(ptrs.size()))) { st.last_options.clear(); throw std::runtime_error(tela_error(st.engine)); }
+      st.last_options = eff;
+    }
+
+    const tela_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
+                                            job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
+                                            job.prompt_neg, job.cfg);
+    RelayCtx rctx{on_progress ? &on_progress : nullptr, 0, watcher, watcher ? &st.held : nullptr, st.engine, {}};
+    if (on_progress || watcher) tela_set_progress(st.engine, &relay_progress, &rctx);  // tela-rocm: or a watching page
+    struct Detach { tela_engine* eng; ~Detach() { tela_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
+
+    tela_outputs out{};
+    if (tela_render(st.engine, &inputs, &out)) throw std::runtime_error(tela_error(st.engine));
+    if (st.hub) st.hub->peak(out.peak_bytes);  // tela-rocm
+    tela_output_spec ospec{};
+    tela_get_output_spec(st.engine, &ospec);
+    if (ospec.fps > 0.f) fps = double(ospec.fps);
+    owned = copy_output(out);
   }
-
-  const h3_inputs inputs = build_inputs(media.guide_views, media.sheet_views, media.audio_views, job.prompt,
-                                        job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
-                                        job.prompt_neg, job.cfg);
-  RelayCtx rctx{on_progress ? &on_progress : nullptr, 0, watcher, watcher ? &st.held : nullptr, st.engine, {}};
-  if (on_progress || watcher) h3_set_progress(st.engine, &relay_progress, &rctx);  // tela-amd: or a watching page
-  struct Detach { h3_engine* eng; ~Detach() { h3_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
-
-  h3_outputs out{};
-  if (h3_render(st.engine, &inputs, &out)) throw std::runtime_error(h3_error(st.engine));
-  if (st.hub) st.hub->peak(out.peak_bytes);  // tela-amd
-  h3_output_spec ospec{};
-  h3_get_output_spec(st.engine, &ospec);
   const auto io0 = Clock::now();
-  write_output_media(out, job.out, encode, ospec.fps > 0.f ? double(ospec.fps) : double(k_default_video_fps));
-  double dit_ms = 0.0;
-  for (int i = 0; i < out.steps; ++i) dit_ms += out.step_ms[i];
+  write_output_media(owned.view(), job.out, encode, fps, {}, dub_source_video(eff), job.output_compression);
+  const tela_outputs& out = owned.meta;
+  const double dit_ms = out.sample_ms;
   return RenderResult{job.out, since_ms(t0), dit_ms, out.encode_ms, out.pack_ms, out.restore_ms, out.sample_ms,
                       out.decode_ms, since_ms(io0), out.is_cache_hit != 0, out.frame_count, out.width, out.height,
                       out.audio_samples, out.audio_rate};
@@ -210,6 +251,8 @@ serve_detail::ServerCore::ServerCore(RenderBackend b, std::string h, int p, int 
       default_model(backend.default_model) {
   if (has_header_crlf(backend.cors_origin))
     throw BadRequest("cors_origin must not contain CR or LF characters", "cors_origin");
+  if (has_header_crlf(backend.api_key))
+    throw BadRequest("api_key must not contain CR or LF characters", "api_key");
   ready.store(backend.initially_ready, std::memory_order_release);
   if (backend.work_dir.empty()) {
     work_dir = fs::temp_directory_path() / ("tela_serve_" + std::to_string(os::process_id()) + "_" + std::to_string(random_seed()));
@@ -222,7 +265,7 @@ serve_detail::ServerCore::ServerCore(RenderBackend b, std::string h, int p, int 
 
   http.new_task_queue = [w = max_workers] { return new httplib::ThreadPool(static_cast<std::size_t>(w)); };
   const std::size_t max_body = std::max<std::size_t>(1, backend.max_body_mb) << 20;
-  // tela-amd: 2 GiB uploads
+  // tela-rocm: 2 GiB uploads
   http.set_payload_max_length(backend.hub ? std::max<std::size_t>(max_body, std::size_t(k_studio_max_upload)) : max_body);
   http.set_read_timeout(30, 0);
   http.set_write_timeout(300, 0);
@@ -255,11 +298,18 @@ void serve_detail::ServerCore::stop() noexcept {
   stopped = true;
   stop_cv.notify_all();
   draining.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> jlk(jobs_mu);
+    worker_stop = true;
+    queue.clear();
+  }
+  jobs_cv.notify_all();
+  events_cv.notify_all();
   if (backend.cancel) { try { backend.cancel(); } catch (...) {} }
   http.stop();
   if (listen_thread.joinable() && listen_thread.get_id() != std::this_thread::get_id()) listen_thread.join();
   stop_worker();
-  stop_studio();  // tela-amd
+  stop_studio();  // tela-rocm
   if (owns_work_dir) { std::error_code ec; fs::remove_all(work_dir, ec); }
 }
 
@@ -293,21 +343,45 @@ void HttpServer::run(const std::atomic<bool>* external_stop) {
   stop();
 }
 
+std::unique_ptr<ScopedLogSink> install_serve_log_sink(std::string_view log_format) {
+  if (log_format != "json") return nullptr;
+  return std::make_unique<ScopedLogSink>([](LogLevel level, std::string_view tag, std::string_view message) {
+    const char* lvl = level == LogLevel::warn ? "warn" : (level == LogLevel::notice ? "notice" : "info");
+    const std::string line =
+        nlohmann::json{{"ts", unix_now()}, {"level", lvl}, {"tag", tag}, {"msg", strip_ansi_escapes(message)}}
+            .dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) +
+        "\n";
+    write_stderr_locked(line);
+  });
+}
+
 int serve(const ServeConfig& cfg) {
   g_stop.store(false, std::memory_order_release);
   std::signal(SIGINT, handle_signal);
   std::signal(SIGTERM, handle_signal);
   const auto start_tp = Clock::now();
+  const auto log_sink = install_serve_log_sink(cfg.log_format);
 
   ServerState st;
+  auto close_engine_now = [&] {
+    std::lock_guard<std::mutex> rlk(st.render_mu);
+    st.live_engine.store(nullptr, std::memory_order_release);
+    if (st.engine) {
+      tela_close(st.engine);
+      st.engine = nullptr;
+    }
+  };
+  const ScopeGuard close_engine{close_engine_now};
   st.device = cfg.device, st.video_encode = cfg.video_encode;
   partition_startup_options(cfg.engine_options, st.policy);
+  st.policy.global_options.emplace_back("preview=off");
   const std::string explicit_models = find_option_value(st.policy.global_options, "models");
   st.model_roots = parse::model_search_roots(explicit_models);
 
   cudaDeviceProp props{};
-  const std::string gpu_name =
-      (cudaGetDeviceProperties(&props, cfg.device) == cudaSuccess) ? parse::clean_gpu_name(props.name) : "CUDA GPU";
+  std::string gpu_name = "CUDA GPU";
+  if (cudaGetDeviceProperties(&props, cfg.device) == cudaSuccess) gpu_name = parse::clean_gpu_name(props.name);
+  else (void)cudaGetLastError();
   std::mutex meta_mu;
   std::string active_model = "tela";
   engine::ModelSpec startup_spec{};
@@ -322,6 +396,7 @@ int serve(const ServeConfig& cfg) {
   backend.max_image_artifacts = cfg.max_image_artifacts, backend.allow_local_paths = cfg.allow_local_paths;
   backend.allow_legacy_render = cfg.allow_legacy_render, backend.initially_ready = false;
   backend.preload_codecs = serves_preloaded_codecs(st.policy.global_options);
+  backend.strict_fastpath = serves_strict_fastpath(st.policy.global_options);
   backend.resolve_spec = [&](std::string_view model) -> std::optional<engine::ModelSpec> {
     std::string def_m; engine::ModelSpec def_s{};
     { std::lock_guard<std::mutex> lk(meta_mu); def_m = active_model; def_s = startup_spec; }
@@ -330,17 +405,22 @@ int serve(const ServeConfig& cfg) {
                                                                                   : probe_model_in_roots(model, st.model_roots);
   };
   backend.vram_mb = [&] { return query_vram_mb(st.device); };
+  const bool want_preload = backend.preload_codecs;
+  backend.residency_status = [&st, want_preload]() -> engine::ResidencyStatus {
+    if (tela_engine* eng = st.live_engine.load(std::memory_order_acquire)) return engine::residency_status(eng);
+    return {.preload_requested = want_preload};
+  };
   backend.free_vram = [&] {
     std::lock_guard<std::mutex> lock(st.render_mu);
     if (!st.engine) throw std::runtime_error("engine is not loaded");
-    const HeldRefresh after_free{st};  // tela-amd
-    if (h3_free_vram(st.engine)) throw std::runtime_error(h3_error(st.engine));
+    const HeldRefresh after_free{st};  // tela-rocm
+    if (tela_free_vram(st.engine)) throw std::runtime_error(tela_error(st.engine));
     return query_vram_mb(st.device);
   };
-  backend.cancel = [&] { if (h3_engine* eng = st.cancel_engine.load(std::memory_order_acquire)) h3_cancel(eng); };
+  backend.cancel = [&] { if (tela_engine* eng = st.live_engine.load(std::memory_order_acquire)) tela_cancel(eng); };
   backend.render = [&](const RenderSpec& job, const ProgressFn& on_progress) { return execute_render(st, job, on_progress); };
-  nlohmann::json studio_caps_json = nlohmann::json::object();  // tela-amd: set once by the loader, under meta_mu
-  if (cfg.studio) {  // tela-amd: tela studio
+  nlohmann::json studio_caps_json = nlohmann::json::object();  // tela-rocm: set once by the loader, under meta_mu
+  if (cfg.studio) {  // tela-rocm: tela studio
     st.hub = std::make_shared<studio::Hub>();
     backend.hub = st.hub;
     backend.store = std::make_shared<studio::Store>(output_name::default_dir());
@@ -350,68 +430,93 @@ int serve(const ServeConfig& cfg) {
 
   HttpServer server(std::move(backend), cfg.host, cfg.port);
   server.start();
-  std::fprintf(stderr, "tela serve: listening on %s:%d gpu=%s (loading weights...)\n", server.host().c_str(), server.port(), gpu_name.c_str());
-  std::fflush(stderr);
+  log("serve", std::format("listening on {}:{} gpu={} (loading weights...)", server.host(), server.port(), gpu_name));
+  if (cfg.api_key.empty() && !auth::is_loopback_host(server.host())) {
+    warn("serve", std::format("listening on {} with no --api-key: anyone able to reach this port can submit renders",
+                              server.host()));
+  } else if (!cfg.api_key.empty()) {
+    log("serve", "API key required on /v1/* routes");
+  }
 
   std::thread loader([&] {
     try {
       std::vector<std::string> open_options{"preload-codecs=on"};
       open_options.insert(open_options.end(), cfg.engine_options.begin(), cfg.engine_options.end());
+      open_options.emplace_back("preview=off");
       std::vector<const char*> ptrs;
       for (const std::string& o : open_options) ptrs.push_back(o.c_str());
-      h3_engine* eng = h3_open(ptrs.data(), int(ptrs.size()));
-      if (!eng) throw std::runtime_error(h3_error(nullptr));
-      h3_output_spec init_spec{};
-      h3_get_output_spec(eng, &init_spec);
+      tela_engine* eng = tela_open(ptrs.data(), int(ptrs.size()));
+      if (!eng) throw std::runtime_error(tela_error(nullptr));
+      tela_output_spec init_spec{};
+      tela_get_output_spec(eng, &init_spec);
       {
         std::lock_guard<std::mutex> rlk(st.render_mu);
         st.engine = eng;
-        st.cancel_engine.store(eng, std::memory_order_release);
+        st.live_engine.store(eng, std::memory_order_release);
         st.policy.startup_family = init_spec.family ? init_spec.family : "";
-        st.policy.startup_checkpoint = engine::resolved_checkpoint(st.engine).string();
+        st.policy.startup_checkpoint = parse::utf8_from_path(engine::resolved_checkpoint(st.engine));
         st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
-        if (st.hub) st.held.refresh(st.engine);  // tela-amd
+        if (st.hub) st.held.refresh(st.engine);  // tela-rocm
       }
-      const std::string loaded_name = !st.policy.startup_checkpoint.empty() ? fs::path(st.policy.startup_checkpoint).filename().string()
-                                                                           : engine::render_meta(eng).model;
+      const std::string loaded_name =
+          !st.policy.startup_checkpoint.empty()
+              ? parse::utf8_from_path(parse::path_from_utf8(st.policy.startup_checkpoint).filename())
+              : engine::render_meta(eng).model;
       engine::ModelSpec sp{};
-      if (!st.policy.startup_checkpoint.empty()) { if (auto p = probe_cached(st.policy.startup_checkpoint)) sp = p->spec; }
+      if (!st.policy.startup_checkpoint.empty()) {
+        if (auto p = probe_cached(parse::path_from_utf8(st.policy.startup_checkpoint))) sp = p->spec;
+      }
       else sp = {init_spec.family ? init_spec.family : "", 0, 16, init_spec.latent_c, init_spec.fps, init_spec.fps > 0.f, false};
-      nlohmann::json caps = cfg.studio ? gpu_caps(eng, gpu_name, st.device, query_vram_mb(st.device).second)  // tela-amd
+      {
+        std::lock_guard<std::mutex> rlk(st.render_mu);
+        st.policy.startup_is_upscaler = sp.is_upscaler;
+        st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
+      }
+      nlohmann::json caps = cfg.studio ? gpu_caps(eng, gpu_name, st.device, query_vram_mb(st.device).second)  // tela-rocm
                                        : nlohmann::json::object();
-      if (cfg.studio) caps["active_checkpoint"] = loaded_name;  // tela-amd: the page preselects it
+      if (cfg.studio) caps["active_checkpoint"] = loaded_name;  // tela-rocm: the page preselects it
       { std::lock_guard<std::mutex> lk(meta_mu); active_model = loaded_name; startup_spec = sp; studio_caps_json = std::move(caps); }
       if (!loaded_name.empty()) server.set_default_model(loaded_name);
       server.set_ready(true);
-      std::fprintf(stderr, "tela serve: ready model=%s ready_s=%.2f\n", loaded_name.c_str(), since_ms(start_tp) / 1000.0);
+      const std::string preset = engine::resolved_preset_label(eng);
+      if (preset.empty()) {
+        log("serve", std::format("ready model={} ready_s={:.2f}", loaded_name, since_ms(start_tp) / 1000.0));
+      } else {
+        log("serve", std::format("ready model={} preset={} ready_s={:.2f}", loaded_name, preset,
+                                 since_ms(start_tp) / 1000.0));
+      }
       std::fflush(stderr);
-      if (cfg.open_browser) open_browser(server.host(), server.port());  // tela-amd: the engine is loaded
+      if (cfg.open_browser) open_browser(server.host(), server.port());  // tela-rocm: the engine is loaded
     } catch (...) {
       load_error = std::current_exception();
       g_stop.store(true, std::memory_order_release);
     }
   });
+  const ScopeGuard join_loader{[&] {
+    g_stop.store(true, std::memory_order_release);
+    if (loader.joinable()) loader.join();
+  }};
 
   server.run(&g_stop);
   if (loader.joinable()) loader.join();
-  { std::lock_guard<std::mutex> rlk(st.render_mu); st.cancel_engine.store(nullptr, std::memory_order_release); if (st.engine) { h3_close(st.engine); st.engine = nullptr; } }
+  close_engine_now();
   if (load_error) std::rethrow_exception(load_error);
-  std::fprintf(stderr, "tela serve: shutdown complete (renders=%llu)\n", static_cast<unsigned long long>(server.renders()));
-  std::fflush(stderr);
+  log("serve", std::format("shutdown complete (renders={})", static_cast<unsigned long long>(server.renders())));
   return 0;
 }
 
-namespace http {
-
-int run(const std::vector<std::string>& args, bool is_studio_cmd) {  // tela-amd: is_studio_cmd for `tela studio`
+ServeConfig parse_serve_args(const std::vector<std::string>& args, bool is_studio_cmd) {  // tela-rocm: is_studio_cmd for `tela studio`
   ServeConfig cfg;
-  bool has_studio = is_studio_cmd;  // tela-amd
-  cfg.api_key = os::env_var("TELA_API_KEY");
+  bool has_studio = is_studio_cmd;  // tela-rocm
   cfg.cors_origin = os::env_var("TELA_CORS_ORIGIN");
   if (const std::string wd = os::env_var("TELA_WORK_DIR"); !wd.empty()) cfg.work_dir = wd;
   if (const std::string ls = os::env_var("TELA_LISTEN"); !ls.empty()) std::tie(cfg.host, cfg.port) = parse_listen_addr(ls);
 
-  bool has_crf = false;
+  VideoEncodeFlags video_flags;
+  bool has_api_key = false;
+  bool has_api_key_file = false;
+  std::string raw_api_key;
+  std::string api_key_file;
   for (FlagCursor cur{args, 0, false}; !cur.done();) {
     auto [key, eq] = cur.next();
     if (key == "port") {
@@ -419,7 +524,8 @@ int run(const std::vector<std::string>& args, bool is_studio_cmd) {  // tela-amd
       if (cfg.port <= 0 || cfg.port > 65535) usage("--port must be in 1..65535");
     } else if (key == "listen") std::tie(cfg.host, cfg.port) = parse_listen_addr(cur.need(key, eq));
     else if (key == "device") { const std::string v = cur.need(key, eq); cfg.device = parse_flag_int<int>(key, v); cfg.engine_options.push_back("device=" + v); }
-    else if (key == "api-key") cfg.api_key = cur.need(key, eq);
+    else if (key == "api-key") { has_api_key = true; raw_api_key = cur.need(key, eq); }
+    else if (key == "api-key-file") { has_api_key_file = true; api_key_file = cur.need(key, eq); }
     else if (key == "cors-origin") { cfg.cors_origin = cur.need(key, eq); if (has_header_crlf(cfg.cors_origin)) usage("--cors-origin must not contain CR or LF"); }
     else if (key == "work-dir") cfg.work_dir = cur.need(key, eq);
     else if (key == "job-ttl-s") { cfg.job_ttl_s = parse_flag_int<int>(key, cur.need(key, eq)); if (cfg.job_ttl_s < 0) usage("--job-ttl-s must be 0 or more"); }
@@ -429,12 +535,24 @@ int run(const std::vector<std::string>& args, bool is_studio_cmd) {  // tela-amd
     else if (key == "log-format") { cfg.log_format = ascii_lower(cur.need(key, eq)); if (cfg.log_format != "text" && cfg.log_format != "json") usage("--log-format must be text or json"); }
     else if (key == "allow-local-paths") cfg.allow_local_paths = eq ? parse::toggle(key, *eq) : true;
     else if (key == "allow-legacy-render") cfg.allow_legacy_render = eq ? parse::toggle(key, *eq) : true;
-    else if (key == "studio") has_studio = eq ? parse::toggle(key, *eq) : true;  // tela-amd
-    else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, has_crf)) push_engine_opt(cfg.engine_options, key, cur.opt(eq));
+    else if (key == "studio") has_studio = eq ? parse::toggle(key, *eq) : true;  // tela-rocm
+    else if (key == "offline") fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
+    else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, video_flags)) push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
-  resolve_video_encode(cfg.video_encode, has_crf);
-  if (has_studio) enable_studio(cfg, is_studio_cmd);  // tela-amd: after the loop, so --listen order does not matter
-  return serve(cfg);
+  cfg.api_key = auth::resolve_key(has_api_key, raw_api_key, has_api_key_file, api_key_file, os::env_var("TELA_API_KEY"));
+  resolve_video_encode(cfg.video_encode, video_flags);
+  if (has_studio) enable_studio(cfg, is_studio_cmd);  // tela-rocm: after the loop, so --listen order does not matter
+  return cfg;
+}
+
+namespace http {
+
+int run(const std::vector<std::string>& args, bool is_studio_cmd) {  // tela-rocm: is_studio_cmd for `tela studio`
+  if (!args.empty() && (args[0] == "--help" || args[0] == "-h")) {
+    std::printf("sfumato tela %s (abi v%u)\n%s\n", TELA_VERSION, tela_abi_version(), usage_text().c_str());
+    return 0;
+  }
+  return serve(parse_serve_args(args, is_studio_cmd));
 }
 
 }

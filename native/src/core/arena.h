@@ -5,7 +5,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3 {
+namespace tela {
 
 struct Slot {
   std::size_t bytes = 0;
@@ -57,7 +57,7 @@ class Arena {
   std::byte* base_ = nullptr;
   std::size_t capacity_ = 0;
 #if defined(TELA_HIP)
-  std::vector<void*> pieces_;  // tela-amd: physical pieces mapped back to back from base_
+  std::vector<void*> pieces_;  // tela-rocm: physical pieces mapped back to back from base_
 #endif
 };
 

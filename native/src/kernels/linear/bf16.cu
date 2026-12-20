@@ -9,38 +9,49 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::linear {
+namespace tela::linear {
 namespace {
 
 constexpr int block = 256;
 constexpr std::uint32_t alignment = 16;
 
+template <Input In>
 __global__ void __launch_bounds__(block)
-swiglu_vec8_kernel(const uint4* __restrict__ x, uint4* __restrict__ out, int rows, int vec_cols) {
+act_vec8_kernel(const uint4* __restrict__ x, uint4* __restrict__ out, int rows, int vec_cols) {
   const int vc = int(blockIdx.x) * block + threadIdx.x;
   if (vc >= vec_cols) return;
   const std::uint64_t pol = l2::policy<l2::Evict::first>();
   for (int row = int(blockIdx.y); row < rows; row += int(gridDim.y)) {
-    const uint4* r = x + std::size_t(row) * 2 * vec_cols;
-    const uint4 g_raw = l2::ld_stream<l2::Evict::first>(r + vc, pol);
-    const uint4 u_raw = l2::ld_stream<l2::Evict::first>(r + vec_cols + vc, pol);
-    const auto* gp = reinterpret_cast<const __nv_bfloat162*>(&g_raw);
-    const auto* up = reinterpret_cast<const __nv_bfloat162*>(&u_raw);
     uint4 dst;
     auto* op = reinterpret_cast<__nv_bfloat162*>(&dst);
+    if constexpr (In == Input::swiglu) {
+      const uint4* r = x + std::size_t(row) * 2 * vec_cols;
+      const uint4 g_raw = l2::ld_stream<l2::Evict::first>(r + vc, pol);
+      const uint4 u_raw = l2::ld_stream<l2::Evict::first>(r + vec_cols + vc, pol);
+      const auto* gp = reinterpret_cast<const __nv_bfloat162*>(&g_raw);
+      const auto* up = reinterpret_cast<const __nv_bfloat162*>(&u_raw);
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      const float2 g = __bfloat1622float2(gp[k]);
-      const float2 u = __bfloat1622float2(up[k]);
-      op[k] = __floats2bfloat162_rn(swiglu(g.x, u.x), swiglu(g.y, u.y));
+      for (int k = 0; k < 4; ++k) {
+        const float2 g = __bfloat1622float2(gp[k]);
+        const float2 u = __bfloat1622float2(up[k]);
+        op[k] = __floats2bfloat162_rn(swiglu(g.x, u.x), swiglu(g.y, u.y));
+      }
+    } else {
+      const uint4 raw = l2::ld_stream<l2::Evict::first>(x + std::size_t(row) * vec_cols + vc, pol);
+      const auto* xp = reinterpret_cast<const __nv_bfloat162*>(&raw);
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const float2 v = __bfloat1622float2(xp[k]);
+        op[k] = __floats2bfloat162_rn(gelu_tanh_f32(v.x), gelu_tanh_f32(v.y));
+      }
     }
     l2::st16<l2::Evict::first>(out + std::size_t(row) * vec_cols + vc, dst, pol);
   }
 }
 
-__global__ void swiglu_kernel(const __nv_bfloat16* x, __nv_bfloat16* out, int rows, int cols) {
+__global__ void act_kernel(Input input, const __nv_bfloat16* x, __nv_bfloat16* out, int rows, int cols) {
   const std::size_t i = std::size_t(blockIdx.x) * block + threadIdx.x;
-  if (i < std::size_t(rows) * cols) out[i] = __float2bfloat16_rn(load_elem(Input::swiglu, x, int(i / cols), int(i % cols), cols));
+  if (i < std::size_t(rows) * cols) out[i] = __float2bfloat16_rn(load_elem(input, x, int(i / cols), int(i % cols), cols));
 }
 
 __global__ void round_kernel(const float* w, __nv_bfloat16* out, std::size_t n) {
@@ -77,10 +88,15 @@ Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* me
       const int vec_cols = cols >> 3;
       const dim3 grid(static_cast<unsigned>(blocks_for(vec_cols, block)),
                       static_cast<unsigned>(std::min(rows, 65535)));
-      swiglu_vec8_kernel<<<grid, block, 0, stream>>>(reinterpret_cast<const uint4*>(x),
-                                                     reinterpret_cast<uint4*>(out), rows, vec_cols);
+      if (input == Input::swiglu) {
+        act_vec8_kernel<Input::swiglu><<<grid, block, 0, stream>>>(reinterpret_cast<const uint4*>(x),
+                                                                   reinterpret_cast<uint4*>(out), rows, vec_cols);
+      } else {
+        act_vec8_kernel<Input::gelu_tanh><<<grid, block, 0, stream>>>(reinterpret_cast<const uint4*>(x),
+                                                                      reinterpret_cast<uint4*>(out), rows, vec_cols);
+      }
     } else {
-      swiglu_kernel<<<blocks_for(std::size_t(rows) * cols, block), block, 0, stream>>>(x, out, rows, cols);
+      act_kernel<<<blocks_for(std::size_t(rows) * cols, block), block, 0, stream>>>(input, x, out, rows, cols);
     }
     CUDA_CHECK(cudaGetLastError());
   }
@@ -97,6 +113,20 @@ void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t st
   if (w.bias) require_aligned(w.bias, "the bias");
   dense_gemm({.w = w.codes, .x = x.codes, .y = y, .bias = w.bias, .m = x.rows, .n = w.rows, .k = w.cols,
               .ab_type = CUDA_R_16BF, .cd_type = CUDA_R_16BF, .compute = CUBLAS_COMPUTE_32F, .min_align = alignment},
+             stream);
+}
+
+void multiply_add(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
+  if (x.cols != w.cols)
+    throw std::invalid_argument("bf16 multiply_add: x has " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
+  if (x.rows == 0) return;
+  require_aligned(x.codes, "x");
+  require_aligned(w.codes, "the weight");
+  require_aligned(y, "y");
+  if (w.bias) require_aligned(w.bias, "the bias");
+  dense_gemm({.w = w.codes, .x = x.codes, .y = y, .bias = w.bias, .m = x.rows, .n = w.rows, .k = w.cols,
+              .ab_type = CUDA_R_16BF, .cd_type = CUDA_R_16BF, .compute = CUBLAS_COMPUTE_32F, .beta = 1.0f,
+              .min_align = alignment},
              stream);
 }
 

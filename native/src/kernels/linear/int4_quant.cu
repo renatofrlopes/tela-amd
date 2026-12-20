@@ -4,11 +4,12 @@
 #include "core/perf.h"
 #endif
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 
-namespace h3::linear {
+namespace tela::linear {
 namespace {
 
 using namespace int4::detail;
@@ -429,8 +430,8 @@ __global__ void __launch_bounds__(256, kInnerCfg == 1 ? 4 : 3)
 
 #pragma unroll
     for (int q = 0; q < 4; ++q)
-      l2::cp_async16<l2::Evict::last>(&sL[q][swz_bf16_64(l_r, l_c)],
-                                      l_down + std::size_t(l_r) * cols + k0 + q * 64 + l_c, pl);
+      stage_bf16_for_mma<l2::Evict::last>(&sL[q][swz_bf16_64(l_r, l_c)],
+                                          l_down + std::size_t(l_r) * cols + k0 + q * 64 + l_c, pl);
     cp_async_commit();
 
     float inv_sm[8];
@@ -459,8 +460,8 @@ __global__ void __launch_bounds__(256, kInnerCfg == 1 ? 4 : 3)
                          : l2::ld_stream<l2::Evict::first>(x + sr * cols + k0 + lane * 8, pf);
         }
         if constexpr (!HasNorm) {
-          *reinterpret_cast<uint4*>(&sX[h_x][swz_bf16_64(lr_base + wid, c_x)]) = raw0;
-          *reinterpret_cast<uint4*>(&sX[h_x][swz_bf16_64(lr_base + wid + 8, c_x)]) = raw1;
+          store_bf16_for_mma(&sX[h_x][swz_bf16_64(lr_base + wid, c_x)], raw0);
+          store_bf16_for_mma(&sX[h_x][swz_bf16_64(lr_base + wid + 8, c_x)], raw1);
         }
 
 #pragma unroll
@@ -481,7 +482,7 @@ __global__ void __launch_bounds__(256, kInnerCfg == 1 ? 4 : 3)
               for (int j = 0; j < 8; ++j) v[j] = v[j] * ir * wv[j] * (1.f + sc[j]) + sh[j];
               pack_bf16_8(v, raw);
               unpack_bf16(raw, v);
-              *reinterpret_cast<uint4*>(&sX[h_x][swz_bf16_64(lr, c_x)]) = raw;
+              store_bf16_for_mma(&sX[h_x][swz_bf16_64(lr, c_x)], raw);
               if constexpr (EmitNorm)
                 l2::store_f32x4_cs(reinterpret_cast<float*>(norm_out + std::size_t(local_row) * cols + k0 + lane * 8),
                                    *reinterpret_cast<const float4*>(&raw));
@@ -506,6 +507,30 @@ __global__ void __launch_bounds__(256, kInnerCfg == 1 ? 4 : 3)
       if (tid < kStepM && bm_ot + tid < scale_stride)
         s_x[std::size_t(g) * scale_stride + bm_ot + tid] = (bm_ot + tid < rows) ? sSc[tid] : __float2half(0.f);
 
+#if defined(TELA_HIP)
+      // tela-rocm: the emulated MMA rounds each step, so the summation order is visible. Sum as the fused SwiGLU
+      // epilogue does (epilogue_lora_down_r32 + reduce_lora_t_r32): each group's 256 columns in order from zero, then
+      // the group partials, so the split and fused paths agree bit for bit. A warp owns a row tile instead of a K half.
+      static_assert(kInner <= 2 && kOuter == 1);
+      const int my_it = kInner == 2 ? wk : (wk == 0 ? 0 : -1);
+#pragma unroll
+      for (int it = 0; it < kInner; ++it) {
+        if (it != my_it) continue;
+        float part[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int hq = 0; hq < 4; ++hq) {
+#pragma unroll
+          for (int ks = 0; ks < 4; ++ks) {
+            std::uint32_t b0, b1, a0, a1, a2, a3;
+            ldmatrix_x2(b0, b1, &sL[hq][swz_bf16_64(b_r, ks * 16 + b_c)]);
+            ldmatrix_x4(a0, a1, a2, a3, &sX[hq][swz_bf16_64(it * kTileM + a_r, ks * 16 + a_c)]);
+            mma_bf16_staged_m16n8k16(part[0], part[1], part[2], part[3], a0, a1, a2, a3, b0, b1);
+          }
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[ot][it][i] += part[i];
+      }
+#else
       const int q_base = wk * 2;
 #pragma unroll
       for (int qi = 0; qi < 2; ++qi) {
@@ -518,18 +543,34 @@ __global__ void __launch_bounds__(256, kInnerCfg == 1 ? 4 : 3)
           for (int it = 0; it < kInner; ++it) {
             std::uint32_t a0, a1, a2, a3;
             ldmatrix_x4(a0, a1, a2, a3, &sX[hq][swz_bf16_64(it * kTileM + a_r, ks * 16 + a_c)]);
-            mma_bf16_m16n8k16(acc[ot][it][0], acc[ot][it][1], acc[ot][it][2], acc[ot][it][3], a0, a1, a2, a3, b0, b1);
+            mma_bf16_staged_m16n8k16(acc[ot][it][0], acc[ot][it][1], acc[ot][it][2], acc[ot][it][3],
+                                     a0, a1, a2, a3, b0, b1);
           }
         }
       }
+#endif
       __syncthreads();
     }
   }
 
-  float* sRed = reinterpret_cast<float*>(&sX[0][0]);
   const int gid = lane >> 2, t4 = lane & 3;
   const int lr0 = gid, lr1 = gid + 8;
   const int c0 = wn * 8 + t4 * 2;
+#if defined(TELA_HIP)
+#pragma unroll
+  for (int it = 0; it < kInner; ++it) {
+    if (it != (kInner == 2 ? wk : (wk == 0 ? 0 : -1))) continue;
+    const int r0 = bm + it * kTileM + lr0, r1 = bm + it * kTileM + lr1;
+    if (r0 < rows)
+      *reinterpret_cast<__nv_bfloat162*>(t_out + std::size_t(r0) * kR + c0) =
+          __floats2bfloat162_rn(acc[0][it][0], acc[0][it][1]);
+    if (r1 < rows)
+      *reinterpret_cast<__nv_bfloat162*>(t_out + std::size_t(r1) * kR + c0) =
+          __floats2bfloat162_rn(acc[0][it][2], acc[0][it][3]);
+  }
+  return;
+#endif
+  float* sRed = reinterpret_cast<float*>(&sX[0][0]);
 #pragma unroll
   for (int ot = 0; ot < kOuter; ++ot) {
 #pragma unroll
@@ -937,11 +978,11 @@ __global__ void __launch_bounds__(256, 1)
   }
 }
 
-template <bool ActS8, bool IsSwiGLU, int GroupSize>
+template <bool ActS8, Input In, int GroupSize>
 __global__ void __launch_bounds__(kWarpsQuant * 32)
     quantize_act_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ smooth_scale,
                         std::conditional_t<ActS8, std::int8_t, std::uint8_t>* __restrict__ q_codes,
-                        __half* __restrict__ s_x_gn, __nv_bfloat16* __restrict__ swiglu_out, int rows, int cols,
+                        __half* __restrict__ s_x_gn, __nv_bfloat16* __restrict__ act_out, int rows, int cols,
                         int scale_stride) {
   constexpr int kLanesPerGrp = GroupSize / 8;
   constexpr int kGrpsPerBlock = (kWarpsQuant * 32) / kLanesPerGrp;
@@ -954,11 +995,11 @@ __global__ void __launch_bounds__(kWarpsQuant * 32)
   for (int g = gw; g < groups; g += kGrpsPerBlock) {
     const int col = g * GroupSize + tg * 8;
     float v[8];
-    read_input8(IsSwiGLU ? Input::swiglu : Input::plain, x, row, col, cols, v);
-    if constexpr (IsSwiGLU) {
+    read_input8(In, x, row, col, cols, v);
+    if constexpr (In != Input::plain) {
       uint4 raw;
       pack_bf16_8(v, raw);
-      *reinterpret_cast<uint4*>(swiglu_out + std::size_t(row) * cols + col) = raw;
+      *reinterpret_cast<uint4*>(act_out + std::size_t(row) * cols + col) = raw;
       unpack_bf16(raw, v);
     }
     if (smooth_scale) {
@@ -1092,7 +1133,7 @@ std::size_t coded_bytes_impl(Input input, int rows, int cols, int rank, int grou
   off = round_up(off + code_bytes, std::size_t(128));
   off = round_up(off + std::size_t(cols / grp) * stride * sizeof(__half), std::size_t(128));
   off = round_up(off + std::size_t(rows) * rank * sizeof(__nv_bfloat16), std::size_t(128));
-  if (input == Input::swiglu) off = round_up(off + std::size_t(rows) * cols * sizeof(__nv_bfloat16), std::size_t(128));
+  if (input != Input::plain) off = round_up(off + std::size_t(rows) * cols * sizeof(__nv_bfloat16), std::size_t(128));
   return off;
 }
 
@@ -1108,8 +1149,8 @@ Coded quantize_impl(Input input, const __nv_bfloat16* x, int rows, int cols, con
   auto* codes = bump.take<CodeT>(ActS8 ? (std::size_t(rows) * cols) : (std::size_t(rows) * (cols / 2)));
   auto* s_x = bump.take<__half>(std::size_t(cols / grp) * stride);
   auto* lora_t = bump.take<__nv_bfloat16>(std::size_t(rows) * w.rank);
-  __nv_bfloat16* swiglu_buf =
-      (input == Input::swiglu) ? bump.take<__nv_bfloat16>(std::size_t(rows) * cols) : nullptr;
+  __nv_bfloat16* act_buf =
+      (input != Input::plain) ? bump.take<__nv_bfloat16>(std::size_t(rows) * cols) : nullptr;
 
   if (rows > 0) {
     const bool fused_128 = !ActS8 && input == Input::plain && grp == 128 && w.rank == 64 && w.lora_down != nullptr;
@@ -1141,17 +1182,20 @@ Coded quantize_impl(Input input, const __nv_bfloat16* x, int rows, int cols, con
 #endif
       auto launch_act = [&]<int G>() {
         if (input == Input::swiglu)
-          quantize_act_kernel<ActS8, true, G><<<rows, kWarpsQuant * 32, 0, stream>>>(
-              x, w.smooth_scale, codes, s_x, swiglu_buf, rows, cols, stride);
+          quantize_act_kernel<ActS8, Input::swiglu, G><<<rows, kWarpsQuant * 32, 0, stream>>>(
+              x, w.smooth_scale, codes, s_x, act_buf, rows, cols, stride);
+        else if (input == Input::gelu_tanh)
+          quantize_act_kernel<ActS8, Input::gelu_tanh, G><<<rows, kWarpsQuant * 32, 0, stream>>>(
+              x, w.smooth_scale, codes, s_x, act_buf, rows, cols, stride);
         else
-          quantize_act_kernel<ActS8, false, G><<<rows, kWarpsQuant * 32, 0, stream>>>(
+          quantize_act_kernel<ActS8, Input::plain, G><<<rows, kWarpsQuant * 32, 0, stream>>>(
               x, w.smooth_scale, codes, s_x, nullptr, rows, cols, stride);
       };
       if (grp == 256) launch_act.template operator()<256>();
       else if (grp == 128) launch_act.template operator()<128>();
       else launch_act.template operator()<64>();
       CUDA_CHECK(cudaGetLastError());
-      run_lora_down(input == Input::swiglu ? swiglu_buf : x, w, rows, lora_t, stream);
+      run_lora_down(input != Input::plain ? act_buf : x, w, rows, lora_t, stream);
     }
   }
   return Coded{codes, nullptr, rows, cols, s_x, lora_t, stride, w.rank, grp};
@@ -1186,12 +1230,8 @@ Coded quantize_norm_impl(const Norm& norm, __nv_bfloat16* x, int begin, int rows
     const bool fused_128 = !ActS8 && grp == 128 && w.rank == 64 && w.lora_down != nullptr;
     if (grp == 256 && w.rank == 32 && w.lora_down != nullptr) {
       auto launch_q256 = [&]<bool Res, bool Emit>() {
-#if defined(TELA_HIP)
-        constexpr bool k_fits_g21 = false;  // tela-amd: kNormG21Smem is 93 KB; RDNA allows 64 KB per workgroup
-#else
-        constexpr bool k_fits_g21 = true;
-#endif
-        const bool use_g21 = k_fits_g21 && (cols <= 21 * 256) && (Res || Emit || device_l2_bytes() >= (32ull << 20));
+        const bool use_g21 = (cols <= 21 * 256) && (Res || Emit || device_l2_bytes() >= (32ull << 20)) &&
+                             kernels::device_smem_per_block_optin() >= int(kNormG21Smem);
         if (use_g21) {
           configure_smem<fused_q256_norm_lora_down_r32_g21_kernel<ActS8, Res, Emit>, true>(int(kNormG21Smem));
           const int num_tiles = (rows + 15) / 16;
@@ -1233,6 +1273,8 @@ Coded quantize_norm_impl(const Norm& norm, __nv_bfloat16* x, int begin, int rows
         CUDA_CHECK(cudaGetLastError());
       }
     } else {
+      if (w.lora_down != nullptr && !smooth_out)
+        throw std::runtime_error(std::string(kTag) + " quantize_norm: unfused lora_down requires non-null smooth_out");
 #ifndef TELA_W4A4_BUILDING_SHARED
       if (w.lora_down != nullptr)
         perf::state().note(ActS8 ? "w4a8_unfused_quant_norm" : "int4_unfused_quant_norm",
@@ -1293,7 +1335,7 @@ namespace detail {
 void launch_quantize_act(const __nv_bfloat16* x, const __nv_bfloat16* smooth_scale, std::uint8_t* codes, __half* s_x,
                          int rows, int cols, int scale_stride, int group_size, cudaStream_t stream) {
   auto launch = [&]<int G>() {
-    quantize_act_kernel<false, false, G><<<rows, kWarpsQuant * 32, 0, stream>>>(
+    quantize_act_kernel<false, Input::plain, G><<<rows, kWarpsQuant * 32, 0, stream>>>(
         x, smooth_scale, codes, s_x, nullptr, rows, cols, scale_stride);
   };
   if (group_size == 256) launch.template operator()<256>();

@@ -2,7 +2,7 @@
 
 #include "models/common/tokenizer.h"
 #include "models/qwen3vl/qwen3vl.h"
-#include "models/qwen3vl/qwen3vl_tokens.h"
+#include "models/qwen3vl/tokens.h"
 
 #include <cuda_runtime.h>
 
@@ -12,7 +12,7 @@
 #include <string_view>
 #include <utility>
 
-namespace h3::model::prompt_format {
+namespace tela::model::prompt_format {
 
 inline constexpr std::string_view k_video_picture_label = "<Picture %d>: ";
 inline constexpr std::string_view k_image_picture_label = "Picture %d: ";

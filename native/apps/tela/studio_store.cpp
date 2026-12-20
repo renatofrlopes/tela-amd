@@ -1,4 +1,4 @@
-#include "studio_store.h"  // tela-amd
+#include "studio_store.h"  // tela-rocm
 
 #include "core/os.h"
 #include "core/sha256.h"
@@ -13,7 +13,7 @@
 #include <thread>
 #include <vector>
 
-namespace h3::cli::studio {
+namespace tela::cli::studio {
 
 namespace fs = std::filesystem;
 using nlohmann::json;
@@ -310,7 +310,7 @@ RenderSpec to_spec(const json& s, const Store& store, const fs::path& out) {
           if (ec != std::errc{} || end != text.data() + text.size() || crf < 0 || crf > 51)
             throw BadRequest("crf must be an integer 0-51, got '" + text + "'", "crf");
           job.video_encode.crf = crf;
-          job.has_crf = true;
+          job.video_flags.has_crf = true;
           continue;
         }
         job.options.push_back(k + "=" + (v.is_string() ? v.get<std::string>() : v.dump()));

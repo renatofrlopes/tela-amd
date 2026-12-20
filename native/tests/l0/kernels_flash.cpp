@@ -26,7 +26,7 @@
 namespace {
 
 namespace fs = std::filesystem;
-using namespace h3;
+using namespace tela;
 using json = nlohmann::json;
 
 template <class T>
@@ -388,7 +388,7 @@ void test_builtin_oracles() {
                 (unsigned long long)hash);
     check_or_die(std::isfinite(err.max) && err.max <= sp.bar, std::string(sp.name) + " exceeded FP64 oracle bar");
 #if defined(TELA_HIP)
-    // tela-amd: tela's bit locks are NVIDIA's; HIP differs in the last bits (hardware exp2/rsqrt, FMA contraction).
+    // tela-rocm: tela's bit locks are NVIDIA's; HIP differs in the last bits (hardware exp2/rsqrt, FMA contraction).
     // This is the gfx1201 (RX 9070) lock, written down after every oracle check passed; other AMD GPUs are unlocked.
     if (tela_hip_is_arch("gfx1201")) {
       if (std::strcmp(sp.name, "builtin_lm_causal_195") == 0)

@@ -1,6 +1,7 @@
 #include "kernels/linear/blas.h"
 
 #include "core/check.h"
+#include "kernels/common/launch.cuh"
 
 #include <cuda_fp16.h>
 
@@ -13,7 +14,7 @@
 #include <string>
 #include <unordered_map>
 
-namespace h3::linear {
+namespace tela::linear {
 namespace {
 
 struct Descs {
@@ -43,7 +44,7 @@ struct PrefGuard {
 
 struct AlgoKey {
   int device, m, n, k, batches;
-  std::int64_t ldw, ldx, ldy, stride_x, stride_y;
+  std::int64_t ldw, ldx, ldy, stride_w, stride_x, stride_y;
   int ab_type, cd_type, compute;
   std::uint32_t min_align;
   std::size_t ws_bytes;
@@ -61,6 +62,7 @@ struct AlgoKeyHash {
     mix(std::uint64_t(a.ldw));
     mix(std::uint64_t(a.ldx));
     mix(std::uint64_t(a.ldy));
+    mix(std::uint64_t(a.stride_w));
     mix(std::uint64_t(a.stride_x));
     mix(std::uint64_t(a.stride_y));
     mix((std::uint64_t(a.ab_type) << 16) | (std::uint64_t(a.cd_type) << 8) | std::uint64_t(a.compute));
@@ -80,20 +82,6 @@ struct CachedEntry {
 constexpr std::size_t k_max_cached_algos = 1024;
 constexpr int k_max_heuristics = 16;
 constexpr int k_max_devices = 64;
-
-int device_sm(int dev) {
-  static std::atomic<int> cache[k_max_devices]{};
-  if (dev >= 0 && dev < k_max_devices) {
-    const int hit = cache[dev].load(std::memory_order_relaxed);
-    if (hit != 0) return hit;
-  }
-  int major = 0, minor = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-  const int sm = major * 10 + minor;
-  if (dev >= 0 && dev < k_max_devices) cache[dev].store(sm, std::memory_order_relaxed);
-  return sm;
-}
 
 bool is_fp8(cudaDataType t) {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 11080
@@ -216,19 +204,11 @@ bool select_algo(cublasLtHandle_t lt, int sm, const DenseGemm& g, const Descs& d
 
 }
 
-std::size_t device_l2_bytes(int dev) {
-  if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
-  static std::atomic<std::size_t> cache[k_max_devices]{};
-  if (dev >= 0 && dev < k_max_devices) {
-    const std::size_t hit = cache[dev].load(std::memory_order_relaxed);
-    if (hit != 0) return hit;
-  }
-  int l2 = 0;
-  if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
-  const std::size_t bytes = l2 > 0 ? std::size_t(l2) : 0;
-  if (dev >= 0 && dev < k_max_devices) cache[dev].store(bytes, std::memory_order_relaxed);
-  return bytes;
-}
+int device_sm(int dev) { return kernels::device_cc(dev); }
+
+int device_smem_optin_bytes(int dev) { return kernels::device_smem_per_block_optin(dev); }
+
+std::size_t device_l2_bytes(int dev) { return kernels::device_l2_bytes(dev); }
 
 bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
   if (g.m == 0 || g.n == 0 || g.k == 0) return true;
@@ -243,9 +223,13 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
 
   int device = 0;
   CUDA_CHECK(cudaGetDevice(&device));
+  if (device_sm(device) < 80 && g.ab_type == CUDA_R_16BF && g.cd_type == CUDA_R_16BF) {
+    sm75_bf16_dense_gemm(g, stream);
+    return true;
+  }
   const cublasLtHandle_t lt = lt_handle(device);
   const std::size_t ws_bytes = g.workspace != nullptr ? g.workspace_bytes : 0;
-  const AlgoKey key{device, g.m, g.n, g.k, g.batches, ldw, ldx, ldy, g.stride_x, g.stride_y, int(g.ab_type),
+  const AlgoKey key{device, g.m, g.n, g.k, g.batches, ldw, ldx, ldy, g.stride_w, g.stride_x, g.stride_y, int(g.ab_type),
                     int(g.cd_type), int(g.compute), g.min_align, ws_bytes, g.trans_w, g.trans_x, g.bias != nullptr,
                     g.beta != 0.f};
 
@@ -257,13 +241,17 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
     auto created = std::make_unique<CachedEntry>();
     Descs& d = created->d;
     const int sm = device_sm(device);
-    const cudaDataType scale_type = (g.compute == CUBLAS_COMPUTE_16F) ? CUDA_R_16F : CUDA_R_32F;
-    check_lt(cublasLtMatmulDescCreate(&d.op, g.compute, scale_type), "cublasLtMatmulDescCreate");
+    const cublasComputeType_t eff_compute =
+        (sm < 80 && g.compute == CUBLAS_COMPUTE_32F_FAST_TF32) ? CUBLAS_COMPUTE_32F : g.compute;
+    const cudaDataType scale_type = (eff_compute == CUBLAS_COMPUTE_16F) ? CUDA_R_16F
+                                  : (eff_compute == CUBLAS_COMPUTE_32I && g.cd_type == CUDA_R_32I) ? CUDA_R_32I
+                                                                                                   : CUDA_R_32F;
+    check_lt(cublasLtMatmulDescCreate(&d.op, eff_compute, scale_type), "cublasLtMatmulDescCreate");
     const cublasOperation_t op_w = g.trans_w ? CUBLAS_OP_T : CUBLAS_OP_N;
     const cublasOperation_t op_x = g.trans_x ? CUBLAS_OP_T : CUBLAS_OP_N;
     check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_w, sizeof(op_w)), "TRANSA");
     check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_x, sizeof(op_x)), "TRANSB");
-    if (sm == 89 && is_fp8(g.ab_type)) {
+    if (sm >= 89 && is_fp8(g.ab_type)) {
       const std::int8_t fast_accum = 1;
       check_lt(cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)),
                "FAST_ACCUM");
@@ -290,7 +278,7 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
                  "BATCH_OFFSET");
       }
     };
-    make_layout(&d.w, g.ab_type, w_rows, w_cols, ldw, 0);
+    make_layout(&d.w, g.ab_type, w_rows, w_cols, ldw, g.stride_w);
     make_layout(&d.x, g.ab_type, x_rows, x_cols, ldx, g.stride_x);
     make_layout(&d.y, g.cd_type, g.n, g.m, ldy, g.stride_y);
 
@@ -308,9 +296,14 @@ bool try_dense_gemm(const DenseGemm& g, cudaStream_t stream) {
 
   const __half alpha_h = __float2half_rn(g.alpha);
   const __half beta_h = __float2half_rn(g.beta);
+  const std::int32_t alpha_i = static_cast<std::int32_t>(g.alpha);
+  const std::int32_t beta_i = static_cast<std::int32_t>(g.beta);
+  const bool is_i32_scale = (g.compute == CUBLAS_COMPUTE_32I && g.cd_type == CUDA_R_32I);
   const void* alpha_ptr = (g.compute == CUBLAS_COMPUTE_16F) ? static_cast<const void*>(&alpha_h)
+                        : is_i32_scale                      ? static_cast<const void*>(&alpha_i)
                                                             : static_cast<const void*>(&g.alpha);
   const void* beta_ptr = (g.compute == CUBLAS_COMPUTE_16F) ? static_cast<const void*>(&beta_h)
+                       : is_i32_scale                      ? static_cast<const void*>(&beta_i)
                                                            : static_cast<const void*>(&g.beta);
   check_lt(cublasLtMatmul(lt, entry->d.op, alpha_ptr, g.w, entry->d.w, g.x, entry->d.x, beta_ptr, g.y,
                           entry->d.y, g.y, entry->d.y, &entry->algo, g.workspace, ws_bytes, stream),
@@ -324,7 +317,9 @@ void dense_gemm(const DenseGemm& g, cudaStream_t stream) {
                              std::to_string(g.n) + " x " + std::to_string(g.k) + " (ab " +
                              std::to_string(int(g.ab_type)) + ", cd " + std::to_string(int(g.cd_type)) +
                              ", compute " + std::to_string(int(g.compute)) + ", ld " + std::to_string(g.ldw) +
-                             "/" + std::to_string(g.ldx) + "/" + std::to_string(g.ldy) + ", trans " +
+                             "/" + std::to_string(g.ldx) + "/" + std::to_string(g.ldy) + ", stride " +
+                             std::to_string(g.stride_w) + "/" + std::to_string(g.stride_x) + "/" +
+                             std::to_string(g.stride_y) + ", trans " +
                              std::to_string(int(g.trans_w)) + std::to_string(int(g.trans_x)) + ", batches " +
                              std::to_string(g.batches) + ", align " + std::to_string(g.min_align) + ", bias " +
                              std::to_string(g.bias != nullptr) + ", beta " + std::to_string(g.beta) + ")");

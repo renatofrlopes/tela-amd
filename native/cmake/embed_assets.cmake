@@ -1,4 +1,4 @@
-# tela-amd: embeds files as C++ byte arrays for the studio page.
+# tela-rocm: embeds files as C++ byte arrays for the studio page.
 # Usage: cmake -DOUT=<header> -DASSETS=<file;file;...> -P embed_assets.cmake
 # Each file becomes k_studio_<name> and k_studio_<name>_size, where <name> is the file name with every
 # non-alphanumeric character replaced by '_' (index.html -> k_studio_index_html). Byte arrays rather than

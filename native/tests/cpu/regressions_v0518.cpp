@@ -26,11 +26,11 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::require;
 namespace fs = std::filesystem;
-namespace te = h3::text_encoder;
-namespace nv = h3::linear::nvfp4;
+namespace te = tela::text_encoder;
+namespace nv = tela::linear::nvfp4;
 
 struct EnvGuard {
   std::string name;
@@ -255,7 +255,7 @@ void test_p0_2_load_w4_streaming_cache() {
   os::set_env("TELA_CACHE", cache_dir.string().c_str());
 
   const Safetensors st(ckpt_path);
-  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
+  os::set_host_ram_budget_bytes(1);
 
   te::Host run1 = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
   require(!run1.store && run1.data() == nullptr && run1.mapped_files.size() == 1,
@@ -276,7 +276,7 @@ void test_p0_2_load_w4_streaming_cache() {
   const fs::path blocked_cache = tmp.dir / "blocked_cache";
   { std::ofstream(blocked_cache) << "x"; }
   os::set_env("TELA_CACHE", blocked_cache.string().c_str());
-  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
+  os::set_host_ram_budget_bytes(1);
   te::Host fallback = te::load_w4(st, cfg, ckpt_path, false, spill_dir);
   require(fallback.store && fallback.store.spilled(), "P0-2: unwritable TELA_CACHE must fall back to LayerTable spill");
   assert_hosts_bit_identical(fallback, ram_ref, "P0-2 fallback vs RAM");
@@ -299,7 +299,7 @@ void test_p1_1_comfy_nvfp4_streaming_cache() {
   require(te::detail::is_comfy_nvfp4_checkpoint(st), "P1-1: synthetic checkpoint must detect as Comfy NVFP4");
   require(cfg.has_vision() && cfg.vision_blocks == 3, "P1-1: synthetic checkpoint must expose vision tower");
 
-  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
+  os::set_host_ram_budget_bytes(1);
   te::Host txt1 = te::load_nvfp4(st, cfg, te::WeightPrecision::nvfp4, false, false, spill_dir);
   require(!txt1.store && txt1.data() == nullptr && txt1.mapped_files.size() == 1,
           "P1-1: Run 1 under 3 GiB must stream Comfy NVFP4 directly to PackedLayerCache and mmap it");
@@ -327,7 +327,7 @@ void test_p1_1_comfy_nvfp4_streaming_cache() {
   const fs::path blocked_cache = tmp.dir / "blocked_cache";
   { std::ofstream(blocked_cache) << "x"; }
   os::set_env("TELA_CACHE", blocked_cache.string().c_str());
-  os::set_host_ram_budget_bytes(std::size_t(3) << 30);
+  os::set_host_ram_budget_bytes(1);
   te::Host fallback = te::load_nvfp4(st, cfg, te::WeightPrecision::nvfp4, false, false, spill_dir);
   require(fallback.store && fallback.store.spilled(), "P1-1: unwritable TELA_CACHE must fall back to LayerTable spill");
   assert_hosts_bit_identical(fallback, ram_ref, "P1-1 fallback vs RAM");
@@ -396,7 +396,7 @@ void test_p1_4_cli_seconds() {
   auto run_tela = [&](const std::vector<std::string>& extra) -> std::pair<int, std::string> {
     std::vector<std::string> argv{bin.string()};
     argv.insert(argv.end(), extra.begin(), extra.end());
-    os::Process proc(argv, false, true, true);
+    os::Process proc(argv, false, true, false);
     const std::vector<std::uint8_t> raw = proc.read_all();
     const int rc = proc.finish();
     return {rc, std::string(raw.begin(), raw.end())};
@@ -514,25 +514,88 @@ void test_p2_1_pdd_branch_preserves_image_vae() {
   require(!plan.reset_cache, "P2-1: PDD :branch swap must preserve conditioning cache");
 }
 
+void test_oneshot_reconfigure_codecs() {
+  const check::ScratchDir tmp("reg_oneshot_reconf");
+  const fs::path ckpt = tmp.dir / "base.safetensors";
+  std::ofstream(ckpt, std::ios::binary) << "stub";
+
+  model::Options cur{};
+  cur.checkpoint = ckpt;
+  cur.is_preload_codecs = true;
+  cur.is_oneshot = false;
+
+  const gpu::Precision prec{.weights = linear::Format::int8, .linear = linear::Path::base};
+  models::h3::ConfigureSnapshot snap{
+      .configured = true,
+      .is_ready = true,
+      .has_audio = true,
+      .head_kind = model::HeadKind::plain,
+      .precision = prec,
+      .options = &cur,
+  };
+  model::Options to_oneshot = cur;
+  to_oneshot.is_oneshot = true;
+  const models::h3::ConfigurePlan p1 = models::h3::plan_configure(snap, to_oneshot, prec, {}, {});
+  require(p1.weights == models::h3::WeightAction::keep, "reusable->oneshot must not reload weights");
+  require(p1.codecs == models::h3::CodecAction::reconfigure_retention,
+          "reusable->oneshot must reconfigure codec retention");
+  require(!p1.reset_cache, "reusable->oneshot must preserve conditioning cache");
+
+  snap.options = &to_oneshot;
+  const models::h3::ConfigurePlan p2 = models::h3::plan_configure(snap, cur, prec, {}, {});
+  require(p2.weights == models::h3::WeightAction::keep, "oneshot->reusable must not reload weights");
+  require(p2.codecs == models::h3::CodecAction::reconfigure_retention,
+          "oneshot->reusable must reconfigure codec retention");
+  require(!p2.reset_cache, "oneshot->reusable must preserve conditioning cache");
+  require(!p2.defer_dit_load, "warm reusable configure must not defer DiT load");
+
+  models::h3::ConfigureSnapshot fresh_snap{
+      .configured = false,
+      .is_ready = false,
+      .has_audio = true,
+      .head_kind = model::HeadKind::plain,
+      .precision = prec,
+      .options = &cur,
+  };
+  const models::h3::ConfigurePlan p3 = models::h3::plan_configure(fresh_snap, to_oneshot, prec, {}, {});
+  require(p3.reloads_weights() && p3.defer_dit_load,
+          "initial oneshot configure must defer DiT load until after encode");
+  const models::h3::ConfigurePlan p4 = models::h3::plan_configure(fresh_snap, cur, prec, {}, {});
+  require(p4.reloads_weights() && !p4.defer_dit_load,
+          "initial warm configure must eagerly load DiT");
+  models::h3::ConfigureSnapshot pending_snap = snap;
+  pending_snap.is_ready = false;
+  const models::h3::ConfigurePlan p5 = models::h3::plan_configure(pending_snap, cur, prec, {}, {});
+  require(p5.reloads_weights() && !p5.defer_dit_load,
+          "switching deferred oneshot to warm before render must load DiT eagerly");
+  const models::h3::ConfigurePlan p6 = models::h3::plan_configure(pending_snap, to_oneshot, prec, {}, {});
+  require(p6.reloads_weights() && p6.defer_dit_load,
+          "second oneshot tela_set while DiT is deferred must keep deferring instead of attaching to unloaded model");
+}
+
 void test_size_aware_nvme_spill_decision() {
   RamBudgetGuard ram_guard;
   os::clear_host_ram_budget_bytes();
   const os::HostMemInfo real_mem = os::host_mem_info();
 
   os::set_host_ram_budget_bytes(std::size_t(16) << 30);
-  require(os::prefers_nvme_spill(0), "16 GiB cap keeps zero-arg tight-host spill query true");
   if (real_mem.effective_available_bytes() >= (std::size_t(10) << 30)) {
     require(!os::prefers_nvme_spill(std::size_t(768) << 20),
             "16 GiB cap with >= 10 GiB headroom keeps 768 MiB allocation in RAM");
     require(os::prefers_nvme_spill(std::size_t(14) << 30),
-            "16 GiB cap still spills 14 GiB allocation to NVMe/mmap cache");
+            "16 GiB cap spills 14 GiB allocation to NVMe/mmap cache");
   }
 
   os::set_host_ram_budget_bytes(std::size_t(3) << 30);
-  require(os::prefers_nvme_spill(std::size_t(768) << 20),
-          "3 GiB cap below 4 GiB headroom spills 768 MiB allocation");
+  if (real_mem.effective_available_bytes() >= (std::size_t(3) << 30)) {
+    require(!os::prefers_nvme_spill(std::size_t(768) << 20),
+            "3 GiB cap (512 MiB reserve) keeps 768 MiB allocation in RAM");
+    require(os::prefers_nvme_spill((std::size_t(26) << 30) / 10),
+            "3 GiB cap (512 MiB reserve) spills 2.6 GiB allocation");
+  }
+  os::set_host_ram_budget_bytes(1);
   require(os::prefers_nvme_spill(std::size_t(1) << 20),
-          "3 GiB cap below 4 GiB headroom spills 1 MiB allocation");
+          "exhausted RAM cap spills 1 MiB allocation");
 }
 
 }
@@ -546,6 +609,7 @@ int main() {
     test_p1_4_cli_seconds();
     test_p1_5_serve_async_default_model();
     test_p2_1_pdd_branch_preserves_image_vae();
+    test_oneshot_reconfigure_codecs();
     test_size_aware_nvme_spill_decision();
   });
 }

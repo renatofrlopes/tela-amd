@@ -15,7 +15,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::plan {
+namespace tela::plan {
 
 inline constexpr int k_reuse_auto = -1;
 inline constexpr double k_default_reuse_ratio = 0.60;
@@ -32,16 +32,18 @@ class ReblockCache;
 struct AdaptiveBoundary;
 
 enum class Variant : std::uint8_t { dense, spark };
-enum class StepCache : std::uint8_t { off, reuse, tea, taylor };
+enum class StepCache : std::uint8_t { off, reuse, tea, taylor, liteca };
 enum class CudaGraph : std::uint8_t { off, on, auto_ };
 enum class RefCache : std::uint8_t { off, on, auto_, steps };
 
 struct Settings {
   Variant variant = Variant::dense;
   float warmup = 0.2f;
+  bool warmup_explicit = false;
   int min_rows = 12288;
   float topk = 0.2f;
   float tau = 1.f;
+  bool reblock_reuse = true;
   StepCache step_cache = StepCache::off;
   int reuse_blocks = 0;
   int reuse_anchor = 0;
@@ -50,7 +52,8 @@ struct Settings {
   float tea_threshold = 0.22f;
   float taylor_alpha = -0.15f;
   int qkv_chunk = -1;
-  CudaGraph cuda_graph = CudaGraph::off;
+  bool swiglu_quant = true;
+  CudaGraph cuda_graph = CudaGraph::auto_;
   RefCache ref_cache = RefCache::off;
   std::uint64_t ref_cache_mask = 0;
   bool operator==(const Settings&) const = default;
@@ -108,6 +111,7 @@ int reuse_max_blocks(const Settings& settings, const plan::Layout& layout, int b
 
 int reuse_blocks_for_step(const Settings& settings, int step, int steps, int blocks);
 int reuse_blocks_for_step(const Settings& settings, const Position& at);
+int effective_reuse_depth(const Settings& settings, const Position& at, int cached_blocks, bool have_ab);
 
 attn::Rows decide_rows(const Settings& settings, const Position& at);
 
@@ -129,6 +133,7 @@ attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& 
 void finish(const Settings& settings, const Position& at, const attn::Plan& plan, Resources& resources, void* state,
             __nv_bfloat16* out, cudaStream_t stream);
 
+CudaGraph parse_cuda_graph(std::string_view key, std::string_view value);
 bool set(Settings& settings, std::string_view key, std::string_view value, int max_blocks);
 
 int warmup_steps(const Settings& settings, int steps);
@@ -152,15 +157,19 @@ struct SparkTables {
 namespace spark {
 int sparse_rows(const plan::Layout& layout);
 SparkOrder order(const plan::Layout& layout);
+std::vector<std::int32_t> samples(const plan::Layout& layout, bool active_only);
 std::size_t state_bytes(const plan::Layout& layout, int heads);
 std::size_t scratch_bytes(const plan::Layout& layout, int heads);
 void begin(const plan::Layout& layout, int heads, void* state, cudaStream_t stream,
            bool active_samples_only = false);
 SparkTables tables(const plan::Layout& layout, int heads, const void* spark_state);
+bool reuse_permutation(const Settings& settings, const Position& at, int warmup, bool cache_can_reuse);
 attn::Plan make(const Settings& settings, const Position& at, const attn::Rows& rows, const attn::Args& args,
                 ReblockCache* reblock_cache, void* state, void* scratch, cudaStream_t stream);
 }
 
+std::vector<std::int32_t> spark_samples(const Settings& settings, const plan::Layout& layout, int blocks);
+bool wants_reblock_cache(const Settings& settings) noexcept;
 bool is_dense_step(const Settings& settings, const Position& at);
 std::size_t dense_state_bytes(const plan::Layout& layout, int heads);
 

@@ -23,9 +23,9 @@ using embed_test::max_abs;
 using embed_test::scalar;
 using embed_test::upload;
 using embed_test::values;
-using h3::TensorView;
+using tela::TensorView;
 using test_gpu::DeviceBuf;
-namespace embed = h3::embed;
+namespace embed = tela::embed;
 
 constexpr std::uint64_t locked_hash = 0x450fe47d9cdd9a22ull;
 
@@ -47,7 +47,7 @@ void judge(Run& run, const char* name, const std::vector<double>& got, const Ten
   run.failures += !is_ok;
 }
 
-void test_patchify(Run& run, const h3::Safetensors& cases) {
+void test_patchify(Run& run, const tela::Safetensors& cases) {
   for (int i = 0; i < 2; ++i) {
     const std::string name = "patchify" + std::to_string(i);
     const TensorView& in = cases.at(name + ".in");
@@ -59,7 +59,7 @@ void test_patchify(Run& run, const h3::Safetensors& cases) {
   }
 }
 
-void test_pack_audio(Run& run, const h3::Safetensors& cases) {
+void test_pack_audio(Run& run, const tela::Safetensors& cases) {
   for (int i = 0; i < 3; ++i) {
     const std::string name = "pack" + std::to_string(i);
     const TensorView& in = cases.at(name + ".in");
@@ -71,7 +71,7 @@ void test_pack_audio(Run& run, const h3::Safetensors& cases) {
   }
 }
 
-void test_project(Run& run, const h3::Safetensors& cases) {
+void test_project(Run& run, const tela::Safetensors& cases) {
   for (int i = 0; i < 2; ++i) {
     const std::string name = "project" + std::to_string(i);
     const TensorView& rows_view = cases.at(name + ".rows");
@@ -84,7 +84,7 @@ void test_project(Run& run, const h3::Safetensors& cases) {
   }
 }
 
-void test_curve(Run& run, const h3::Safetensors& cases) {
+void test_curve(Run& run, const tela::Safetensors& cases) {
   const TensorView& t_view = cases.at("curve.t");
   const int n = int(t_view.shape[0]);
   const auto table = upload<float>(cases.at("curve.table")), t = upload<float>(t_view);
@@ -93,7 +93,7 @@ void test_curve(Run& run, const h3::Safetensors& cases) {
   judge(run, "curve", download_f64(out, run.raw), cases.at("curve.ref"), cases.at("curve.oracle"), false);
 }
 
-void test_rope(Run& run, const h3::Safetensors& cases) {
+void test_rope(Run& run, const tela::Safetensors& cases) {
   const TensorView& positions_view = cases.at("rope.positions");
   const int rows = int(positions_view.shape[0]);
   const auto positions = upload<double>(positions_view);
@@ -103,7 +103,7 @@ void test_rope(Run& run, const h3::Safetensors& cases) {
   judge(run, "rope", download_f64(out, run.raw), cases.at("rope.ref"), cases.at("rope.oracle"), false);
 }
 
-void test_head(Run& run, const h3::Safetensors& cases) {
+void test_head(Run& run, const tela::Safetensors& cases) {
   const TensorView& x_view = cases.at("head.x");
   const int n = int(x_view.shape[0]);
   const auto x = upload<__nv_bfloat16>(x_view), norm_weight = upload<__nv_bfloat16>(cases.at("head.norm_weight")),
@@ -115,7 +115,7 @@ void test_head(Run& run, const h3::Safetensors& cases) {
   judge(run, "head", download_f64(y, run.raw), cases.at("head.ref"), cases.at("head.oracle"), false);
 }
 
-void test_denoise(Run& run, const h3::Safetensors& cases) {
+void test_denoise(Run& run, const tela::Safetensors& cases) {
   const TensorView& x_view = cases.at("denoise.x");
   const int t = int(x_view.shape[1]), h = int(x_view.shape[2]), w = int(x_view.shape[3]);
   const auto rows = upload<float>(cases.at("denoise.rows")), x = upload<float>(x_view);
@@ -124,7 +124,7 @@ void test_denoise(Run& run, const h3::Safetensors& cases) {
   judge(run, "denoise", download_f64(out, run.raw), cases.at("denoise.ref"), cases.at("denoise.oracle"), true);
 }
 
-void test_round_trip(const h3::Safetensors& cases) {
+void test_round_trip(const tela::Safetensors& cases) {
   const TensorView& in = cases.at("patchify1.in");
   const int t = int(in.shape[1]), h = int(in.shape[2]), w = int(in.shape[3]);
   const auto latent = upload<float>(in);
@@ -208,7 +208,36 @@ void test_inpaint_embed() {
     const double want = (i % 3 == 0) ? oh[i] : ((i % 3 == 1) ? oz[i] : of[i]);
     require(std::abs(om[i] - want) <= 1e-5, "feathered velocity scaling matches sigma*m");
   }
-  std::printf("inpaint_embed (per-row head_adaln + feathered denoise) ok\n");
+
+  constexpr int k_at = 9;
+  constexpr std::size_t k_alat = std::size_t(32) * 2 * k_at;
+  std::vector<float> harows(k_alat), halat(k_alat), hamask(k_alat);
+  for (std::size_t i = 0; i < k_alat; ++i) {
+    harows[i] = std::sin(float(i) * 0.019f);
+    halat[i] = std::cos(float(i) * 0.013f);
+    hamask[i] = (i % 3 == 0) ? 0.5f : ((i % 3 == 1) ? 0.f : 1.f);
+  }
+  DeviceBuf<float> darows(k_alat), dalat(k_alat), damask(k_alat), daout(k_alat);
+  CUDA_CHECK(cudaMemcpy(darows.ptr, harows.data(), k_alat * sizeof(float), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(dalat.ptr, halat.data(), k_alat * sizeof(float), cudaMemcpyHostToDevice));
+  CUDA_CHECK(cudaMemcpy(damask.ptr, hamask.data(), k_alat * sizeof(float), cudaMemcpyHostToDevice));
+  constexpr float k_sig_v = 0.625f, k_sig_a = 0.45f, k_a_scale = 2.0f;
+  embed::denoise_audio(darows.ptr, k_at, dalat.ptr, k_sig_v, k_sig_a, k_a_scale, daout.ptr, nullptr, damask.ptr);
+  const auto oam = download_f64(daout, unused);
+  const auto rbf16 = [](float v) { return __bfloat162float(__float2bfloat16(v)); };
+  const float carry = k_sig_a / k_sig_v;
+  const float vel_scale = rbf16(1.f + (k_a_scale - 1.f) * k_sig_a);
+  for (std::size_t i = 0; i < k_alat; ++i) {
+    const int step = int(i % k_at), pair = int((i / k_at) % 2), c = int(i / (std::size_t(k_at) * 2));
+    const std::size_t row = std::size_t(pair) * k_at + step;
+    const float raw_out = -rbf16(harows[row * 32 + c]);
+    const float masked_raw = raw_out * std::max(hamask[i], 0.f);
+    const float x_real = rbf16(rbf16(halat[i]) * rbf16(carry));
+    const float vel = (1.f - k_a_scale) * x_real + vel_scale * masked_raw;
+    const double want = double(halat[i] - k_sig_v * vel);
+    require(std::abs(oam[i] - want) <= 1e-5, "denoise_audio vel_mask scales raw_out before audio_scale unscaling");
+  }
+  std::printf("inpaint_embed (per-row head_adaln + feathered denoise + masked denoise_audio) ok\n");
 }
 
 void test_synthetic_oracles() {
@@ -334,7 +363,7 @@ int main() {
     const std::filesystem::path root = check::data_root();
     const std::filesystem::path cases_path = root.empty() ? std::filesystem::path{} : (root / "p07/cases.safetensors");
     if (cases_path.empty() || !std::filesystem::exists(cases_path)) return;
-    const h3::Safetensors cases(cases_path);
+    const tela::Safetensors cases(cases_path);
     Run run;
     test_patchify(run, cases);
     test_pack_audio(run, cases);

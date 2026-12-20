@@ -4,13 +4,15 @@
 #include "core/math.h"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/reduce.cuh"
+#include "kernels/conv/conv1d.h"
+#include "kernels/conv/conv1d_device.cuh"
 
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <string>
 
-namespace h3::audio_vae {
+namespace tela::audio_vae {
 
 namespace {
 
@@ -26,90 +28,6 @@ stem_kernel(const float* __restrict__ wave, int length, const float* __restrict_
     if (at >= 0 && at < length) sum += weight[j * y.cols + o] * wave[std::size_t(s) * length + at];
   }
   y.at(s, t)[o] = sum;
-}
-
-__device__ __forceinline__ float sin_sq_fast(float x) {
-  constexpr float k_inv_pi = 0.31830988618379067154f;
-  constexpr float k_pi_hi = 3.1416015625f;
-  constexpr float k_pi_lo = -8.908910206761537e-6f;
-  const float k = rintf(x * k_inv_pi);
-  const float r = fmaf(-k, k_pi_lo, fmaf(-k, k_pi_hi, x));
-  const float r2 = r * r;
-  float p = fmaf(r2, 2.601903036e-6f, -1.980741872e-4f);
-  p = fmaf(r2, p, 8.333025139e-3f);
-  p = fmaf(r2, p, -1.666665668e-1f);
-  const float sn = fmaf(r * r2, p, r);
-  return sn * sn;
-}
-
-__global__ void __launch_bounds__(k_audio_block)
-snake_kernel(Act x, Act y, const float* __restrict__ alpha) {
-  const std::size_t i = std::size_t(blockIdx.x) * k_audio_block + threadIdx.x;
-  if (i >= std::size_t(k_streams) * x.rows * x.cols) return;
-  const int c = int(i % x.cols), r = int(i / x.cols % x.rows), s = int(i / x.cols / x.rows);
-  const float v = x.at(s, r)[c], a = alpha[c];
-  y.at(s, r)[c] = fmaf(sin_sq_fast(a * v), 1.f / (a + 1e-9f), v);
-}
-
-__device__ __forceinline__ float rcp_fast(float x) {
-#if defined(TELA_HIP)  // tela-amd: v_rcp_f32
-  const float r = __builtin_amdgcn_rcpf(x);
-#else
-  float r;
-  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
-#endif
-  return fmaf(r, fmaf(-x, r, 1.f), r);
-}
-
-__global__ void __launch_bounds__(k_audio_block, 4)
-snake_vec4_rows4_kernel(Act x, Act y, const float* __restrict__ alpha) {
-  const int vcols = x.cols >> 2;
-  const int rows_per_cta = k_audio_block / vcols;
-  const int vc = int(threadIdx.x) % vcols;
-  const int r_in = int(threadIdx.x) / vcols;
-  const int base_r = int(blockIdx.x) * (rows_per_cta * 4) + r_in;
-  if (base_r >= x.rows) return;
-  const int s = int(blockIdx.y);
-  const float4 a = __ldg(reinterpret_cast<const float4*>(alpha) + vc);
-  const float4 ia = make_float4(rcp_fast(a.x + 1e-9f), rcp_fast(a.y + 1e-9f), rcp_fast(a.z + 1e-9f), rcp_fast(a.w + 1e-9f));
-  const auto* xs = reinterpret_cast<const float4*>(x.at(s));
-  auto* ys = reinterpret_cast<float4*>(y.at(s));
-  auto apply = [&](const float4& v) -> float4 {
-    return make_float4(fmaf(sin_sq_fast(a.x * v.x), ia.x, v.x), fmaf(sin_sq_fast(a.y * v.y), ia.y, v.y),
-                       fmaf(sin_sq_fast(a.z * v.z), ia.z, v.z), fmaf(sin_sq_fast(a.w * v.w), ia.w, v.w));
-  };
-#pragma unroll
-  for (int p = 0; p < 2; ++p) {
-    const int r0 = base_r + (2 * p) * rows_per_cta;
-    const int r1 = base_r + (2 * p + 1) * rows_per_cta;
-    const bool ok0 = r0 < x.rows, ok1 = r1 < x.rows;
-    const std::size_t vi0 = std::size_t(r0) * vcols + vc;
-    const std::size_t vi1 = std::size_t(r1) * vcols + vc;
-    const float4 v0 = ok0 ? xs[vi0] : make_float4(0.f, 0.f, 0.f, 0.f);
-    const float4 v1 = ok1 ? xs[vi1] : make_float4(0.f, 0.f, 0.f, 0.f);
-    if (ok0) ys[vi0] = apply(v0);
-    if (ok1) ys[vi1] = apply(v1);
-  }
-}
-
-__global__ void __launch_bounds__(k_audio_block, 4)
-snake_vec4_kernel(Act x, Act y, const float* __restrict__ alpha) {
-  const int vcols = x.cols >> 2;
-  const std::size_t total = std::size_t(x.rows) * vcols;
-  const std::size_t vi = std::size_t(blockIdx.x) * k_audio_block + threadIdx.x;
-  if (vi >= total) return;
-  const int s = int(blockIdx.y);
-  const int vc = int(vi % vcols);
-  const std::uint64_t pol = l2::policy<l2::Evict::first>();
-  const uint4 raw = l2::ld_stream<l2::Evict::first>(reinterpret_cast<const uint4*>(x.at(s)) + vi, pol);
-  const float4 v = make_float4(__uint_as_float(raw.x), __uint_as_float(raw.y), __uint_as_float(raw.z), __uint_as_float(raw.w));
-  const float4 a = __ldg(reinterpret_cast<const float4*>(alpha) + vc);
-  const float4 out = make_float4(
-      fmaf(sin_sq_fast(a.x * v.x), rcp_fast(a.x + 1e-9f), v.x),
-      fmaf(sin_sq_fast(a.y * v.y), rcp_fast(a.y + 1e-9f), v.y),
-      fmaf(sin_sq_fast(a.z * v.z), rcp_fast(a.z + 1e-9f), v.z),
-      fmaf(sin_sq_fast(a.w * v.w), rcp_fast(a.w + 1e-9f), v.w));
-  l2::store_f32x4_cs(reinterpret_cast<float*>(reinterpret_cast<uint4*>(y.at(s)) + vi), out);
 }
 
 __global__ void __launch_bounds__(k_audio_block, 2)
@@ -184,77 +102,109 @@ __device__ __forceinline__ uint4 as_u4(float4 f) {
 }
 
 __device__ __forceinline__ float snake_eval(float val, float a, float ib) {
-  return fmaf(sin_sq_fast(a * val), ib, val);
+  return fmaf(kernels::sin_sq_fast(a * val), ib, val);
 }
 
-__global__ void __launch_bounds__(k_audio_block)
-upsample_snake_vec4_kernel(Act x, const float* __restrict__ filter, const float* __restrict__ alpha,
-                           const float* __restrict__ inv_beta, float* __restrict__ up) {
+template <int kVcTile, int kTTile>
+__global__ void __launch_bounds__(k_audio_block, 4)
+alias_free_snake_vec4_kernel(Act x, const float* __restrict__ up_filter, const float* __restrict__ down_filter,
+                             const float* __restrict__ alpha, const float* __restrict__ inv_beta, Act y) {
+  static_assert(kVcTile * kTTile == k_audio_block);
+  constexpr int kXRows = kTTile + 10;
+  constexpr int kUpRows = 2 * kTTile + 10;
+  __shared__ float4 sm_x[kXRows][kVcTile];
+  __shared__ float4 sm_up[kUpRows][kVcTile];
+  __shared__ float sm_uf[12], sm_df[12];
+  __shared__ float4 sm_a[kVcTile], sm_ib[kVcTile];
+
+  const int tid = int(threadIdx.x);
   const int vcols = x.cols >> 2;
-  const int out_rows = x.rows * 2;
-  const std::size_t vi = std::size_t(blockIdx.x) * k_audio_block + threadIdx.x;
-  if (vi >= std::size_t(k_streams) * out_rows * vcols) return;
-  const int vc = int(vi % vcols);
-  const std::size_t ru = vi / vcols;
-  const int u = int(ru % out_rows);
-  const int s = int(ru / out_rows);
-  const auto* base = reinterpret_cast<const uint4*>(x.at(s));
-  const int q = u >> 1;
-  float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
-  if ((u & 1) == 0) {
-#pragma unroll
-    for (int idx = 0; idx < 6; ++idx) {
-      const int f = 2 * idx + 1;
-      const float w = filter[f];
-      const int row = min(max(q + (5 - f) / 2, 0), x.rows - 1);
-      const float4 v = as_f4(__ldg(base + std::size_t(row) * vcols + vc));
-      sum.x = fmaf(v.x, w, sum.x);
-      sum.y = fmaf(v.y, w, sum.y);
-      sum.z = fmaf(v.z, w, sum.z);
-      sum.w = fmaf(v.w, w, sum.w);
-    }
-  } else {
-#pragma unroll
-    for (int idx = 0; idx < 6; ++idx) {
-      const float w = filter[2 * idx];
-      const int row = min(max(q + 3 - idx, 0), x.rows - 1);
-      const float4 v = as_f4(__ldg(base + std::size_t(row) * vcols + vc));
-      sum.x = fmaf(v.x, w, sum.x);
-      sum.y = fmaf(v.y, w, sum.y);
-      sum.z = fmaf(v.z, w, sum.z);
-      sum.w = fmaf(v.w, w, sum.w);
-    }
-  }
-  const float4 a = __ldg(reinterpret_cast<const float4*>(alpha) + vc);
-  const float4 ib = __ldg(reinterpret_cast<const float4*>(inv_beta) + vc);
-  const float4 out = make_float4(snake_eval(sum.x * 2.f, a.x, ib.x), snake_eval(sum.y * 2.f, a.y, ib.y),
-                                 snake_eval(sum.z * 2.f, a.z, ib.z), snake_eval(sum.w * 2.f, a.w, ib.w));
-  l2::st16<l2::Evict::first>(reinterpret_cast<uint4*>(up) + vi, as_u4(out), l2::policy<l2::Evict::first>());
-}
+  const int q0 = int(blockIdx.x) * kTTile;
+  const int vc0 = int(blockIdx.y) * kVcTile;
+  const int s = int(blockIdx.z);
+  const int up_rows = x.rows * 2;
 
-__global__ void __launch_bounds__(k_audio_block)
-downsample_vec4_kernel(const float* __restrict__ up, const float* __restrict__ filter, Act y) {
-  const int vcols = y.cols >> 2;
-  const int up_rows = y.rows * 2;
-  const std::size_t vi = std::size_t(blockIdx.x) * k_audio_block + threadIdx.x;
-  if (vi >= std::size_t(k_streams) * y.rows * vcols) return;
-  const int vc = int(vi % vcols);
-  const std::size_t rq = vi / vcols;
-  const int q = int(rq % y.rows);
-  const int s = int(rq / y.rows);
-  const auto* base = reinterpret_cast<const uint4*>(up + std::size_t(s) * up_rows * y.cols);
-  float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
-#pragma unroll
-  for (int f = 0; f < 12; ++f) {
-    const float w = filter[f];
-    const int row = min(max(2 * q + f - 5, 0), up_rows - 1);
-    const float4 v = as_f4(__ldg(base + std::size_t(row) * vcols + vc));
-    sum.x = fmaf(v.x, w, sum.x);
-    sum.y = fmaf(v.y, w, sum.y);
-    sum.z = fmaf(v.z, w, sum.z);
-    sum.w = fmaf(v.w, w, sum.w);
+  if (tid < 12) {
+    sm_uf[tid] = up_filter[tid];
+    sm_df[tid] = down_filter[tid];
   }
-  l2::st16<l2::Evict::first>(reinterpret_cast<uint4*>(y.at(s, q)) + vc, as_u4(sum), l2::policy<l2::Evict::first>());
+  if (tid < kVcTile && vc0 + tid < vcols) {
+    sm_a[tid] = __ldg(reinterpret_cast<const float4*>(alpha) + vc0 + tid);
+    sm_ib[tid] = __ldg(reinterpret_cast<const float4*>(inv_beta) + vc0 + tid);
+  }
+
+  const auto* x_base = reinterpret_cast<const uint4*>(x.at(s));
+  for (int i = tid; i < kXRows * kVcTile; i += k_audio_block) {
+    const int xr = i / kVcTile;
+    const int vc_loc = i - xr * kVcTile;
+    const int vc = vc0 + vc_loc;
+    if (vc < vcols) {
+      const int row = min(max(q0 - 5 + xr, 0), x.rows - 1);
+      sm_x[xr][vc_loc] = as_f4(__ldg(x_base + std::size_t(row) * vcols + vc));
+    }
+  }
+  __syncthreads();
+
+  const int u0 = 2 * q0 - 5;
+  for (int i = tid; i < kUpRows * kVcTile; i += k_audio_block) {
+    const int ur = i / kVcTile;
+    const int vc_loc = i - ur * kVcTile;
+    if (vc0 + vc_loc < vcols) {
+      const int u = min(max(u0 + ur, 0), up_rows - 1);
+      const int q = u >> 1;
+      float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
+      if ((u & 1) == 0) {
+#pragma unroll
+        for (int idx = 0; idx < 6; ++idx) {
+          const int f = 2 * idx + 1;
+          const float w = sm_uf[f];
+          const int row = min(max(q + (5 - f) / 2, 0), x.rows - 1);
+          const float4 v = sm_x[row - (q0 - 5)][vc_loc];
+          sum.x = fmaf(v.x, w, sum.x);
+          sum.y = fmaf(v.y, w, sum.y);
+          sum.z = fmaf(v.z, w, sum.z);
+          sum.w = fmaf(v.w, w, sum.w);
+        }
+      } else {
+#pragma unroll
+        for (int idx = 0; idx < 6; ++idx) {
+          const float w = sm_uf[2 * idx];
+          const int row = min(max(q + 3 - idx, 0), x.rows - 1);
+          const float4 v = sm_x[row - (q0 - 5)][vc_loc];
+          sum.x = fmaf(v.x, w, sum.x);
+          sum.y = fmaf(v.y, w, sum.y);
+          sum.z = fmaf(v.z, w, sum.z);
+          sum.w = fmaf(v.w, w, sum.w);
+        }
+      }
+      const float4 a = sm_a[vc_loc];
+      const float4 ib = sm_ib[vc_loc];
+      sm_up[ur][vc_loc] =
+          make_float4(snake_eval(sum.x * 2.f, a.x, ib.x), snake_eval(sum.y * 2.f, a.y, ib.y),
+                      snake_eval(sum.z * 2.f, a.z, ib.z), snake_eval(sum.w * 2.f, a.w, ib.w));
+    }
+  }
+  __syncthreads();
+
+  const int q_loc = tid / kVcTile;
+  const int vc_loc = tid - q_loc * kVcTile;
+  const int q_out = q0 + q_loc;
+  const int vc = vc0 + vc_loc;
+  if (q_out < y.rows && vc < vcols) {
+    float4 sum = make_float4(0.f, 0.f, 0.f, 0.f);
+    const int ur0 = 2 * q_loc;
+#pragma unroll
+    for (int f = 0; f < 12; ++f) {
+      const float w = sm_df[f];
+      const float4 v = sm_up[ur0 + f][vc_loc];
+      sum.x = fmaf(v.x, w, sum.x);
+      sum.y = fmaf(v.y, w, sum.y);
+      sum.z = fmaf(v.z, w, sum.z);
+      sum.w = fmaf(v.w, w, sum.w);
+    }
+    l2::st16<l2::Evict::first>(reinterpret_cast<uint4*>(y.at(s, q_out)) + vc, as_u4(sum),
+                               l2::policy<l2::Evict::first>());
+  }
 }
 
 template <bool Add>
@@ -299,24 +249,6 @@ void launch_stem(const float* wave, int length, const float* weight, const float
   CUDA_CHECK(cudaGetLastError());
 }
 
-void launch_snake(Act x, Act y, const float* alpha, cudaStream_t stream) {
-  if ((x.cols & 3) == 0 && aligned16(x.at(0)) && aligned16(y.at(0)) && aligned16(alpha)) {
-    const int vcols = x.cols >> 2;
-    if (vcols > 0 && k_audio_block % vcols == 0) {
-      const int rows_per_cta = (k_audio_block / vcols) * 4;
-      const dim3 grid(blocks_for(std::size_t(x.rows), rows_per_cta), k_streams);
-      snake_vec4_rows4_kernel<<<grid, k_audio_block, 0, stream>>>(x, y, alpha);
-    } else {
-      const dim3 grid(blocks_for(std::size_t(x.rows) * vcols, k_audio_block), k_streams);
-      snake_vec4_kernel<<<grid, k_audio_block, 0, stream>>>(x, y, alpha);
-    }
-  } else {
-    snake_kernel<<<blocks_for(std::size_t(k_streams) * x.rows * x.cols, k_audio_block), k_audio_block, 0, stream>>>(
-        x, y, alpha);
-  }
-  CUDA_CHECK(cudaGetLastError());
-}
-
 void launch_attention(const float* qkv, float* pooled, int steps, cudaStream_t stream) {
   const std::size_t smem_bytes = std::size_t(steps) * sizeof(float);
   int dev = 0, max_optin_bytes = 0, max_default_bytes = 0;
@@ -357,20 +289,25 @@ void launch_unnorm(const float* latent, const float* mean, const float* stddev, 
   CUDA_CHECK(cudaGetLastError());
 }
 
-void launch_upsample_snake(Act x, const float* filter, const float* alpha, const float* inv_beta, float* up,
-                           cudaStream_t stream) {
-  if ((x.cols & 3) != 0 || !aligned16(x.at(0)) || !aligned16(alpha) || !aligned16(inv_beta) || !aligned16(up))
-    throw std::invalid_argument("audio_vae::upsample_snake: cols must be divisible by 4 and pointers 16-byte aligned");
-  upsample_snake_vec4_kernel<<<blocks_for(std::size_t(k_streams) * x.rows * 2 * (x.cols >> 2), k_audio_block),
-                               k_audio_block, 0, stream>>>(x, filter, alpha, inv_beta, up);
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void launch_downsample(const float* up, const float* filter, Act y, cudaStream_t stream) {
-  if ((y.cols & 3) != 0 || !aligned16(up) || !aligned16(y.at(0)))
-    throw std::invalid_argument("audio_vae::downsample: cols must be divisible by 4 and pointers 16-byte aligned");
-  downsample_vec4_kernel<<<blocks_for(std::size_t(k_streams) * y.rows * (y.cols >> 2), k_audio_block), k_audio_block,
-                           0, stream>>>(up, filter, y);
+void launch_alias_free_snake(Act x, const float* up_filter, const float* down_filter, const float* alpha,
+                             const float* inv_beta, Act y, cudaStream_t stream) {
+  if (x.rows <= 0 || x.cols <= 0) return;
+  TELA_CHECK(x.data != nullptr && y.data != nullptr && up_filter != nullptr && down_filter != nullptr &&
+                 alpha != nullptr && inv_beta != nullptr && x.data != y.data,
+             "audio_vae::alias_free_snake: non-null distinct x/y and parameter pointers required");
+  if (x.rows != y.rows || x.cols != y.cols || (x.cols & 3) != 0 || !aligned16(x.at(0)) || !aligned16(y.at(0)) ||
+      !aligned16(alpha) || !aligned16(inv_beta))
+    throw std::invalid_argument("audio_vae::alias_free_snake: matching dims, cols%4==0, 16-byte alignment required");
+  const int vcols = x.cols >> 2;
+  auto launch = [&]<int kVcTile, int kTTile>() {
+    const dim3 grid(unsigned(div_up(x.rows, kTTile)), unsigned(div_up(vcols, kVcTile)), unsigned(k_streams));
+    alias_free_snake_vec4_kernel<kVcTile, kTTile><<<grid, k_audio_block, 0, stream>>>(
+        x, up_filter, down_filter, alpha, inv_beta, y);
+  };
+  if (vcols >= 8) launch.template operator()<8, 32>();
+  else if (vcols >= 4) launch.template operator()<4, 64>();
+  else if (vcols >= 2) launch.template operator()<2, 128>();
+  else launch.template operator()<1, 256>();
   CUDA_CHECK(cudaGetLastError());
 }
 

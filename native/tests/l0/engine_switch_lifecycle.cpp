@@ -7,11 +7,13 @@
 #include "core/safetensors.h"
 #include "engine/engine_internal.h"
 #include "engine/pipeline.h"
-#include "h3/engine.h"
+#include "tela/engine.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <barrier>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -20,11 +22,12 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 using check::require;
 
@@ -36,6 +39,8 @@ std::vector<std::string> g_events;
 std::size_t g_live_vram_bytes = 0;
 std::size_t g_peak_vram_bytes = 0;
 std::vector<std::string> g_last_b_extra;
+std::barrier<>* g_cancel_barrier = nullptr;
+bool g_throw_on_reconfig_cancel = false;
 
 bool has_extra(const engine::Options& opts, std::string_view needle) {
   return std::find(opts.extra.begin(), opts.extra.end(), needle) != opts.extra.end();
@@ -59,10 +64,21 @@ class MockPipeline final : public engine::Pipeline {
     return {tag_, tag_ + "_ckpt", "BF16"};
   }
 
+  void set_cancel_flag(const std::atomic<bool>* flag) noexcept override { cancel_flag_ = flag; }
+
   void configure(const engine::Options& opts, const gpu::Profile&, cudaStream_t stream,
-                 h3_progress_fn, void*) override {
+                 tela_progress_fn, void*) override {
     g_events.push_back(tag_ + ".configure");
     if (tag_ == "B") g_last_b_extra = opts.extra;
+    require(cancel_flag_ != nullptr, "configure must have active cancel_flag");
+    require(!cancel_flag_->load(std::memory_order_acquire), "stale cancel_flag must be cleared before configure");
+    if (has_extra(opts, "wait-cancel=1") || g_throw_on_reconfig_cancel) {
+      if (g_cancel_barrier) {
+        g_cancel_barrier->arrive_and_wait();
+        g_cancel_barrier->arrive_and_wait();
+      }
+      if (cancel_flag_->load(std::memory_order_acquire)) throw std::runtime_error(tag_ + ": cancelled during configure");
+    }
     release_all();
     (void)heap_.alloc(k_alloc_bytes);
     arena_.resize(2 * k_mib);
@@ -76,7 +92,7 @@ class MockPipeline final : public engine::Pipeline {
     configured_ = true;
   }
 
-  engine::RenderResult render(const h3_inputs&, cudaStream_t stream, h3_progress_fn, void*) override {
+  engine::RenderResult render(const tela_inputs&, cudaStream_t stream, tela_progress_fn, void*) override {
     g_events.push_back(tag_ + ".render");
     if (!configured_) throw std::runtime_error(tag_ + ": not configured");
     if (heap_.is_parked()) heap_.restore(stream);
@@ -93,6 +109,14 @@ class MockPipeline final : public engine::Pipeline {
   void free_vram(cudaStream_t stream) override {
     g_events.push_back(tag_ + ".free_vram");
     if (stream) CUDA_CHECK(cudaStreamSynchronize(stream));
+    release_all();
+  }
+
+  void release_vram(cudaStream_t stream) noexcept override {
+    try {
+      g_events.push_back(tag_ + ".release_vram");
+    } catch (...) {}
+    if (stream) gpu::drain_teardown(stream);
     release_all();
   }
 
@@ -120,6 +144,7 @@ class MockPipeline final : public engine::Pipeline {
   std::unique_ptr<Pinned> pinned_;
   std::size_t tracked_bytes_ = 0;
   bool configured_ = false;
+  const std::atomic<bool>* cancel_flag_ = nullptr;
 };
 
 void validate_mock(std::string_view tag, const engine::Options& opts) {
@@ -129,7 +154,7 @@ void validate_mock(std::string_view tag, const engine::Options& opts) {
 
 }
 
-namespace h3::engine::detail {
+namespace tela::engine::detail {
 
 std::span<const Family> builtin_families() {
   static const Family k_fams[] = {
@@ -159,7 +184,7 @@ std::span<const Family> builtin_families() {
   return k_fams;
 }
 
-bool try_quantize_encoder(const Options&, const std::filesystem::path&, cudaStream_t, h3_progress_fn, void*) {
+bool try_quantize_encoder(const Options&, const std::filesystem::path&, cudaStream_t, tela_progress_fn, void*) {
   return false;
 }
 
@@ -200,15 +225,15 @@ int main() {
     g_peak_vram_bytes = 0;
 
     const char* open_a_opts[] = {opt_a.c_str(), "a_only_flag=1"};
-    h3_engine* eng = h3_open(open_a_opts, 2);
-    require(eng != nullptr, std::string("h3_open(A) failed: ") + h3_error(nullptr));
+    tela_engine* eng = tela_open(open_a_opts, 2);
+    require(eng != nullptr, std::string("tela_open(A) failed: ") + tela_error(nullptr));
 
-    h3_output_spec spec{};
-    require(h3_get_output_spec(eng, &spec) == 0 && std::string_view(spec.family) == "A" && spec.latent_c == 16,
-            "h3_get_output_spec populated after open(A)");
-    h3_inputs in{};
-    h3_outputs out{};
-    require(h3_render(eng, &in, &out) == 0 && out.frames != nullptr && out.frames[0] == 0x11, "render A");
+    tela_output_spec spec{};
+    require(tela_get_output_spec(eng, &spec) == 0 && std::string_view(spec.family) == "A" && spec.latent_c == 16,
+            "tela_get_output_spec populated after open(A)");
+    tela_inputs in{};
+    tela_outputs out{};
+    require(tela_render(eng, &in, &out) == 0 && out.frames != nullptr && out.frames[0] == 0x11, "render A");
 
     const std::size_t single_pipeline_peak = g_peak_vram_bytes;
     require(single_pipeline_peak >= k_alloc_bytes, "tracked single pipeline VRAM");
@@ -216,23 +241,25 @@ int main() {
     {
       const std::size_t mark = g_events.size();
       const char* set_b_bad_val[] = {opt_b.c_str(), "fail-validate=1"};
-      require(h3_set(eng, set_b_bad_val, 2) == 1, "B validate failure must return 1");
+      require(tela_set(eng, set_b_bad_val, 2) == 1, "B validate failure must return 1");
       require(find_event(g_events, "A.free_vram", mark) == std::string::npos &&
+                  find_event(g_events, "A.release_vram", mark) == std::string::npos &&
                   find_event(g_events, "A.dtor", mark) == std::string::npos,
               "A must stay untouched when B validate() throws");
-      require(h3_render(eng, &in, &out) == 0 && out.frames != nullptr && out.frames[0] == 0x11,
+      require(tela_render(eng, &in, &out) == 0 && out.frames != nullptr && out.frames[0] == 0x11,
               "A still renders after B validate failure");
     }
 
     {
       const std::size_t mark = g_events.size();
       const char* set_unk[] = {opt_unk.c_str()};
-      require(h3_set(eng, set_unk, 1) == 1 && std::strstr(h3_error(eng), "unrecognized") != nullptr,
+      require(tela_set(eng, set_unk, 1) == 1 && std::strstr(tela_error(eng), "unrecognized") != nullptr,
               "unrecognized checkpoint must fail with clear error");
       require(find_event(g_events, "A.free_vram", mark) == std::string::npos &&
+                  find_event(g_events, "A.release_vram", mark) == std::string::npos &&
                   find_event(g_events, "A.dtor", mark) == std::string::npos,
               "A must stay untouched on unrecognized checkpoint");
-      require(h3_render(eng, &in, &out) == 0 && out.frames != nullptr && out.frames[0] == 0x11,
+      require(tela_render(eng, &in, &out) == 0 && out.frames != nullptr && out.frames[0] == 0x11,
               "A still renders after unrecognized checkpoint");
     }
 
@@ -240,52 +267,97 @@ int main() {
       const std::size_t mark = g_events.size();
       g_last_b_extra.clear();
       const char* set_b_reset[] = {"reset=on", opt_b.c_str()};
-      require(h3_set(eng, set_b_reset, 2) == 0, std::string("h3_set(reset=on, B) failed: ") + h3_error(eng));
-      const std::size_t idx_free = find_event(g_events, "A.free_vram", mark);
+      require(tela_set(eng, set_b_reset, 2) == 0, std::string("tela_set(reset=on, B) failed: ") + tela_error(eng));
+      const std::size_t idx_rel = find_event(g_events, "A.release_vram", mark);
       const std::size_t idx_dtor = find_event(g_events, "A.dtor", mark);
       const std::size_t idx_b_cfg = find_event(g_events, "B.configure", mark);
-      require(idx_free != std::string::npos && idx_dtor != std::string::npos && idx_b_cfg != std::string::npos,
-              "switch A->B must emit A.free_vram, A.dtor, B.configure");
-      require(idx_free < idx_dtor && idx_dtor < idx_b_cfg,
-              "A.free_vram and A.dtor MUST complete strictly before B.configure");
+      require(idx_rel != std::string::npos && idx_dtor != std::string::npos && idx_b_cfg != std::string::npos,
+              "switch A->B must emit A.release_vram, A.dtor, B.configure");
+      require(find_event(g_events, "A.free_vram", mark) == std::string::npos,
+              "switch A->B must not park via A.free_vram");
+      require(idx_rel < idx_dtor && idx_dtor < idx_b_cfg,
+              "A.release_vram and A.dtor MUST complete strictly before B.configure");
       require(g_peak_vram_bytes == single_pipeline_peak,
               "peak VRAM across A->B switch must never exceed max(A, B)");
       require(g_last_b_extra.empty(), "reset=on must prevent stale A-only opts.extra from leaking to B");
-      require(h3_render(eng, &in, &out) == 0 && out.frames != nullptr && out.frames[0] == 0x22, "render B");
+      require(tela_render(eng, &in, &out) == 0 && out.frames != nullptr && out.frames[0] == 0x22, "render B");
     }
 
     {
       const std::size_t mark = g_events.size();
       const char* set_a_ok[] = {"reset=on", opt_a.c_str()};
-      require(h3_set(eng, set_a_ok, 2) == 0, std::string("switch B->A failed: ") + h3_error(eng));
+      require(tela_set(eng, set_a_ok, 2) == 0, std::string("switch B->A failed: ") + tela_error(eng));
       require(find_event(g_events, "B.dtor", mark) < find_event(g_events, "A.configure", mark),
               "B.dtor must precede A.configure");
 
       const std::size_t fail_mark = g_events.size();
       const char* set_b_fail[] = {"reset=on", opt_b.c_str(), "fail-configure=1"};
-      require(h3_set(eng, set_b_fail, 3) == 1, "B mid-load configure failure must return 1");
+      require(tela_set(eng, set_b_fail, 3) == 1, "B mid-load configure failure must return 1");
       require(find_event(g_events, "A.dtor", fail_mark) != std::string::npos &&
-                  find_event(g_events, "B.free_vram", fail_mark) != std::string::npos &&
+                  find_event(g_events, "B.release_vram", fail_mark) != std::string::npos &&
                   find_event(g_events, "B.dtor", fail_mark) != std::string::npos,
-              "mid-load B failure must roll back B and release A");
+              "mid-load B failure must roll back B via release_vram and release A");
       require(g_live_vram_bytes == 0 && Pinned::total_pinned_bytes() == 0,
               "mid-load failure must leave 0 live VRAM and 0 pinned bytes");
       baseline.check_clean("after mid-load B failure");
-      require(h3_render(eng, &in, &out) == 1, "h3_render after failed switch must fail");
+      require(tela_render(eng, &in, &out) == 1, "tela_render after failed switch must fail");
 
       const char* recover_a[] = {"reset=on", opt_a.c_str()};
-      require(h3_set(eng, recover_a, 2) == 0, std::string("recovery to A failed: ") + h3_error(eng));
-      require(h3_render(eng, &in, &out) == 0 && out.frames != nullptr && out.frames[0] == 0x11,
+      require(tela_set(eng, recover_a, 2) == 0, std::string("recovery to A failed: ") + tela_error(eng));
+      require(tela_render(eng, &in, &out) == 0 && out.frames != nullptr && out.frames[0] == 0x11,
               "render A succeeds after recovery");
     }
 
-    require(h3_free_vram(eng) == 0, "h3_free_vram");
-    require(g_live_vram_bytes == 0 && Pinned::total_pinned_bytes() == 0, "h3_free_vram releases all VRAM & pins");
-    baseline.check_clean("after h3_free_vram");
+    // Bug #24: cancel during tela_set() and during render() needs_reconfigure must clean up cancel_flag and reset cancelled.
+    {
+      std::barrier<> gate(2);
+      g_cancel_barrier = &gate;
+      std::thread canceller([&] {
+        gate.arrive_and_wait();
+        tela_cancel(eng);
+        gate.arrive_and_wait();
+      });
+      const char* set_cancel[] = {"reset=on", opt_a.c_str(), "wait-cancel=1"};
+      require(tela_set(eng, set_cancel, 3) == 1, "cancelled tela_set must return 1");
+      canceller.join();
+      g_cancel_barrier = nullptr;
+      require(!eng->cancelled.load(std::memory_order_acquire), "CancelScope must clear eng->cancelled after tela_set cancel");
 
-    h3_close(eng);
-    require(g_live_vram_bytes == 0 && Pinned::total_pinned_bytes() == 0, "h3_close leaves 0 VRAM & 0 pinned bytes");
-    baseline.check_clean("after h3_close");
+      // Subsequent tela_set must succeed without seeing stale cancel flag!
+      const char* set_ok[] = {"reset=on", opt_a.c_str()};
+      require(tela_set(eng, set_ok, 2) == 0, std::string("post-cancel tela_set failed: ") + tela_error(eng));
+
+      // Now test stale cancel flag BEFORE needs_reconfigure AND live cancel DURING needs_reconfigure.
+      eng->needs_reconfigure = true;
+      tela_cancel(eng);  // stale flag before render() must be cleared by CancelScope before needs_reconfigure!
+      require(tela_render(eng, &in, &out) == 0 && !eng->needs_reconfigure,
+              "stale cancel flag must not break needs_reconfigure inside tela_render");
+
+      eng->needs_reconfigure = true;
+      g_throw_on_reconfig_cancel = true;
+      std::barrier<> gate2(2);
+      g_cancel_barrier = &gate2;
+      std::thread canceller2([&] {
+        gate2.arrive_and_wait();
+        tela_cancel(eng);
+        gate2.arrive_and_wait();
+      });
+      require(tela_render(eng, &in, &out) == 1, "cancelled needs_reconfigure inside tela_render must return 1");
+      canceller2.join();
+      g_cancel_barrier = nullptr;
+      g_throw_on_reconfig_cancel = false;
+      require(!eng->cancelled.load(std::memory_order_acquire), "CancelScope must clear cancelled after needs_reconfigure throw");
+      require(tela_render(eng, &in, &out) == 0 && out.frames != nullptr && out.frames[0] == 0x11,
+              "subsequent tela_render recovers cleanly after needs_reconfigure cancel");
+    }
+
+    require(tela_free_vram(eng) == 0, "tela_free_vram");
+    require(g_live_vram_bytes == 0 && Pinned::total_pinned_bytes() == 0, "tela_free_vram releases all VRAM & pins");
+    baseline.check_clean("after tela_free_vram");
+
+    tela_close(eng);
+    require(g_live_vram_bytes == 0 && Pinned::total_pinned_bytes() == 0, "tela_close leaves 0 VRAM & 0 pinned bytes");
+    baseline.check_clean("after tela_close");
 
     for (const fs::path& p : {ckpt_a, ckpt_b, ckpt_unk}) {
       std::error_code ec;

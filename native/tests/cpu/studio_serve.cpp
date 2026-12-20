@@ -1,4 +1,4 @@
-// tela-amd: tela studio on the httplib server: the routes, the loopback fence, the streamed upload and its limits.
+// tela-rocm: tela studio on the httplib server: the routes, the loopback fence, the streamed upload and its limits.
 #include "check.h"
 #include "core/os.h"
 #include "core/safetensors.h"
@@ -24,7 +24,7 @@
 #include <thread>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 using check::require;
 using nlohmann::json;

@@ -10,15 +10,21 @@
 #include <span>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 
 struct DwdCapture {
   __nv_bfloat16* video_h = nullptr;
   float* t_emb = nullptr;
 };
 
-void evaluate_with_capture(Model& model, const Request& request, int step, const plan::Settings& attention,
-                           const float* x_in, float* denoised, const DwdCapture* capture, cudaStream_t stream);
+void evaluate_with_capture(Model& model, const Request& request, int eval_idx, int eval_count,
+                           const EvalPoint& eval, const plan::Settings& attention, const float* x_in,
+                           float* denoised, const DwdCapture* capture, cudaStream_t stream,
+                           std::uint64_t skip_block_mask = 0, const StepView* view_override = nullptr,
+                           LiteCaPass* liteca = nullptr);
+
+plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention,
+                                        bool log_disable = false);
 
 struct PinSpan {
   int begin = 0;

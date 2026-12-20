@@ -2,6 +2,7 @@
 #include "core/check.h"
 #include "core/math.h"
 #include "core/safetensors.h"
+#include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "test_gpu_utils.h"
 
@@ -19,7 +20,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::require;
 using test_gpu::DeviceBuf;
 using test_gpu::Int4DeviceWeight;
@@ -123,12 +124,52 @@ void test_fused_ops(bool break_swiglu_quant, bool fast = false) {
     require(p.t_rel < 2.0e-3 && p.y_rel < 1.0e-3, "multiply_swiglu_quantize lora_t/fc2 mismatch");
   }
 
-  const std::vector<int> r_list = fast ? std::vector<int>{32} : std::vector<int>{32, 0};
-  for (int r_fc1 : r_list) {
-    const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::base, fast ? 33 : 277, 256, 256, 256, r_fc1, 32, 256);
-    std::printf("  [multiply_swiglu_quantize g=256 r_fc1=%d] lora_t_rel=%.3e fc2_y_rel=%.3e\n", r_fc1, p.t_rel, p.y_rel);
-    require(p.t_rel < 3.0e-3 && p.y_rel < 3.0e-3, "multiply_swiglu_quantize g=256 mismatch");
+  // Regression for the sm_75 staged BF16->FP16 conversion: DiT residuals reach +-2e5 while FP16 tops out at
+  // 65504, so the staged int4 path must keep the tile finite instead of feeding Inf into the MMA.
+  if (linear::swiglu_quant_supported(linear::Format::int4, linear::Path::base, 128)) {
+    const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::base, fast ? 33 : 145, 256, 256, 128, 64, 64,
+                                                       128, false, 2.0e5);
+    std::printf("  [wide_range int4 g=128] lora_t_rel=%.3e fc2_y_rel=%.3e\n", p.t_rel, p.y_rel);
+    require(std::isfinite(p.t_rel) && std::isfinite(p.y_rel), "wide-range int4 staging produced non-finite output");
   }
+
+  if (linear::swiglu_quant_supported(linear::Format::int4, linear::Path::base, 256)) {
+    const std::vector<int> r_list = fast ? std::vector<int>{32} : std::vector<int>{32, 0};
+    for (int r_fc1 : r_list) {
+      const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::base, fast ? 33 : 277, 256, 256, 256, r_fc1, 32, 256);
+      std::printf("  [multiply_swiglu_quantize g=256 r_fc1=%d] lora_t_rel=%.3e fc2_y_rel=%.3e\n", r_fc1, p.t_rel, p.y_rel);
+      require(p.t_rel < 3.0e-3 && p.y_rel < 3.0e-3, "multiply_swiglu_quantize g=256 mismatch");
+    }
+  } else {
+    require(gpu::read(0).cc < 86, "multiply_swiglu_quantize g=256 must be supported on sm_86+");
+    std::printf("  [SKIP] multiply_swiglu_quantize g=256 (opt-in SMEM < %d B)\n",
+                int(linear::int4::k_swiglu_quant256_smem_bytes));
+  }
+}
+
+void test_gelu_tanh_quantize(Rng& rng) {
+  constexpr double k_c = 0.7978845608028654;
+  constexpr int m = 33, n = 128, k = 256, rank = 32, grp = 256;
+  const Int4HostWeight hw = test_gpu::make_int4_weight(rng, n, k, rank, grp, false);
+  const auto x_host = test_gpu::rand_bf16_g4(rng, sz(m, k), 1.5);
+  std::vector<__nv_bfloat16> x_gelu(x_host.size());
+  for (std::size_t i = 0; i < x_host.size(); ++i) {
+    const double v = test_gpu::scalar_f64(x_host[i]);
+    x_gelu[i] = __float2bfloat16_rn(static_cast<float>(0.5 * v * (1.0 + std::tanh(k_c * (v + 0.044715 * v * v * v)))));
+  }
+  const Int4DeviceWeight w_dev(hw);
+  const DeviceBuf<__nv_bfloat16> x_dev(x_host), x_gelu_dev(x_gelu);
+  DeviceBuf<std::uint8_t> c_gelu_mem(linear::int4::coded_bytes(linear::Input::gelu_tanh, m, k, rank, grp));
+  DeviceBuf<std::uint8_t> c_ref_mem(linear::int4::coded_bytes(linear::Input::plain, m, k, rank, grp));
+  const linear::Coded c_gelu = linear::int4::quantize(linear::Input::gelu_tanh, x_dev.ptr, m, k, w_dev.view, c_gelu_mem.ptr, 0);
+  const linear::Coded c_ref = linear::int4::quantize(linear::Input::plain, x_gelu_dev.ptr, m, k, w_dev.view, c_ref_mem.ptr, 0);
+  DeviceBuf<__nv_bfloat16> y_gelu(sz(m, n)), y_ref(sz(m, n));
+  linear::multiply(linear::Format::int4, linear::Path::base, c_gelu, w_dev.view, y_gelu.ptr, 0);
+  linear::multiply(linear::Format::int4, linear::Path::base, c_ref, w_dev.view, y_ref.ptr, 0);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const double rel = test_gpu::rel_l2(y_gelu.download(), y_ref.download());
+  std::printf("  [int4 gelu_tanh g=%d r=%d] rel_l2=%.3e\n", grp, rank, rel);
+  require(rel < 2.0e-2, "int4 quantize(Input::gelu_tanh) drifted from gelu_tanh + plain quantize: rel_l2=" + std::to_string(rel));
 }
 
 void test_real_checkpoint(const std::filesystem::path& ckpt_path, bool break_lora, bool break_nibble) {
@@ -179,7 +220,11 @@ int main(int argc, char** argv) {
     std::printf("=== test_kernels_linear_int4%s%s ===\n", break_lora ? " [BREAK-LORA]" : "",
                 break_nibble ? " [BREAK-NIBBLE]" : "");
     test_synthetic_shapes(break_lora, break_nibble, fast);
-    if (!break_lora && !break_nibble) test_fused_ops(break_sq, fast);
+    if (!break_lora && !break_nibble) {
+      test_fused_ops(break_sq, fast);
+      Rng gelu_rng{9001};
+      test_gelu_tanh_quantize(gelu_rng);
+    }
     if (!ckpt_path.empty()) test_real_checkpoint(ckpt_path, break_lora, break_nibble);
   });
 }

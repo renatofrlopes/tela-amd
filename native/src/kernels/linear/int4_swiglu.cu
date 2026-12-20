@@ -1,6 +1,6 @@
 #include "kernels/linear/int4_common.cuh"
 
-namespace h3::linear::int4 {
+namespace tela::linear::int4 {
 namespace {
 
 using namespace detail;
@@ -14,7 +14,7 @@ struct StageBuf128 {
 
 // 50,176 B SMEM (0 spills): sub-tile 0 writes SwiGLU into sX0; sub-tile 1 reuses offset 0 for sX1 before quantize + fc2.lora_down.
 constexpr std::size_t kSwiGLUQuantSmem = 2 * sizeof(StageBuf128) + kBM * 64 * sizeof(__nv_bfloat16);
-static_assert(kSwiGLUQuantSmem == 50176);
+static_assert(kSwiGLUQuantSmem == k_swiglu_quant128_smem_bytes);
 
 __device__ __forceinline__ void swiglu_quant_subtile(const SwiGLUQuantArgs<std::uint8_t>& a, std::uint8_t* smem_raw,
                                                      int bm, int bn_grp, int sub) {
@@ -281,7 +281,7 @@ constexpr int kThreadsSQ256 = 256;
 constexpr int kRank32 = 32;
 
 #if defined(TELA_HIP)
-// tela-amd: cp.async is synchronous under HIP, so a second A stage buys nothing; one stage keeps the mainloop in
+// tela-rocm: cp.async is synchronous under HIP, so a second A stage buys nothing; one stage keeps the mainloop in
 // RDNA's 64 KB. fa is loaded into registers before the barrier that precedes the next A load.
 constexpr int kStagesA_SQ256 = 1;
 #else
@@ -297,11 +297,13 @@ struct MainSmemSQ256 {
 
 #if defined(TELA_HIP)
 constexpr std::size_t kSwiGLUQuant256Smem = kSwiGLU256Smem;
-static_assert(sizeof(MainSmemSQ256) == 50176 && sizeof(MainSmemSQ256) <= kSwiGLUQuant256Smem);
+static_assert(sizeof(MainSmemSQ256) == 50176 && sizeof(MainSmemSQ256) <= kSwiGLUQuant256Smem &&
+              kSwiGLUQuant256Smem == k_swiglu_quant256_smem_bytes);
 #else
 constexpr std::size_t kSwiGLUQuant256Smem =
     sizeof(MainSmemSQ256) + kBM_SQ256 * 128 * sizeof(__nv_bfloat16) + kBM_SQ256 * sizeof(__half);
-static_assert(sizeof(MainSmemSQ256) == 66560 && kSwiGLUQuant256Smem == 99584 && kSwiGLUQuant256Smem <= 101376);
+static_assert(sizeof(MainSmemSQ256) == 66560 && kSwiGLUQuant256Smem == k_swiglu_quant256_smem_bytes &&
+              kSwiGLUQuant256Smem <= 101376);
 #endif
 
 template <bool HasBranch, bool EmitAct>

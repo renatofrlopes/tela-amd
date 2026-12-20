@@ -9,8 +9,8 @@
 #include <thread>
 #include <vector>
 
-using namespace h3::cli;
-namespace on = h3::cli::output_name;
+using namespace tela::cli;
+namespace on = tela::cli::output_name;
 namespace fs = std::filesystem;
 
 namespace {
@@ -157,9 +157,9 @@ int main() {
     }
     check::require(fs::exists(exact) && fs::file_size(exact) == 4, "overwrite guard never unlinks existing file");
 
-    h3::os::set_env("TELA_OVERWRITE", "1");
+    tela::os::set_env("TELA_OVERWRITE", "1");
     check::require(on::overwrite_enabled(), "TELA_OVERWRITE=1 env");
-    h3::os::unset_env("TELA_OVERWRITE");
+    tela::os::unset_env("TELA_OVERWRITE");
     check::require(!on::overwrite_enabled(), "TELA_OVERWRITE unset");
 
     const fs::path pfx_base = root / "pfx" / "shot";
@@ -189,6 +189,10 @@ int main() {
     const fs::path tok_out = on::preview(on::Spec{root / "direct" / "%model%_%w%x%h%.png", "", {}}, still);
     check::require(tok_out == root / "direct" / "Minimax-h3_v1.3_nvfp4_1024x576.png", "tokenized -o expansion");
 
+    const fs::path tok_wav = on::preview(on::Spec{root / "direct" / "out_%seed%.wav", "", {}}, full);
+    check::require(tok_wav == root / "direct" / "out_42.wav",
+                   "tokenized audio output keeps .wav extension instead of appending .mp4");
+
     const fs::path tok_dir_out = on::preview(on::Spec{fs::path((root / "tdir" / "%date%").string() + "/"), "shot_%counter%", {}}, still);
     check::require(tok_dir_out == root / "tdir" / "2026-12-02" / "shot_00001.png", "tokenized dir -o with trailing /");
 
@@ -202,12 +206,12 @@ int main() {
       check::require(b.path() == no_ctr_dir / "red_fox_s42_00001.mp4", "existing dir without counter auto-bumps run 2");
     }
 
-    h3::os::set_env("TELA_OUTPUT_NAME", "env_%prompt%_%counter%");
+    tela::os::set_env("TELA_OUTPUT_NAME", "env_%prompt%_%counter%");
     check::require(on::default_template() == "env_%prompt%_%counter%", "TELA_OUTPUT_NAME env fallback");
     check::require(on::preview(on::Spec{fs::path((root / "envdir").string() + "/"), "", {}}, still) ==
                        root / "envdir" / "env_red_fox_00001.png",
                    "trailing slash dir uses TELA_OUTPUT_NAME");
-    h3::os::unset_env("TELA_OUTPUT_NAME");
+    tela::os::unset_env("TELA_OUTPUT_NAME");
 
     fs::path aborted_path;
     {
@@ -238,5 +242,22 @@ int main() {
       const std::uint64_t s = random_seed();
       check::require(s >= 1 && s <= 0xFFFFFFFFull, "random_seed clamped to 32-bit 1..4294967295");
     }
+
+    check::require(!output_needs_ffmpeg(fs::path("out.png")), ".png does not need ffmpeg");
+    check::require(!output_needs_ffmpeg(fs::path("out.PNG")), ".PNG does not need ffmpeg");
+    check::require(!output_needs_ffmpeg(fs::path("latent.safetensors")), ".safetensors does not need ffmpeg");
+    check::require(!output_needs_ffmpeg(fs::path("latent.SAFETENSORS")), ".SAFETENSORS does not need ffmpeg");
+    check::require(output_needs_ffmpeg(fs::path("out.mp4")), ".mp4 needs ffmpeg");
+    check::require(output_needs_ffmpeg(fs::path("out.mov")), ".mov needs ffmpeg");
+    check::require(output_needs_ffmpeg(fs::path("out.jpg")), ".jpg needs ffmpeg");
+    check::require(output_needs_ffmpeg(fs::path("out.jpeg")), ".jpeg needs ffmpeg");
+    check::require(output_needs_ffmpeg(fs::path("out.webp")), ".webp needs ffmpeg");
+    check::require(output_needs_ffmpeg(fs::path{}), "empty path needs ffmpeg");
+    check::require(!output_needs_ffmpeg(on::preview(on::Spec{{}, "", root / "ffchk"}, on::Fields{.frames = 1})),
+                   "default output with --frames 1 resolves to .png and does not need ffmpeg");
+    check::require(output_needs_ffmpeg(on::preview(on::Spec{{}, "", root / "ffchk"}, on::Fields{.frames = 22})),
+                   "default output with --frames 22 resolves to .mp4 and needs ffmpeg");
+    check::require(output_needs_ffmpeg(on::preview(on::Spec{{}, "shot_%counter%.jpg", root / "ffchk"}, on::Fields{.frames = 1})),
+                   "template with .jpg needs ffmpeg even for --frames 1");
   });
 }

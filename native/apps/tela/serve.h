@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/log.h"
 #include "engine/media.h"
 #include "engine/pipeline.h"
 #include "render_spec.h"
@@ -16,13 +17,15 @@
 #include <utility>
 #include <vector>
 
-namespace h3::cli {
+namespace tela::cli {
 
 inline constexpr std::size_t k_max_video_jobs = 64;
 inline constexpr std::size_t k_max_image_artifacts = 32;
 inline constexpr int k_default_video_fps = 24;
+inline constexpr int k_default_video_seconds = 4;
+inline constexpr std::string_view k_default_video_size = "720x1280";
 
-namespace studio {  // tela-amd: studio_hub.h and studio_store.h
+namespace studio {  // tela-rocm: studio_hub.h and studio_store.h
 class Hub;
 class Store;
 }
@@ -44,8 +47,8 @@ struct ServeConfig {
   bool allow_legacy_render = false;
   std::vector<std::string> engine_options;
   engine::VideoEncodeOptions video_encode{};
-  bool studio = false;        // tela-amd: serve the studio page and its /studio/* routes
-  bool open_browser = false;  // tela-amd: tela studio opens the page once the engine is loaded
+  bool studio = false;        // tela-rocm: serve the studio page and its /studio/* routes
+  bool open_browser = false;  // tela-rocm: tela studio opens the page once the engine is loaded
 };
 
 struct RenderResult {
@@ -72,11 +75,11 @@ struct RenderBackend {
   std::function<RenderResult(const RenderSpec&, const ProgressFn&)> render;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> free_vram;
   std::function<std::pair<std::uint64_t, std::uint64_t>()> vram_mb;
+  std::function<engine::ResidencyStatus()> residency_status;
   std::function<void()> cancel;
   std::function<nlohmann::json()> list_models;
   std::function<std::optional<engine::ModelSpec>(std::string_view)> resolve_spec;
   std::function<const engine::Family*(std::string_view)> resolve_family;
-  std::function<void(std::string_view)> warn_sink;
   std::string gpu_name = "CUDA GPU";
   std::string default_model = "tela";
   std::filesystem::path models_dir;
@@ -93,8 +96,9 @@ struct RenderBackend {
   bool allow_local_paths = false;
   bool allow_legacy_render = false;
   bool preload_codecs = true;
+  bool strict_fastpath = false;
   bool initially_ready = true;
-  std::shared_ptr<studio::Hub> hub;  // tela-amd: tela studio; null makes every /studio/* route 404
+  std::shared_ptr<studio::Hub> hub;  // tela-rocm: tela studio; null makes every /studio/* route 404
   std::shared_ptr<studio::Store> store;
   std::function<nlohmann::json()> caps;    // gpu_caps() once the engine is loaded, else {}
   std::function<std::size_t()> vram_held;  // device bytes the engine holds, from HeldSnapshot
@@ -102,6 +106,7 @@ struct RenderBackend {
 
 bool has_header_crlf(std::string_view value) noexcept;
 std::pair<std::string, int> parse_listen_addr(std::string_view addr);
+ServeConfig parse_serve_args(const std::vector<std::string>& args, bool is_studio_cmd = false);  // tela-rocm: is_studio_cmd
 
 class HttpServer {
  public:
@@ -127,6 +132,7 @@ class HttpServer {
   std::unique_ptr<Impl> impl_;
 };
 
+std::unique_ptr<ScopedLogSink> install_serve_log_sink(std::string_view log_format);
 int serve(const ServeConfig& cfg);
 
 }

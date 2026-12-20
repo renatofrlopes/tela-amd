@@ -18,8 +18,8 @@
 #include "models/common/plato_key.h"
 #include "models/common/tokenizer.h"
 #include "models/common/vram.h"
-#include "models/qwen3vl/kernels/qwen3vl_kernels.h"
-#include "models/qwen3vl/qwen3vl_tokens.h"
+#include "models/qwen3vl/kernels/ops.h"
+#include "models/qwen3vl/tokens.h"
 #include "nn/ctx.h"
 #include "nn/flash.h"
 #include "nn/linear.h"
@@ -40,7 +40,7 @@
 #include <thread>
 #include <vector>
 
-namespace h3::text_encoder {
+namespace tela::text_encoder {
 
 enum class Nvfp4Mode : std::uint8_t { native, bf16_dequant, emulate };
 
@@ -55,13 +55,17 @@ struct Encoder {
   linear::Path nvfp4_down_path = linear::Path::w4a8;
   Nvfp4Mode nvfp4_mode = Nvfp4Mode::native;
   std::size_t vram_budget = 0;
+  std::size_t peer_host_need_bytes = 0;
+  bool allow_vram_cache = false;
   std::array<int, 2> saliency_layers = {24, 40};
   std::optional<PlatoKey> plato_key;
   Arena arena;
+  Arena lm_vram;
+  std::vector<std::size_t> lm_vram_offsets;
+  int lm_vram_layers = 0;
   detail::ActObserver act_observer{};
   mutable std::unique_ptr<Pinned> d2h_stage;
   mutable std::unique_ptr<PinnedUploader> uploader;
-  mutable bool logged_d2h_fallback = false;
 
   Encoder(const std::filesystem::path& checkpoint, const std::filesystem::path& dir, const OpenOptions& opts,
           bool emulate = false, linear::Path proj_path = linear::Path::base,
@@ -72,7 +76,19 @@ struct Encoder {
         nvfp4_down_path(opts.precision == WeightPrecision::nvfp4a8 ? linear::Path::w4a8 : down_path),
         nvfp4_mode(emulate ? Nvfp4Mode::emulate : Nvfp4Mode::native),
         vram_budget(opts.vram_budget_bytes),
+        peer_host_need_bytes(opts.peer_host_need_bytes),
+        allow_vram_cache(opts.allow_vram_cache),
         saliency_layers(opts.saliency_layers) {
+    if (opts.precision == WeightPrecision::w4a8) {
+      std::error_code ec;
+      if (!std::filesystem::exists(checkpoint, ec) || ec) {
+        throw std::runtime_error(
+            checkpoint.string() +
+            ": prebuilt W4A8 INT4 text encoder checkpoint not found (--quant text=int4/w4a8); install the prebuilt "
+            "INT4 text encoder, omit --quant text=... to auto-detect, or pass --quant text=w4a16 for on-the-fly CPU "
+            "W4A16 repacking");
+      }
+    }
     file.emplace(checkpoint);
     embed = detail::read_embed_meta(*file);
     cfg = Config::load(*file);
@@ -100,28 +116,28 @@ struct Encoder {
         const gpu::Facts facts = gpu::read(dev);
         if (!facts.has_fp4) {
           nvfp4_mode = Nvfp4Mode::bf16_dequant;
-          perf::state().note("text_nvfp4_bf16_fallback", "non_blackwell_bf16_dequant");
           log("[tela:perf]", "event=text_nvfp4_bf16_fallback reason=non_blackwell_sm_" +
                                  std::to_string(facts.cc) + " impact=dequant_nvfp4_to_bf16");
         }
       }
-      host = load_nvfp4(*file, cfg, opts.precision, load_vis, opts.allow_pin, opts.spill_dir);
+      host = load_nvfp4(*file, cfg, opts.precision, load_vis, opts.allow_pin, opts.spill_dir, opts.peer_host_need_bytes);
     } else if (ckpt_is_nvfp4) {
       throw std::runtime_error(checkpoint.string() +
                                ": checkpoint is NVFP4; pass --quant text=nvfp4 or --quant text=nvfp4a8");
     } else if (ckpt_is_w4a8) {
-      host = load_w4a8(*file, cfg, load_vis, opts.allow_pin);
+      host = load_w4a8(*file, cfg, load_vis, opts.allow_pin, opts.peer_host_need_bytes);
     } else if (opts.precision == WeightPrecision::w4a8) {
       throw std::runtime_error(checkpoint.string() +
-                               ": --quant text=w4a8 requires a W4A8 INT4 text encoder checkpoint; export one via "
-                               "`tela quantize --format int4 --in <int8_ckpt> -o <out.safetensors>`");
+                               ": --quant text=int4/w4a8 requires a prebuilt W4A8 INT4 text encoder checkpoint; export "
+                               "one via `tela quantize --format int4 --in <int8_ckpt> -o <out.safetensors>` or pass "
+                               "`--quant text=w4a16` for on-the-fly CPU W4A16 repacking");
     } else if (opts.precision == WeightPrecision::bf16 ||
                (ckpt_is_bf16 && opts.precision == WeightPrecision::int8)) {
-      host = load_bf16(*file, cfg, load_vis, opts.allow_pin);
+      host = load_bf16(*file, cfg, load_vis, opts.allow_pin, opts.peer_host_need_bytes);
     } else if (opts.precision == WeightPrecision::int4) {
-      host = load_w4(*file, cfg, checkpoint, load_vis, opts.spill_dir);
+      host = load_w4(*file, cfg, checkpoint, load_vis, opts.spill_dir, opts.peer_host_need_bytes);
     } else {
-      host = load(*file, cfg, load_vis, opts.allow_pin);
+      host = load(*file, cfg, load_vis, opts.allow_pin, opts.peer_host_need_bytes);
     }
     if (host.region || host.store || !host.mapped_files.empty()) file.reset();
   }
@@ -138,7 +154,6 @@ Nvfp4Mode detect_nvfp4_mode() noexcept {
 constexpr std::size_t k_align = 256;
 constexpr std::size_t k_cublas_workspace = std::size_t(4) << 20;
 constexpr std::size_t k_tight_vram_bytes = std::size_t(12) << 30;
-constexpr std::size_t k_auto_tight_total_vram = std::size_t(13) << 30;
 
 std::size_t row_bytes_of(const Config& cfg) noexcept { return std::size_t(cfg.hidden) * sizeof(__nv_bfloat16); }
 
@@ -400,19 +415,27 @@ void run_lm_layer(nn::Ctx& c, int index, const Config& cfg, const LayerT& w, con
       }
     }
   }
-  for (int begin = 0; begin < r.rows; begin += m_step) {
+  auto run_mlp_chunk = [&](auto&& get_gate_up, auto&& get_down, int begin, int n) {
     auto step = c.scope();
-    const int n = std::min(m_step, r.rows - begin);
     auto act = c.alloc<__nv_bfloat16>(n, cfg.ffn);
     {
       auto gate_sc = c.scope();
-      norm_proj(prep(w.gate_up), w.ln2, begin, n, 2, act.data, true);
+      norm_proj(get_gate_up(), w.ln2, begin, n, 2, act.data, true);
     }
     if (observe && !c.is_measuring()) obs->observe(obs->ctx, index, 3, act.data, n, cfg.ffn, c.stream);
     {
       auto down_sc = c.scope();
-      proj_add(prep(w.down), act.data, begin, n, cfg.ffn, true);
+      proj_add(get_down(), act.data, begin, n, cfg.ffn, true);
     }
+  };
+  if (r.rows <= m_step) {
+    run_mlp_chunk([&] { return prep(w.gate_up); }, [&] { return prep(w.down); }, 0, r.rows);
+  } else {
+    auto mlp_sc = c.scope();
+    const linear::Weight gate_up_w = prep(w.gate_up);
+    const linear::Weight down_w = prep(w.down);
+    for (int begin = 0; begin < r.rows; begin += m_step)
+      run_mlp_chunk([&] { return gate_up_w; }, [&] { return down_w; }, begin, std::min(m_step, r.rows - begin));
   }
 }
 
@@ -575,17 +598,7 @@ struct PassPlan {
 constexpr std::size_t k_sub3gb_budget_bytes = std::size_t(3) << 30;
 
 std::size_t query_text_usable_bytes(std::size_t owned_bytes, std::size_t cap_bytes) {
-  std::size_t usable = 0;
-  try {
-    usable = vram::usable_bytes(-1, owned_bytes, cap_bytes);
-  } catch (...) {
-    static std::once_flag logged_vram_fallback;
-    std::call_once(logged_vram_fallback, [] {
-      log("[tela:perf]", "event=text_vram_estimate_fallback reason=cudaMemGetInfo_failed impact=assume_24gb_vram");
-    });
-    usable = vram::budget_from_raw(cap_bytes > 0 ? vram::sat_sub(cap_bytes, vram::k_ctx_overhead_bytes)
-                                                 : (std::size_t(24) << 30));
-  }
+  const std::size_t usable = vram::usable_bytes_or_fallback(-1, owned_bytes, cap_bytes);
   return (cap_bytes > 0 && cap_bytes <= k_sub3gb_budget_bytes) ? usable / 2 : usable;
 }
 
@@ -669,7 +682,7 @@ class EmbedReader {
     }
     const std::int8_t* codes = mapped_ ? (reinterpret_cast<const std::int8_t*>(mapped_) + row * std::size_t(hidden_))
                                        : (read_bytes(i8_buf_.data(), std::size_t(hidden_)), i8_buf_.data());
-    detail::dequant_embed_int8(codes, meta_.scales[row], dst.data() + at, hidden_);
+    detail::dequant_embed_int8(codes, meta_.scales[row], dst.data() + at, hidden_, meta_.convrot_256);
   }
 
  private:
@@ -870,7 +883,8 @@ std::size_t measure_lm_work(const Config& cfg, WeightPrecision precision, int ro
 
 PassPlan make_pass_plan(const Config& cfg, WeightPrecision precision, std::size_t slot_bytes, int rows,
                         int vision_rows, int total_patches, int prefix_rows, std::size_t clips_count,
-                        bool save_prefix, std::size_t usable_bytes, Nvfp4Mode nvfp4_mode = Nvfp4Mode::native) {
+                        bool save_prefix, std::size_t usable_bytes, Nvfp4Mode nvfp4_mode = Nvfp4Mode::native,
+                        bool require_full_kv = false) {
   PassPlan base;
   const bool is_tight = usable_bytes <= k_tight_vram_bytes;
   const int base_slots = (precision == WeightPrecision::int8 && !is_tight) ? slots : 2;
@@ -893,7 +907,10 @@ PassPlan make_pass_plan(const Config& cfg, WeightPrecision precision, std::size_
     opts.push_back({.workspace_bytes = measure_pass_workspace(cfg, clamped_rows, vision_rows, total_patches, prefix_rows, p, lm_work),
                     .ring_bytes = std::size_t(ring_n) * slot_bytes, .extra_ms = extra_ms});
   };
-  if (prefix_rows > 0 && save_prefix) {
+  if (prefix_rows > 0 && require_full_kv) {
+    push(false, base_slots, 0.0);
+    push(false, 1, 50.0);
+  } else if (prefix_rows > 0 && save_prefix) {
     push(false, base_slots, 0.0);
     if (clips_count > 1) { push(false, 1, 50.0); push(true, 2, 1e6); push(true, 1, 2e6); }
     else { push(true, 2, 1.0); push(true, 1, 50.0); }
@@ -968,10 +985,11 @@ struct PassOut {
 };
 
 template <class RunLayerFn>
-void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_slots, cudaStream_t compute,
-                            RunLayerFn&& run_layer_fn) {
+void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_slots, int layer_limit,
+                            cudaStream_t compute, RunLayerFn&& run_layer_fn) {
   if (ring_slots < 1 || ring_slots > 2)
     throw std::invalid_argument("stream_layers_pageable: ring_slots must be 1 or 2");
+  const int num_layers = (layer_limit > 0 && layer_limit < e.cfg.layers) ? layer_limit : e.cfg.layers;
   const std::size_t slot_bytes = e.host.pieces.slot_bytes;
   if (!e.uploader) e.uploader = std::make_unique<PinnedUploader>("text_layer_unpinned");
   std::byte* dev[2] = {ring_device, ring_slots > 1 ? ring_device + slot_bytes : nullptr};
@@ -1004,7 +1022,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
       const bool from_mmap = e.file.has_value();
       bool used_mmap = false;
       std::vector<DevCopy> batch;
-      for (int layer = 0; layer < e.cfg.layers; ++layer) {
+      for (int layer = 0; layer < num_layers; ++layer) {
         const int s = layer % ring_slots;
         if (layer >= ring_slots) {
           std::unique_lock<std::mutex> lk(mu);
@@ -1039,7 +1057,11 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
         }
         cv.notify_all();
       }
-      if (used_mmap && e.file) detail::release_checkpoint_pages(*e.file);
+      if (used_mmap && e.file &&
+          os::plan_host_tier(vram::sat_add(e.file->total_bytes(), e.peer_host_need_bytes), 0,
+                             vram::probe_host_budget()) == os::HostTier::disk) {
+        detail::release_checkpoint_pages(*e.file);
+      }
     } catch (...) {
       {
         std::lock_guard<std::mutex> lk(mu);
@@ -1065,7 +1087,7 @@ void stream_layers_pageable(const Encoder& e, std::byte* ring_device, int ring_s
 
   {
     gpu::PaceWindow pace_window;
-    for (int layer = 0; layer < e.cfg.layers; ++layer) {
+    for (int layer = 0; layer < num_layers; ++layer) {
       const int s = layer % ring_slots;
       {
         std::unique_lock<std::mutex> lk(mu);
@@ -1110,12 +1132,14 @@ std::vector<std::pair<int, int>> extract_grids(const Tokens& t) {
   return out;
 }
 
+template <class OnLayerDone>
 void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack& s, int cached_rows,
                    const PassPlan& plan, const VisionOut& vout, const std::int32_t* segments,
                    const std::int32_t* vision, const AttnCapture* cap, const std::vector<__nv_bfloat16>& ds1_host,
                    const std::vector<__nv_bfloat16>& ds2_host, std::unique_ptr<Ring>& pinned_ring, int lm_piece_offset,
-                   cudaStream_t stream) {
+                   int layer_limit, cudaStream_t stream, OnLayerDone&& on_layer_done) {
   const Config& cfg = e.cfg;
+  const int num_layers = (layer_limit > 0 && layer_limit < cfg.layers) ? layer_limit : cfg.layers;
   const auto at = [&](int id) { return arena.at(l.placed.offsets[id]); };
   const auto bf = [&](int id) { return reinterpret_cast<__nv_bfloat16*>(at(id)); };
   auto* const h_ptr = reinterpret_cast<float*>(at(Layout::h));
@@ -1166,11 +1190,18 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
       }
       scatter(Scatter::add, h_ptr, ds_ptr, vision, int(s.vision.size()), cfg.hidden, stream);
     }
+    on_layer_done(layer);
   };
 
-  if (pinned_ring) {
+  if (e.lm_vram_layers >= num_layers && e.lm_vram.capacity() > 0) {
     gpu::PaceWindow pace_window;
-    for (int layer = 0; layer < cfg.layers; ++layer) {
+    for (int layer = 0; layer < num_layers; ++layer) {
+      exec_layer(layer, e.lm_vram.at(e.lm_vram_offsets[static_cast<std::size_t>(layer)]));
+      gpu::pace(stream);
+    }
+  } else if (pinned_ring) {
+    gpu::PaceWindow pace_window;
+    for (int layer = 0; layer < num_layers; ++layer) {
       auto slot = pinned_ring->lease(lm_piece_offset + layer);
       exec_layer(layer, slot.ptr);
       slot.release();
@@ -1178,7 +1209,7 @@ void run_lm_layers(const Encoder& e, Arena& arena, const Layout& l, const Stack&
     }
     pinned_ring.reset();
   } else {
-    stream_layers_pageable(e, at(Layout::ring), std::clamp(plan.ring_slots, 1, 2), stream, exec_layer);
+    stream_layers_pageable(e, at(Layout::ring), std::clamp(plan.ring_slots, 1, 2), num_layers, stream, exec_layer);
   }
 }
 
@@ -1209,10 +1240,8 @@ PassOut readback_pass_outputs(const Encoder& e, Arena& arena, const Layout& l, c
     } catch (const std::exception&) {
       e.d2h_stage.reset();
     }
-    if (!e.d2h_stage && !e.logged_d2h_fallback) {
-      e.logged_d2h_fallback = true;
+    if (!e.d2h_stage) {
       perf::state().note("text_d2h_pageable", "pinned_alloc_failed");
-      log("[tela:perf]", "event=text_d2h_fallback reason=pinned_alloc_failed impact=pageable_d2h");
     }
   }
 
@@ -1259,8 +1288,11 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
   for (const Span& sp : s.spans) total_patches += sp.grid.h * sp.grid.w;
   const std::size_t cap_bytes = resolve_vram_budget(e.vram_budget);
   const std::size_t usable = query_text_usable_bytes(arena.capacity(), cap_bytes);
+  const bool use_cached_kv = (s.prefix_rows == 0 && cached_rows > 0);
+  const bool require_full_kv = use_cached_kv || (s.prefix_rows > 0 && need_kv);
   const PassPlan plan = make_pass_plan(cfg, e.host.precision, e.host.pieces.slot_bytes, s.rows, int(s.vision.size()),
-                                       total_patches, cached_rows, 1, need_kv, usable, e.nvfp4_mode);
+                                       total_patches, cached_rows, 1, require_full_kv, usable, e.nvfp4_mode,
+                                       require_full_kv);
 
   const Layout l = lay_out(e, s, cached_rows, plan, apply_final_norm);
   if (arena.capacity() < l.placed.peak || (cap_bytes > 0 && arena.capacity() > l.placed.peak))
@@ -1272,7 +1304,15 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
   const auto* segments = upload(s.segments, idx.alloc<std::int32_t>(s.segments.size()), stream);
   const auto* text = upload(s.text, idx.alloc<std::int32_t>(s.text.size()), stream);
   const auto* vision = upload(s.vision, idx.alloc<std::int32_t>(s.vision.size()), stream);
-  if (s.prefix_rows == 0 && cached_rows > 0) upload(prefix_kv, at(Layout::prefix_kv), stream);
+  if (use_cached_kv) {
+    const std::size_t actual_bytes = prefix_kv.size() * sizeof(__nv_bfloat16);
+    const std::size_t slot_bytes = l.slots[Layout::prefix_kv].bytes;
+    if (actual_bytes != slot_bytes) {
+      throw std::runtime_error(
+          std::format("text encoder: prefix_kv size mismatch ({} bytes vs {} slot bytes)", actual_bytes, slot_bytes));
+    }
+    upload(prefix_kv, at(Layout::prefix_kv), stream);
+  }
 
   const VisionOut vout{bf(Layout::merged), {bf(Layout::ds0), bf(Layout::ds1), bf(Layout::ds2), nullptr}};
   std::unique_ptr<Ring> pinned_ring;
@@ -1335,7 +1375,7 @@ PassOut run_pass(const Encoder& e, Arena& arena, const Stack& s, int cached_rows
     scatter(Scatter::copy, h_ptr, vout.merged, vision, int(s.vision.size()), cfg.hidden, stream);
 
   run_lm_layers(e, arena, l, s, cached_rows, plan, vout, segments, vision, s.capture_saliency ? &cap : nullptr,
-                ds1_host, ds2_host, pinned_ring, lm_piece_offset, stream);
+                ds1_host, ds2_host, pinned_ring, lm_piece_offset, cfg.layers, stream, [](int) {});
   return readback_pass_outputs(e, arena, l, s, cached_rows, cap, prefix_kv, need_kv, apply_final_norm, stream);
 }
 
@@ -1443,10 +1483,11 @@ void run_vision_pieces(Ring& ring, const Config& cfg, int v_pieces, std::span<co
       all_grids[ch.span_begin + j] = make_int2(s.grid.h, s.grid.w);
     }
   }
-  CUDA_CHECK(cudaMemcpyAsync(vs.segs.data, all_segs.data(), all_segs.size() * sizeof(std::int32_t),
-                             cudaMemcpyHostToDevice, stream));
-  CUDA_CHECK(cudaMemcpyAsync(vs.grids.data, all_grids.data(), all_grids.size() * sizeof(int2),
-                             cudaMemcpyHostToDevice, stream));
+  {
+    gpu::StreamSyncGuard sg(stream);
+    upload(all_segs, vs.segs.data, stream);
+    upload(all_grids, vs.grids.data, stream);
+  }
 
   const bool single_chunk = chunks.size() == 1;
   auto single_patch_sc = c.scope();
@@ -1609,7 +1650,24 @@ const Config& config(const Encoder& encoder) noexcept { return encoder.cfg; }
 
 const Tokenizer& tokenizer(const Encoder& encoder) noexcept { return encoder.tokenizer; }
 
-void set_vram_budget(Encoder& encoder, std::size_t bytes) { encoder.vram_budget = bytes; }
+void set_vram_budget(Encoder& encoder, std::size_t bytes) {
+  encoder.vram_budget = bytes;
+  if (encoder.lm_vram.capacity() > 0 && bytes > 0 &&
+      bytes < vram::sat_add(encoder.lm_vram.capacity(), std::size_t(3) << 30)) {
+    release_vram(encoder);
+  }
+}
+
+void set_vram_cache(Encoder& encoder, bool enable) {
+  encoder.allow_vram_cache = enable;
+  if (!enable) release_vram(encoder);
+}
+
+void release_vram(Encoder& encoder) noexcept {
+  encoder.lm_vram.release();
+  encoder.lm_vram_offsets.clear();
+  encoder.lm_vram_layers = 0;
+}
 
 void release_scratch(Encoder& encoder) {
   encoder.arena.release();
@@ -1618,7 +1676,36 @@ void release_scratch(Encoder& encoder) {
   encoder.d2h_stage.reset();
 }
 
-std::size_t device_bytes(const Encoder& encoder) { return encoder.arena.capacity(); }  // tela-amd: for h3_vram_held
+std::size_t vram_bytes(const Encoder& encoder) noexcept {
+  return encoder.arena.capacity() + encoder.lm_vram.capacity();
+}
+
+std::size_t host_allocated_bytes(const Encoder& encoder) noexcept {
+  if (encoder.host.region) return encoder.host.region->size();
+  if (encoder.host.store && !encoder.host.store.spilled() && encoder.host.store.ram())
+    return encoder.host.store.ram()->size();
+  return 0;
+}
+
+std::size_t host_spill_bytes(const Encoder& encoder) noexcept {
+  if (encoder.host.store && encoder.host.store.spilled()) return encoder.host.store.total_bytes();
+  return 0;
+}
+
+os::HostTier host_tier(const Encoder& encoder) noexcept {
+  if (encoder.host.is_pinned()) return os::HostTier::host_pinned;
+  if (encoder.host.region || (encoder.host.store && !encoder.host.store.spilled()))
+    return os::HostTier::host_pageable;
+  if (encoder.host.store && encoder.host.store.spilled()) return os::HostTier::disk;
+  std::size_t file_bytes = encoder.file ? encoder.file->total_bytes() : 0;
+  for (const auto& mf : encoder.host.mapped_files)
+    if (mf) file_bytes = vram::sat_add(file_bytes, mf->size());
+  if (file_bytes == 0) return os::HostTier::disk;
+  return os::plan_host_tier(vram::sat_add(file_bytes, encoder.peer_host_need_bytes), 0,
+                            vram::probe_host_budget()) != os::HostTier::disk
+             ? os::HostTier::host_pageable
+             : os::HostTier::disk;
+}
 
 std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_rows, int cached_rows,
                                 std::size_t vram_budget, bool save_prefix, const Config& cfg) {
@@ -1636,6 +1723,9 @@ std::size_t estimate_vram_bytes(WeightPrecision precision, int rows, int vision_
 
 std::vector<__nv_bfloat16> encode(Encoder& e, const TokenBatch& batch, cudaStream_t stream) {
   if (batch.ids.empty()) return {};
+  if (e.nvfp4_mode == Nvfp4Mode::bf16_dequant)
+    perf::state().note("text_nvfp4_bf16_fallback", "non_blackwell_bf16_dequant");
+  if (e.host.unpinned_reason) perf::state().note("text_weights_unpinned", e.host.unpinned_reason);
   const Config& cfg = e.cfg;
   const int rows = int(batch.ids.size());
   if (batch.pictures.size() != batch.grids.size() || batch.pictures.size() != batch.vision_spans.size()) {
@@ -1698,12 +1788,242 @@ std::vector<__nv_bfloat16> encode(Encoder& e, const TokenBatch& batch, cudaStrea
   return std::move(pass.states);
 }
 
+std::vector<__nv_bfloat16> encode_taps(Encoder& e, const TapBatch& batch, cudaStream_t stream) {
+  const Config& cfg = e.cfg;
+  if (e.plato_key) {
+    throw std::invalid_argument("text_encoder::encode_taps: incompatible with plato_key");
+  }
+  if (batch.tap_layers.empty()) {
+    throw std::invalid_argument("text_encoder::encode_taps: tap_layers must not be empty");
+  }
+  for (std::size_t i = 0; i < batch.tap_layers.size(); ++i) {
+    const int layer = batch.tap_layers[i];
+    if (layer < 0 || layer >= cfg.layers) {
+      throw std::invalid_argument("text_encoder::encode_taps: tap layer out of range");
+    }
+    if (i > 0 && layer <= batch.tap_layers[i - 1]) {
+      throw std::invalid_argument("text_encoder::encode_taps: tap_layers must be strictly increasing");
+    }
+  }
+  if (batch.apply_final_norm_on_last && batch.tap_layers.back() != cfg.layers - 1) {
+    throw std::invalid_argument("text_encoder::encode_taps: apply_final_norm_on_last requires tapping the last layer");
+  }
+  if (batch.ids.empty()) return {};
+  if (e.nvfp4_mode == Nvfp4Mode::bf16_dequant)
+    perf::state().note("text_nvfp4_bf16_fallback", "non_blackwell_bf16_dequant");
+  if (e.host.unpinned_reason) perf::state().note("text_weights_unpinned", e.host.unpinned_reason);
+
+  const int rows = int(batch.ids.size());
+  std::vector<float> default_positions;
+  std::span<const float> pos_span = batch.positions;
+  if (pos_span.empty()) {
+    default_positions.resize(std::size_t(3) * rows);
+    for (int axis = 0; axis < 3; ++axis) {
+      for (int r = 0; r < rows; ++r) default_positions[std::size_t(axis) * rows + r] = float(r);
+    }
+    pos_span = default_positions;
+  } else if (pos_span.size() != std::size_t(3) * rows) {
+    throw std::invalid_argument("text_encoder::encode_taps: positions length must equal 3 * rows");
+  }
+
+  Stack s;
+  s.rows = rows;
+  s.prefix_rows = 0;
+  s.segments = {0, rows};
+  s.text.reserve(static_cast<std::size_t>(rows));
+  EmbedReader embeds(e);
+  for (int r = 0; r < rows; ++r) {
+    s.text.push_back(r);
+    embeds.append_row(batch.ids[static_cast<std::size_t>(r)], s.embeds);
+  }
+  s.rope = rope(pos_span, rows, cfg);
+
+  const int layer_limit = batch.tap_layers.back() + 1;
+  const std::size_t cap_bytes = resolve_vram_budget(e.vram_budget);
+
+  auto try_populate_lm_vram = [&]() -> bool {
+    if (e.lm_vram_layers >= layer_limit && e.lm_vram.capacity() > 0) return true;
+    if (!e.allow_vram_cache) return false;
+    if (static_cast<std::size_t>(e.host.vision_piece_count + layer_limit) > e.host.pieces.copies.size()) return false;
+
+    std::vector<std::size_t> offsets(static_cast<std::size_t>(layer_limit), 0);
+    std::size_t total_lm = 0;
+    for (int layer = 0; layer < layer_limit; ++layer) {
+      offsets[static_cast<std::size_t>(layer)] = total_lm;
+      const auto& copies = e.host.pieces.copies[static_cast<std::size_t>(e.host.vision_piece_count + layer)];
+      std::size_t piece_end = 0;
+      for (const Copy& c : copies) piece_end = std::max(piece_end, c.offset + c.bytes);
+      total_lm += round_up(piece_end, 256);
+    }
+    constexpr std::size_t k_vram_cache_headroom = std::size_t(3) << 30;
+    const std::size_t usable_all = query_text_usable_bytes(e.arena.capacity() + e.lm_vram.capacity(), cap_bytes);
+    if (usable_all < vram::sat_add(total_lm, k_vram_cache_headroom)) {
+      if (e.lm_vram.capacity() > 0) release_vram(e);
+      return false;
+    }
+
+    try {
+      release_vram(e);
+      e.lm_vram.resize(total_lm);
+      const bool from_mmap = e.file.has_value();
+      if (!e.host.is_pinned() && !e.uploader) e.uploader = std::make_unique<PinnedUploader>();
+      std::vector<DevCopy> dev_batch;
+      for (int layer = 0; layer < layer_limit; ++layer) {
+        std::byte* const dst = e.lm_vram.at(offsets[static_cast<std::size_t>(layer)]);
+        const auto& copies = e.host.pieces.copies[static_cast<std::size_t>(e.host.vision_piece_count + layer)];
+        if (e.host.is_pinned()) {
+          for (const Copy& c : copies) {
+            CUDA_CHECK(cudaMemcpyAsync(dst + c.offset, c.host, c.bytes, cudaMemcpyHostToDevice, stream));
+          }
+        } else {
+          dev_batch.clear();
+          dev_batch.reserve(copies.size());
+          for (const Copy& c : copies) {
+            if (c.file) {
+              const auto off = c.file->offset_of(c.host, c.bytes);
+              if (!off) throw std::invalid_argument("qwen3vl: copy outside mapped file");
+              dev_batch.push_back({dst + c.offset, {c.host, c.bytes, c.file, *off}});
+            } else if (from_mmap) {
+              dev_batch.push_back({dst + c.offset, e.file->slice(c.host, c.bytes)});
+            } else {
+              dev_batch.push_back({dst + c.offset, {c.host, c.bytes, nullptr, 0}});
+            }
+          }
+          e.uploader->upload_batch(dev_batch, stream);
+        }
+      }
+      if (!e.host.is_pinned() && e.uploader) e.uploader->drain();
+      e.lm_vram_offsets = std::move(offsets);
+      e.lm_vram_layers = layer_limit;
+      log("text_weights",
+          std::format("vram=resident gb={:.2f} layers={}", double(total_lm) / 1e9, layer_limit));
+      return true;
+    } catch (const std::exception&) {
+      release_vram(e);
+      return false;
+    }
+  };
+
+  const bool use_lm_vram = try_populate_lm_vram();
+  const std::size_t usable = query_text_usable_bytes(e.arena.capacity(), cap_bytes);
+  PassPlan plan = make_pass_plan(cfg, e.host.precision, e.host.pieces.slot_bytes, s.rows, 0, 0, 0, 1, false, usable,
+                                 e.nvfp4_mode);
+  if (use_lm_vram) plan.ring_slots = 0;
+  const Layout l = lay_out(e, s, 0, plan, batch.apply_final_norm_on_last);
+  if (e.arena.capacity() < l.placed.peak || (cap_bytes > 0 && e.arena.capacity() > l.placed.peak)) {
+    e.arena.resize(l.placed.peak);
+  }
+  const auto at = [&](int id) { return e.arena.at(l.placed.offsets[id]); };
+
+  Bump idx = Bump::over(at(Layout::indices), l.slots[Layout::indices].bytes);
+  const auto* segments = upload(s.segments, idx.alloc<std::int32_t>(s.segments.size()), stream);
+  const auto* text = upload(s.text, idx.alloc<std::int32_t>(s.text.size()), stream);
+
+  std::unique_ptr<Ring> pinned_ring;
+  std::unique_ptr<Pieces> lm_only_pieces;
+  int lm_piece_offset = e.host.vision_piece_count;
+  if (!use_lm_vram && e.host.is_pinned()) {
+    const auto begin_it = e.host.pieces.copies.begin() + e.host.vision_piece_count;
+    lm_only_pieces = std::make_unique<Pieces>(
+        Pieces{{begin_it, begin_it + layer_limit}, e.host.pieces.slot_bytes});
+    pinned_ring = std::make_unique<Ring>(*lm_only_pieces, plan.ring_slots, at(Layout::ring), stream);
+    pinned_ring->prefetch();
+    lm_piece_offset = 0;
+  }
+
+  auto* const h_ptr = reinterpret_cast<float*>(at(Layout::h));
+  auto* const bf16_stage = reinterpret_cast<__nv_bfloat16*>(at(Layout::lm_work));
+  scatter(Scatter::copy, h_ptr, upload(s.embeds, at(Layout::embeds), stream), text, int(s.text.size()), cfg.hidden,
+          stream);
+
+  const bool use_final_norm = batch.apply_final_norm_on_last && cfg.has_final_norm && !e.host.final_norm.empty();
+  __nv_bfloat16* d_final_norm = nullptr;
+  if (use_final_norm) {
+    d_final_norm = reinterpret_cast<__nv_bfloat16*>(at(Layout::final_norm));
+    CUDA_CHECK(cudaMemcpyAsync(d_final_norm, e.host.final_norm.data(), row_bytes_of(cfg), cudaMemcpyHostToDevice,
+                               stream));
+  }
+
+  const std::size_t layer_elems = std::size_t(rows) * cfg.hidden;
+  const std::size_t layer_bytes = layer_elems * sizeof(__nv_bfloat16);
+  const std::size_t total_tap_bytes = batch.tap_layers.size() * layer_bytes;
+  constexpr std::size_t k_max_tap_dev_bytes = std::size_t(128) << 20;
+  constexpr std::size_t k_max_tap_d2h_bytes = std::size_t(16) << 20;
+
+  Arena tap_dev;
+  const bool stage_taps_on_dev = (total_tap_bytes > 0) && (total_tap_bytes <= k_max_tap_dev_bytes);
+  if (stage_taps_on_dev) tap_dev.resize(total_tap_bytes);
+
+  const std::size_t bounce_bytes = std::min(stage_taps_on_dev ? total_tap_bytes : layer_bytes, k_max_tap_d2h_bytes);
+  if (bounce_bytes > 0 && (!e.d2h_stage || e.d2h_stage->size() < bounce_bytes)) {
+    e.d2h_stage.reset();
+    try {
+      e.d2h_stage = try_pin(bounce_bytes, os::host_pin_headroom_bytes());
+      if (e.d2h_stage && !e.d2h_stage->is_pinned()) e.d2h_stage.reset();
+    } catch (const std::exception&) {
+      e.d2h_stage.reset();
+    }
+    if (!e.d2h_stage) {
+      perf::state().note("text_d2h_pageable", "pinned_alloc_failed");
+    }
+  }
+
+  auto download_taps = [&](std::byte* dst_bytes, const std::byte* src_bytes, std::size_t bytes) {
+    if (e.d2h_stage && e.d2h_stage->size() >= bounce_bytes) {
+      for (std::size_t off = 0; off < bytes; off += bounce_bytes) {
+        const std::size_t chunk = std::min(bounce_bytes, bytes - off);
+        gpu::StreamSyncGuard d2h_guard{stream};
+        CUDA_CHECK(cudaMemcpyAsync(e.d2h_stage->data(), src_bytes + off, chunk, cudaMemcpyDeviceToHost, stream));
+        gpu::sync_download(stream);
+        d2h_guard.dismiss();
+        std::memcpy(dst_bytes + off, e.d2h_stage->data(), chunk);
+      }
+    } else {
+      gpu::StreamSyncGuard d2h_guard{stream};
+      CUDA_CHECK(cudaMemcpyAsync(dst_bytes, src_bytes, bytes, cudaMemcpyDeviceToHost, stream));
+      gpu::sync_download(stream);
+      d2h_guard.dismiss();
+    }
+  };
+
+  std::vector<__nv_bfloat16> out(batch.tap_layers.size() * layer_elems);
+  std::size_t tap_cursor = 0;
+  const VisionOut empty_vout{};
+  const std::vector<__nv_bfloat16> empty_ds;
+  run_lm_layers(e, e.arena, l, s, 0, plan, empty_vout, segments, nullptr, nullptr, empty_ds, empty_ds, pinned_ring,
+                lm_piece_offset, layer_limit, stream, [&](int layer) {
+                  if (tap_cursor >= batch.tap_layers.size() || batch.tap_layers[tap_cursor] != layer) return;
+                  __nv_bfloat16* tap_dst =
+                      stage_taps_on_dev
+                          ? (reinterpret_cast<__nv_bfloat16*>(tap_dev.at(0)) + tap_cursor * layer_elems)
+                          : bf16_stage;
+                  if (use_final_norm && layer == cfg.layers - 1) {
+                    rms_norm_f32_to_bf16(h_ptr, d_final_norm, rows, cfg.hidden, cfg.rms_eps, tap_dst, stream);
+                  } else {
+                    to_bf16(h_ptr, tap_dst, layer_elems, stream);
+                  }
+                  if (!stage_taps_on_dev) {
+                    download_taps(reinterpret_cast<std::byte*>(out.data() + tap_cursor * layer_elems),
+                                  reinterpret_cast<const std::byte*>(bf16_stage), layer_bytes);
+                  }
+                  ++tap_cursor;
+                });
+  if (stage_taps_on_dev) {
+    download_taps(reinterpret_cast<std::byte*>(out.data()), reinterpret_cast<const std::byte*>(tap_dev.at(0)),
+                  total_tap_bytes);
+  }
+  return out;
+}
+
 Batch encode(Encoder& e, const Tokens& head, std::span<const Picture> sheets,
              std::span<const Tokens> clip_tokens, std::span<const Clip> clips, std::optional<Prefix> cached,
              cudaStream_t stream, bool save_prefix) {
   if (clips.empty()) throw std::invalid_argument("text_encoder::encode: clips must not be empty");
   if (clip_tokens.size() != clips.size())
     throw std::invalid_argument("text_encoder::encode: clip_tokens size != clips size");
+  if (e.nvfp4_mode == Nvfp4Mode::bf16_dequant)
+    perf::state().note("text_nvfp4_bf16_fallback", "non_blackwell_bf16_dequant");
+  if (e.host.unpinned_reason) perf::state().note("text_weights_unpinned", e.host.unpinned_reason);
 
   const Config& cfg = e.cfg;
   const std::int32_t vision_end_id = e.tokenizer.special_id("<|vision_end|>");
@@ -1735,22 +2055,23 @@ Batch encode(Encoder& e, const Tokens& head, std::span<const Picture> sheets,
   for (const Grid& g : clip_tokens[0].grids) total_patches += g.h * g.w;
   const int v_rows = int(prefix_vrows.size()) + int(clip_tokens[0].vision.size());
   const std::size_t usable = query_text_usable_bytes(e.arena.capacity(), resolve_vram_budget(e.vram_budget));
+  const bool has_valid_cache = !sheets.empty() && cached && !cached->kv.empty() && cached->ids == head.ids &&
+                               cached->vision_keep == prefix_vkeep && cached->grids == head_grids &&
+                               cached->pixel_digest == head_digest;
+  const bool want_full_kv = save_prefix || has_valid_cache || clips.size() > 1;
   const PassPlan pre_plan =
       make_pass_plan(cfg, e.host.precision, e.host.pieces.slot_bytes, prefix_rows + widest, v_rows, total_patches,
-                     prefix_rows, clips.size(), save_prefix, usable, e.nvfp4_mode);
+                     prefix_rows, clips.size(), want_full_kv, usable, e.nvfp4_mode);
   bool eff_save_prefix = save_prefix;
   bool allow_cached = true;
-  if (clips.size() == 1 && prefix_rows > 0 && pre_plan.is_single_kv_slot) {
+  if (prefix_rows > 0 && pre_plan.is_single_kv_slot) {
     eff_save_prefix = false;
     allow_cached = false;
-    perf::state().note("text_single_kv_slot", "vram_budget");
+    if (want_full_kv) perf::state().note("text_single_kv_slot", "vram_budget");
   }
 
   Batch out;
-  const bool is_cached = sheets.empty() ||
-                         (allow_cached && cached && !cached->kv.empty() && cached->ids == head.ids &&
-                          cached->vision_keep == prefix_vkeep && cached->grids == head_grids &&
-                          cached->pixel_digest == head_digest);
+  const bool is_cached = sheets.empty() || (allow_cached && has_valid_cache);
   if (!sheets.empty() && is_cached) out.prefix = std::move(*cached);
   out.prefix.rows = prefix_rows;
   out.prefix.ids = head.ids;
@@ -1760,10 +2081,12 @@ Batch encode(Encoder& e, const Tokens& head, std::span<const Picture> sheets,
   out.prefix.pixel_digest = head_digest;
 
   EmbedReader embeds(e);
-  const std::size_t step = any_capture ? 1 : clips_per_pass(e, out.prefix.rows, widest, clips.size(), eff_save_prefix);
+  const bool can_reuse_kv = !pre_plan.is_single_kv_slot;
+  const std::size_t step =
+      any_capture ? 1 : clips_per_pass(e, out.prefix.rows, widest, clips.size(), eff_save_prefix || is_cached);
 
   for (std::size_t first = 0; first < clips.size(); first += step) {
-    const bool computes_prefix = first == 0 && !is_cached;
+    const bool computes_prefix = !is_cached && (first == 0 || !can_reuse_kv);
     Stack s;
     if (computes_prefix) {
       append_sheet_rows(s, head, cfg, sheets, embeds, prefix_vkeep);
@@ -1783,9 +2106,9 @@ Batch encode(Encoder& e, const Tokens& head, std::span<const Picture> sheets,
       s.capture_prompt_begin = prompt_begin;
       s.capture_clip_rows = int(clip_kept[first].tags.size());
     }
-    const bool need_kv = eff_save_prefix || (first + step < clips.size());
+    const bool need_kv = can_reuse_kv && (eff_save_prefix || (first + step < clips.size()));
     const PassOut pass = run_pass(e, e.arena, s, out.prefix.rows, out.prefix.kv, need_kv, false, stream);
-    if (computes_prefix) {
+    if (first == 0 && computes_prefix) {
       const std::span<const __nv_bfloat16> prefix_raw(pass.states.data(), std::size_t(s.prefix_rows) * cfg.hidden);
       out.prefix.states = e.plato_key ? e.plato_key->project(prefix_raw, out.prefix.tags, stream, true)
                                       : std::vector<__nv_bfloat16>(prefix_raw.begin(), prefix_raw.end());

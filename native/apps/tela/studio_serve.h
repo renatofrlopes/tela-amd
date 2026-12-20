@@ -1,9 +1,9 @@
 #pragma once
 
-// tela-amd: what `tela serve --studio` adds to the HTTP server: the loopback fence, the held-bytes snapshot that
+// tela-rocm: what `tela serve --studio` adds to the HTTP server: the loopback fence, the held-bytes snapshot that
 // /studio/state reads, the capability list and the browser launch. The routes live in serve/studio.cpp.
 
-#include "h3/engine.h"
+#include "tela/engine.h"
 #include "serve.h"
 
 #include <nlohmann/json.hpp>
@@ -15,7 +15,7 @@
 #include <string>
 #include <string_view>
 
-namespace h3::cli {
+namespace tela::cli {
 
 inline constexpr std::uint64_t k_studio_max_upload = std::uint64_t(2) << 30;  // the one body past --max-body-mb
 
@@ -67,8 +67,8 @@ inline std::string studio_url(std::string_view host, int port) {  // 127.0.0.1 f
 
 class HeldSnapshot {  // /studio/state reads this, never the engine, so a reload cannot race it
  public:
-  void refresh(const h3_engine* engine) noexcept {  // call only while holding render_mu
-    bytes_.store(engine ? h3_vram_held(engine) : 0, std::memory_order_relaxed);
+  void refresh(const tela_engine* engine) noexcept {  // call only while holding render_mu
+    bytes_.store(engine ? tela_vram_held(engine) : 0, std::memory_order_relaxed);
   }
   std::size_t bytes() const noexcept { return bytes_.load(std::memory_order_relaxed); }
 
@@ -77,7 +77,7 @@ class HeldSnapshot {  // /studio/state reads this, never the engine, so a reload
 };
 
 // GET /studio/caps body
-nlohmann::json gpu_caps(const h3_engine* engine, const std::string& gpu, int device, std::uint64_t total_mb);
+nlohmann::json gpu_caps(const tela_engine* engine, const std::string& gpu, int device, std::uint64_t total_mb);
 void open_browser(const std::string& host, int port);  // failure is a warning: the logged URL serves a headless user
 
 }

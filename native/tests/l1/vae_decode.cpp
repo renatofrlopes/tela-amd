@@ -21,7 +21,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 
 struct Err {
   double rel_l2 = 0;
@@ -199,11 +199,20 @@ Quality compare_frames(const std::uint8_t* a, const std::uint8_t* b, int F, int 
 
 
 std::filesystem::path find_vae_int8() {
-  if (const std::string env = h3::os::env_var("H3_VAE_INT8"); !env.empty()) {
+  if (const std::string env = tela::os::env_var("H3_VAE_INT8"); !env.empty()) {
     if (std::filesystem::exists(env)) return env;
     throw check::Skip{"missing " + env};
   }
   return check::model("vae/minimax_h3_video_vae_int8_convrot.safetensors");
+}
+
+std::filesystem::path find_vae_fp16() {
+  if (const std::string env = tela::os::env_var("H3_VAE_FP16"); !env.empty()) {
+    if (std::filesystem::exists(env)) return env;
+    return {};
+  }
+  const std::filesystem::path p = check::model("vae/minimax_h3_video_vae_fp16.safetensors");
+  return std::filesystem::exists(p) ? p : std::filesystem::path{};
 }
 
 }  // namespace
@@ -243,10 +252,10 @@ int main() {
     const auto ref05_fp16 = read_npy_u8(check::data("R3-VAE/references/decode-c05-fp16.frames_u8.npy"), 73ULL * 960 * 544 * 3);
     const auto ref05_int8 = read_npy_u8(check::data("R3-VAE/references/decode-c05-int8.frames_u8.npy"), 73ULL * 960 * 544 * 3);
 
-    auto run_mode = [&](vae::DecodePrecision prec, const char* tag, double psnr_bar, double ssim_bar,
-                        double tile_rel_bar) {
+    auto run_mode = [&](const std::filesystem::path& model_path, vae::DecodePrecision prec, const char* tag,
+                        double psnr_bar, double ssim_bar, double tile_rel_bar) {
       std::printf("\n=== Decoder [%s] ===\n", tag);
-      auto dec = vae::Decoder::load(ckpt, prec);
+      auto dec = vae::Decoder::load(model_path, prec);
       const std::size_t sb = std::max(dec->scratch_bytes(22, 82, 46), dec->scratch_bytes(22, 60, 34));
       const std::size_t sb_60s = dec->scratch_bytes(360, 82, 46);
       std::printf("Decoder scratch (0.92 MP, budget=0): 3s=%.1f MiB  60s=%.1f MiB\n",
@@ -312,8 +321,8 @@ int main() {
         const Quality q_fp16 = compare_frames(frames.data(), r_fp16.data(), 73, H, W);
         const Quality q_int8 = compare_frames(frames.data(), r_int8.data(), 73, H, W);
         std::printf("[%s] 73x%dx%d  median=%.1f ms (min=%.1f, max=%.1f)\n", label, H, W, med, mn, mx);
-        const double seam_ours = h3::test::seam_grad_ratio(frames.data(), 73, H, W);
-        const double seam_ref = h3::test::seam_grad_ratio(r_fp16.data(), 73, H, W);
+        const double seam_ours = tela::test::seam_grad_ratio(frames.data(), 73, H, W);
+        const double seam_ref = tela::test::seam_grad_ratio(r_fp16.data(), 73, H, W);
         std::printf("  vs FP16 ref: PSNR mean=%.2f dB (min=%.2f)  SSIM mean=%.5f (min=%.5f)  MAE=%.3f  max_u8_diff=%d  seam=%.4f (ref=%.4f)\n",
                     q_fp16.psnr_mean, q_fp16.psnr_min, q_fp16.ssim_mean, q_fp16.ssim_min, q_fp16.mae, q_fp16.max_diff,
                     seam_ours, seam_ref);
@@ -376,8 +385,10 @@ int main() {
       CUDA_CHECK(cudaFree(low_scratch));
     };
 
-    run_mode(vae::DecodePrecision::int8, "int8", 44.0, 0.9950, 0.02);
-    run_mode(vae::DecodePrecision::int8_bf16, "int8:bf16", 54.0, 0.9990, 0.01);
-    run_mode(vae::DecodePrecision::int4, "int4", 38.0, 0.9800, 0.05);
+    run_mode(ckpt, vae::DecodePrecision::int8, "int8", 44.0, 0.9950, 0.02);
+    run_mode(ckpt, vae::DecodePrecision::int8_bf16, "int8:bf16", 54.0, 0.9990, 0.01);
+    run_mode(ckpt, vae::DecodePrecision::int4, "int4", 38.0, 0.9800, 0.05);
+    if (const std::filesystem::path fp16_ckpt = find_vae_fp16(); !fp16_ckpt.empty())
+      run_mode(fp16_ckpt, vae::DecodePrecision::fp16, "fp16", 60.0, 0.9995, 0.01);
   });
 }

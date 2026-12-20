@@ -16,13 +16,13 @@
 #include "tela_hip/wmma.h"
 #endif
 
-namespace h3::attn {
+namespace tela::attn {
 namespace {
 
 constexpr int k_bytes = tile * head_dim;
 constexpr float scale_log2 = 0.08838834764831845f * 1.4426950408889634f;
 
-using namespace h3::attn::ptx;
+using namespace tela::attn::ptx;
 
 struct PvF16 {
   static constexpr float pv_tau = -11.0f, limit = 32768.f;
@@ -61,70 +61,85 @@ struct PvFp8 {
 
   __device__ static uint32_t v_dst(int tid) { return swizzle64(tid >> 2, tid & 3); }
 
-  __device__ static void pack_half(const float (&t)[8][4], int base_n, const float (&qs)[2], float ref0, float ref1,
-                                   uint32_t (&pa)[4], float (&sum)[2]) {
-    const float v00 = ex2(fmaf(t[base_n + 0][0], qs[0], ref0)), v01 = ex2(fmaf(t[base_n + 0][1], qs[0], ref0));
-    const float v10 = ex2(fmaf(t[base_n + 1][0], qs[0], ref0)), v11 = ex2(fmaf(t[base_n + 1][1], qs[0], ref0));
-    const float v20 = ex2(fmaf(t[base_n + 2][0], qs[0], ref0)), v21 = ex2(fmaf(t[base_n + 2][1], qs[0], ref0));
-    const float v30 = ex2(fmaf(t[base_n + 3][0], qs[0], ref0)), v31 = ex2(fmaf(t[base_n + 3][1], qs[0], ref0));
-    sum[0] += (v00 + v01) + (v10 + v11) + (v20 + v21) + (v30 + v31);
-    pa[0] = pack_e4m3(v00, v01, v10, v11);
-    pa[2] = pack_e4m3(v20, v21, v30, v31);
-    const float v02 = ex2(fmaf(t[base_n + 0][2], qs[1], ref1)), v03 = ex2(fmaf(t[base_n + 0][3], qs[1], ref1));
-    const float v12 = ex2(fmaf(t[base_n + 1][2], qs[1], ref1)), v13 = ex2(fmaf(t[base_n + 1][3], qs[1], ref1));
-    const float v22 = ex2(fmaf(t[base_n + 2][2], qs[1], ref1)), v23 = ex2(fmaf(t[base_n + 2][3], qs[1], ref1));
-    const float v32 = ex2(fmaf(t[base_n + 3][2], qs[1], ref1)), v33 = ex2(fmaf(t[base_n + 3][3], qs[1], ref1));
-    sum[1] += (v02 + v03) + (v12 + v13) + (v22 + v23) + (v32 + v33);
-    pa[1] = pack_e4m3(v02, v03, v12, v13);
-    pa[3] = pack_e4m3(v22, v23, v32, v33);
+  __device__ static void pack_half0(const float (&t)[8][4], const float (&qs)[2], float ref0, float ref1,
+                                    uint32_t (&pa)[4], float (&sum)[2]) {
+    {
+      const float v00 = ex2(fmaf(t[0][0], qs[0], ref0)), v01 = ex2(fmaf(t[0][1], qs[0], ref0));
+      const float v10 = ex2(fmaf(t[1][0], qs[0], ref0)), v11 = ex2(fmaf(t[1][1], qs[0], ref0));
+      pa[0] = pack_e4m3(v00, v01, v10, v11);
+      float s = (v00 + v01) + (v10 + v11);
+      const float v20 = ex2(fmaf(t[2][0], qs[0], ref0)), v21 = ex2(fmaf(t[2][1], qs[0], ref0));
+      const float v30 = ex2(fmaf(t[3][0], qs[0], ref0)), v31 = ex2(fmaf(t[3][1], qs[0], ref0));
+      pa[2] = pack_e4m3(v20, v21, v30, v31);
+      s += v20 + v21;
+      s += v30 + v31;
+      sum[0] = s;
+    }
+    {
+      const float v02 = ex2(fmaf(t[0][2], qs[1], ref1)), v03 = ex2(fmaf(t[0][3], qs[1], ref1));
+      const float v12 = ex2(fmaf(t[1][2], qs[1], ref1)), v13 = ex2(fmaf(t[1][3], qs[1], ref1));
+      pa[1] = pack_e4m3(v02, v03, v12, v13);
+      float s = (v02 + v03) + (v12 + v13);
+      const float v22 = ex2(fmaf(t[2][2], qs[1], ref1)), v23 = ex2(fmaf(t[2][3], qs[1], ref1));
+      const float v32 = ex2(fmaf(t[3][2], qs[1], ref1)), v33 = ex2(fmaf(t[3][3], qs[1], ref1));
+      pa[3] = pack_e4m3(v22, v23, v32, v33);
+      s += v22 + v23;
+      s += v32 + v33;
+      sum[1] = s;
+    }
   }
 
+  // Batched FP16-acc PV (flushed to FP32 every 4 tiles, bit-exact with baseline) with 16x double-buffered ldsm4
+  // and pa1 ex2 interleaved into pa0 QMMAs.
   __device__ static void softmax_pv(const float (&t)[8][4], const float (&qs)[2], const float (&m)[2], uint32_t v,
                                     int lane, float (&l)[2], uint32_t (&o16)[16][2]) {
     const float ref0 = shift - m[0], ref1 = shift - m[1];
-    float sum[2] = {0.f, 0.f};
-    uint32_t pa0[4], pa1[4];
-    pack_half(t, 0, qs, ref0, ref1, pa0, sum);
-
-    const uint32_t v_lo = v + swizzle64(lane & 7, (lane >> 3) & 1);
+    const uint32_t v_lo = v + swizzle64(lane & 7, (lane >> 3) & 1) + uint32_t((lane >> 4) * 8 * tile);
     const uint32_t v_hi = v_lo ^ 32u;
-    uint32_t b[2][2];
-    ldsm2(b[0], v_lo);
+    uint32_t pa0[4], pa1[4];
+    float sum[2];
+    pack_half0(t, qs, ref0, ref1, pa0, sum);
+    uint32_t b[2][4];
+    ldsm4(b[0], v_lo);
 #pragma unroll
-    for (int nt = 0; nt < 16; ++nt) {
-      const int cur = nt & 1;
-      if (nt + 1 < 16) ldsm2(b[cur ^ 1], v_lo + uint32_t((nt + 1) * 8 * tile));
-      else ldsm2(b[cur ^ 1], v_hi);
-      mma_e4m3_f16(o16[nt], pa0, b[cur][0], b[cur][1]);
-      if (nt < 8 && (nt & 1) == 0) {
-        const int j = nt >> 1;
-        const float v0 = ex2(fmaf(t[4 + j][0], qs[0], ref0));
-        const float v1 = ex2(fmaf(t[4 + j][1], qs[0], ref0));
+    for (int dp = 0; dp < 8; ++dp) {
+      const int cur = dp & 1;
+      if (dp + 1 < 8) ldsm4(b[cur ^ 1], v_lo + uint32_t((dp + 1) * 16 * tile));
+      else ldsm4(b[cur ^ 1], v_hi);
+      mma_e4m3_f16(o16[2 * dp], pa0, b[cur][0], b[cur][1]);
+      if (dp == 0) {
+        const float v0 = ex2(fmaf(t[4][0], qs[0], ref0)), v1 = ex2(fmaf(t[4][1], qs[0], ref0));
+        const float v2 = ex2(fmaf(t[5][0], qs[0], ref0)), v3 = ex2(fmaf(t[5][1], qs[0], ref0));
         sum[0] += v0 + v1;
-        const uint32_t p0 = uint32_t(pack_e4m3x2(v0, v1));
-        if (j == 0) pa1[0] = p0;
-        else if (j == 1) pa1[0] |= p0 << 16;
-        else if (j == 2) pa1[2] = p0;
-        else pa1[2] |= p0 << 16;
-      } else if (nt < 8) {
-        const int j = nt >> 1;
-        const float v2 = ex2(fmaf(t[4 + j][2], qs[1], ref1));
-        const float v3 = ex2(fmaf(t[4 + j][3], qs[1], ref1));
-        sum[1] += v2 + v3;
-        const uint32_t p1 = uint32_t(pack_e4m3x2(v2, v3));
-        if (j == 0) pa1[1] = p1;
-        else if (j == 1) pa1[1] |= p1 << 16;
-        else if (j == 2) pa1[3] = p1;
-        else pa1[3] |= p1 << 16;
+        sum[0] += v2 + v3;
+        pa1[0] = pack_e4m3(v0, v1, v2, v3);
+        const float w0 = ex2(fmaf(t[4][2], qs[1], ref1)), w1 = ex2(fmaf(t[4][3], qs[1], ref1));
+        const float w2 = ex2(fmaf(t[5][2], qs[1], ref1)), w3 = ex2(fmaf(t[5][3], qs[1], ref1));
+        sum[1] += w0 + w1;
+        sum[1] += w2 + w3;
+        pa1[1] = pack_e4m3(w0, w1, w2, w3);
+      } else if (dp == 2) {
+        const float v0 = ex2(fmaf(t[6][0], qs[0], ref0)), v1 = ex2(fmaf(t[6][1], qs[0], ref0));
+        const float v2 = ex2(fmaf(t[7][0], qs[0], ref0)), v3 = ex2(fmaf(t[7][1], qs[0], ref0));
+        sum[0] += v0 + v1;
+        sum[0] += v2 + v3;
+        pa1[2] = pack_e4m3(v0, v1, v2, v3);
+        const float w0 = ex2(fmaf(t[6][2], qs[1], ref1)), w1 = ex2(fmaf(t[6][3], qs[1], ref1));
+        const float w2 = ex2(fmaf(t[7][2], qs[1], ref1)), w3 = ex2(fmaf(t[7][3], qs[1], ref1));
+        sum[1] += w0 + w1;
+        sum[1] += w2 + w3;
+        pa1[3] = pack_e4m3(w0, w1, w2, w3);
       }
+      mma_e4m3_f16(o16[2 * dp + 1], pa0, b[cur][2], b[cur][3]);
     }
     l[0] += sum[0];
     l[1] += sum[1];
 #pragma unroll
-    for (int nt = 0; nt < 16; ++nt) {
-      const int cur = nt & 1;
-      if (nt + 1 < 16) ldsm2(b[cur ^ 1], v_hi + uint32_t((nt + 1) * 8 * tile));
-      mma_e4m3_f16(o16[nt], pa1, b[cur][0], b[cur][1]);
+    for (int dp = 0; dp < 8; ++dp) {
+      const int cur = dp & 1;
+      if (dp + 1 < 8) ldsm4(b[cur ^ 1], v_hi + uint32_t((dp + 1) * 16 * tile));
+      mma_e4m3_f16(o16[2 * dp], pa1, b[cur][0], b[cur][1]);
+      mma_e4m3_f16(o16[2 * dp + 1], pa1, b[cur][2], b[cur][3]);
     }
   }
 
@@ -247,10 +262,11 @@ struct Smem {
   static constexpr int scales = stages * stage;
   static constexpr int per_stage = tile * 8 + (Pv::has_tile_v ? head_dim * 4 : 0);
   static constexpr int bytes = scales + stages * per_stage;
+  static constexpr int total_bytes = bytes + (std::is_same_v<Pv, PvFp8> ? 16 : 0);
 };
 
 template <class Pv, int warps, int stages>
-constexpr int min_ctas = 2 * (Smem<Pv, stages>::bytes + 1024) <= 100 * 1024 && 2 * warps <= 8 ? 2 : 1;
+constexpr int min_ctas = (2 * (Smem<Pv, stages>::total_bytes + 1024) <= 100 * 1024 && 2 * warps <= 8) ? 2 : 1;
 
 struct Params {
   Source src;
@@ -261,7 +277,58 @@ struct Params {
   float pv_tau;
   float pv_eps;
   bool reverse_kv;
+  std::uint32_t* tile_counter;
+  int q_blocks;
+  int total_tiles;
+  tela::kernels::FastDiv q_blocks_div;
 };
+
+// 4-wide K-outer QK MMA with double-buffered ldsm4 for PvFp8 (8 independent IMMAs per kp, zero RAW stalls, 0 spills).
+__device__ __forceinline__ void scores_and_scale_fp8(uint32_t kt, uint32_t ks_s, const uint32_t (&qa)[4][4], int lane,
+                                                     float (&t)[8][4], float (&top)[2]) {
+  const uint32_t ks_lane = ks_s + uint32_t(16 * (lane & 3));
+  const int r = lane & 7, col = lane >> 3;
+  top[0] = top[1] = -3e38f;
+  uint32_t b[2][4];
+  ldsm4(b[0], kt + swizzle_xor8(r, col, head_dim));
+#pragma unroll
+  for (int grp = 0; grp < 2; ++grp) {
+    const int base_n = grp * 4;
+    int s[4][4];
+#pragma unroll
+    for (int n = 0; n < 4; ++n) s[n][0] = s[n][1] = s[n][2] = s[n][3] = 0;
+#pragma unroll
+    for (int n = 0; n < 4; ++n) {
+      const int cur = n & 1;
+      if (n + 1 < 4) ldsm4(b[cur ^ 1], kt + swizzle_xor8((base_n + n + 1) * 8 + r, col, head_dim));
+      else ldsm4(b[cur ^ 1], kt + swizzle_xor8(base_n * 8 + r, 4 + col, head_dim));
+      mma_s8(s[n], qa[0], b[cur][0], b[cur][1]);
+      mma_s8(s[n], qa[1], b[cur][2], b[cur][3]);
+    }
+#pragma unroll
+    for (int n = 0; n < 4; ++n) {
+      const int cur = n & 1;
+      if (n + 1 < 4) ldsm4(b[cur ^ 1], kt + swizzle_xor8((base_n + n + 1) * 8 + r, 4 + col, head_dim));
+      else if (grp == 0) ldsm4(b[cur ^ 1], kt + swizzle_xor8(4 * 8 + r, col, head_dim));
+      mma_s8(s[n], qa[2], b[cur][0], b[cur][1]);
+      mma_s8(s[n], qa[3], b[cur][2], b[cur][3]);
+#if defined(TELA_HIP)  // tela-rocm: no PTX
+      const float4 kq = *static_cast<const float4*>(tela_hip_shared_ptr(ks_lane + uint32_t((base_n + n) * 64)));
+#else
+      float4 kq;
+      asm("ld.shared.v4.f32 {%0,%1,%2,%3}, [%4];"
+          : "=f"(kq.x), "=f"(kq.y), "=f"(kq.z), "=f"(kq.w)
+          : "r"(ks_lane + uint32_t((base_n + n) * 64)));
+#endif
+      t[base_n + n][0] = fmaf(s32_to_f32_biased(s[n][0]), kq.x, kq.y);
+      t[base_n + n][1] = fmaf(s32_to_f32_biased(s[n][1]), kq.z, kq.w);
+      t[base_n + n][2] = fmaf(s32_to_f32_biased(s[n][2]), kq.x, kq.y);
+      t[base_n + n][3] = fmaf(s32_to_f32_biased(s[n][3]), kq.z, kq.w);
+      top[0] = fmaxf(top[0], fmaxf(t[base_n + n][0], t[base_n + n][1]));
+      top[1] = fmaxf(top[1], fmaxf(t[base_n + n][2], t[base_n + n][3]));
+    }
+  }
+}
 
 template <bool PairQk>
 __device__ __forceinline__ void scores_and_scale(uint32_t kt, const float2* ks, const uint32_t (&qa)[4][4], int lane,
@@ -403,10 +470,14 @@ __device__ __forceinline__ void reduce_top(float (&top)[2], const float (&qs)[2]
 }
 
 // Stages a warp's 16 query rows in q8 as swizzled int8 with per-row scales in qscale (-1 marks an absent row).
-// tela-amd: split out of load_q_stage so the HIP WMMA kernel stages its queries the same way.
+// tela-rocm: split out of load_q_stage so the HIP WMMA kernel stages its queries the same way.
+template <bool no_unroll_q = false>
 __device__ __forceinline__ bool stage_queries(const Params& p, int h, int row0, int lane, unsigned char* q8, float* qscale) {
   bool any_query = false;
   if (p.ops.q) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#pragma unroll(no_unroll_q ? 1 : 16)
+#endif
     for (int i = 0; i < 16; ++i) {
       const int r = row0 + i;
       uint32_t word = 0u;
@@ -423,7 +494,7 @@ __device__ __forceinline__ bool stage_queries(const Params& p, int h, int row0, 
     }
   } else {
     for (int i = 0; i < 16; ++i) {
-      const int r = row0 + i, e = r < p.rows ? p.order[std::size_t(h) * p.rows + r] : -1;
+      const int r = row0 + i, e = r < p.rows ? (p.order ? p.order[std::size_t(h) * p.rows + r] : r) : -1;
       float x[4] = {0.f, 0.f, 0.f, 0.f};
       if (e >= 0 && e < p.src.queries) {
         any_query = true;
@@ -443,13 +514,13 @@ __device__ __forceinline__ bool stage_queries(const Params& p, int h, int row0, 
   return any_query;
 }
 
-template <int warps>
+template <int warps, bool no_unroll_q>
 __device__ __forceinline__ bool load_q_stage(const Params& p, unsigned char* smem, int h, int row0, int warp, int lane,
                                              int gid, uint32_t (&qa)[4][4], float (&qs)[2]) {
   constexpr int block_rows = warps * 16;
   unsigned char* q8 = smem + warp * 16 * head_dim;
   float* qscale = reinterpret_cast<float*>(smem + block_rows * head_dim) + warp * 16;
-  const bool any_query = stage_queries(p, h, row0, lane, q8, qscale);
+  const bool any_query = stage_queries<no_unroll_q>(p, h, row0, lane, q8, qscale);
   const int row = ((lane >> 3) & 1) * 8 + (lane & 7);
 #pragma unroll
   for (int kc = 0; kc < 4; ++kc) ldsm4(qa[kc], to_smem(q8) + swizzle_xor8(row, 2 * kc + (lane >> 4), head_dim));
@@ -463,114 +534,60 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
   using S = Smem<Pv, stages>;
   constexpr int threads = warps * 32, block_rows = warps * 16;
   constexpr bool k_fp8 = std::is_same_v<Pv, PvFp8>;
-  constexpr bool k_pair = (warps <= 8) || k_fp8;
+  constexpr bool k_pair = (warps <= 8);
   extern __shared__ __align__(128) unsigned char smem[];
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gid = lane >> 2, t4 = lane & 3;
-  const int h = blockIdx.y, row0 = blockIdx.x * block_rows + warp * 16;
+  const int tid = threadIdx.x, lane = tid & 31;
   const uint32_t base = to_smem(smem);
 
-  h3::kernels::pdl_wait();
-
-  uint32_t qa[4][4];
-  float qs[2];
-  if (!load_q_stage<warps>(p, smem, h, row0, warp, lane, gid, qa, qs)) return;
-  const unsigned live_q = (qs[0] >= 0.f ? 1u : 0u) | (qs[1] >= 0.f ? 2u : 0u);
-  qs[0] = fmaxf(qs[0], 0.f);
-  qs[1] = fmaxf(qs[1], 0.f);
-
-  const char* kg = reinterpret_cast<const char*>(p.ops.k) + std::size_t(h) * p.tiles * k_bytes;
-  const char* vg = static_cast<const char*>(p.ops.v) + std::size_t(h) * p.tiles * Pv::v_bytes;
-  const float2* ksg = p.ops.k_scale + std::size_t(h) * p.tiles * tile;
-  const float* vpg = Pv::has_tile_v ? p.ops.v_peak + std::size_t(h) * p.tiles * head_dim : nullptr;
-
   static_assert(threads % 128 == 0, "the copy offsets assume a multiple of 128 threads");
-  const uint32_t kdst = swizzle_xor8(tid >> 3, tid & 7, head_dim), vdst = k_bytes + Pv::v_dst(tid);
-  const std::ptrdiff_t start_tile = p.reverse_kv ? (p.tiles - 1) : 0;
-  const std::ptrdiff_t step_dir = p.reverse_kv ? -1 : 1;
-  const char* ksrc = kg + start_tile * k_bytes + 16 * tid;
-  const char* vsrc = vg + start_tile * Pv::v_bytes + 16 * tid;
-  ksg += start_tile * tile;
-  if constexpr (Pv::has_tile_v) vpg += start_tile * head_dim;
-  auto issue = [&](int slot) {
-    constexpr int kc = k_bytes / 16, vc = Pv::v_bytes / 16;
-    const uint32_t st = base + slot * S::stage;
-#pragma unroll
-    for (int n = 0; n < (kc + threads - 1) / threads; ++n)
-      if (kc % threads == 0 || tid + n * threads < kc) cp_async16(st + kdst + 16 * threads * n, ksrc + 16 * threads * n);
-#pragma unroll
-    for (int n = 0; n < (vc + threads - 1) / threads; ++n)
-      if (vc % threads == 0 || tid + n * threads < vc) cp_async16(st + vdst + 16 * threads * n, vsrc + 16 * threads * n);
-    if (tid < tile * 8 / 16) cp_async16(base + S::scales + slot * S::per_stage + 16 * tid, ksg + 2 * tid);
-    if constexpr (Pv::has_tile_v)
-      if (tid >= 32 && tid < 64) cp_async16(base + S::scales + slot * S::per_stage + tile * 8 + 16 * (tid - 32), vpg + 4 * (tid - 32));
-    ksrc += step_dir * k_bytes, vsrc += step_dir * Pv::v_bytes, ksg += step_dir * tile;
-    if constexpr (Pv::has_tile_v) vpg += step_dir * head_dim;
-  };
 
-#pragma unroll
-  for (int j = 0; j < stages - 1; ++j) {
-    if (j < p.tiles) issue(j);
-    cp_commit();
-  }
+  tela::kernels::pdl_wait();
 
-  float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+  if constexpr (!k_fp8) {
+    const int warp = tid >> 5, gid = lane >> 2, t4 = lane & 3;
+    const int h = blockIdx.y, row0 = blockIdx.x * block_rows + warp * 16;
+    uint32_t qa[4][4];
+    float qs[2];
+    if (!load_q_stage<warps, false>(p, smem, h, row0, warp, lane, gid, qa, qs)) return;
+    const unsigned live_q = (qs[0] >= 0.f ? 1u : 0u) | (qs[1] >= 0.f ? 2u : 0u);
+    qs[0] = fmaxf(qs[0], 0.f);
+    qs[1] = fmaxf(qs[1], 0.f);
 
-  if constexpr (k_fp8) {
-    float o[16][4];
-    uint32_t o16[16][2];
-    int acc_n = 0;
+    const char* kg = reinterpret_cast<const char*>(p.ops.k) + std::size_t(h) * p.tiles * k_bytes;
+    const char* vg = static_cast<const char*>(p.ops.v) + std::size_t(h) * p.tiles * Pv::v_bytes;
+    const float2* ksg = p.ops.k_scale + std::size_t(h) * p.tiles * tile;
+    const float* vpg = Pv::has_tile_v ? p.ops.v_peak + std::size_t(h) * p.tiles * head_dim : nullptr;
+    const uint32_t kdst = swizzle_xor8(tid >> 3, tid & 7, head_dim), vdst = k_bytes + Pv::v_dst(tid);
+    const std::ptrdiff_t start_tile = p.reverse_kv ? (p.tiles - 1) : 0;
+    const std::ptrdiff_t step_dir = p.reverse_kv ? -1 : 1;
+    const char* ksrc = kg + start_tile * k_bytes + 16 * tid;
+    const char* vsrc = vg + start_tile * Pv::v_bytes + 16 * tid;
+    ksg += start_tile * tile;
+    if constexpr (Pv::has_tile_v) vpg += start_tile * head_dim;
+    auto issue = [&](int slot) {
+      constexpr int kc = k_bytes / 16, vc = Pv::v_bytes / 16;
+      const uint32_t st = base + slot * S::stage;
 #pragma unroll
-    for (int nt = 0; nt < 16; ++nt) {
-      o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.f;
-      o16[nt][0] = o16[nt][1] = 0u;
-    }
-    int slot = 0, next = stages - 1;
-    (void)slot;
-    (void)next;
-    for (int j = 0; j < p.tiles; ++j) {
-      const int cur_slot = (stages == 2) ? (j & 1) : slot;
-      const int nxt_slot = (stages == 2) ? (cur_slot ^ 1) : next;
-      cp_wait<stages - 2>();
-      __syncthreads();
-      if (j + stages - 1 < p.tiles) issue(nxt_slot);
+      for (int n = 0; n < (kc + threads - 1) / threads; ++n)
+        if (kc % threads == 0 || tid + n * threads < kc)
+          cp_async16(st + kdst + 16 * threads * n, ksrc + 16 * threads * n);
+#pragma unroll
+      for (int n = 0; n < (vc + threads - 1) / threads; ++n)
+        if (vc % threads == 0 || tid + n * threads < vc)
+          cp_async16(st + vdst + 16 * threads * n, vsrc + 16 * threads * n);
+      if (tid < tile * 8 / 16) cp_async16(base + S::scales + slot * S::per_stage + 16 * tid, ksg + 2 * tid);
+      if constexpr (Pv::has_tile_v)
+        if (tid >= 32 && tid < 64)
+          cp_async16(base + S::scales + slot * S::per_stage + tile * 8 + 16 * (tid - 32), vpg + 4 * (tid - 32));
+      ksrc += step_dir * k_bytes, vsrc += step_dir * Pv::v_bytes, ksg += step_dir * tile;
+      if constexpr (Pv::has_tile_v) vpg += step_dir * head_dim;
+    };
+#pragma unroll
+    for (int j = 0; j < stages - 1; ++j) {
+      if (j < p.tiles) issue(j);
       cp_commit();
-      if constexpr (stages != 2) {
-        slot = slot + 1 == stages ? 0 : slot + 1;
-        next = next + 1 == stages ? 0 : next + 1;
-      }
-      const uint32_t kt = base + cur_slot * S::stage;
-      const float2* ks = reinterpret_cast<const float2*>(smem + S::scales + cur_slot * S::per_stage);
-      float t[8][4], top[2];
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
-      scores_and_scale<stages != 2>(kt, ks, qa, lane, t, top);
-#else
-      scores_and_scale<true>(kt, ks, qa, lane, t, top);
-#endif
-      reduce_top(top, qs);
-      const bool active = __any_sync(0xffffffffu, ((live_q & 1u) && top[0] > m[0] + p.pv_tau) ||
-                                                  ((live_q & 2u) && top[1] > m[1] + p.pv_tau));
-      if (!active) continue;
-      const bool up[2] = {((live_q & 1u) != 0u) && top[0] > m[0] + PvFp8::slack,
-                          ((live_q & 2u) != 0u) && top[1] > m[1] + PvFp8::slack};
-      if (__any_sync(0xffffffffu, up[0] || up[1])) {
-        if (acc_n > 0) {
-          flush_f16(o16, o);
-          acc_n = 0;
-        }
-        apply_max_rescale(top, up, m, l, o);
-      }
-      PvFp8::softmax_pv(t, qs, m, kt + k_bytes, lane, l, o16);
-      if (++acc_n == PvFp8::f16_flush_tiles) {
-        flush_f16(o16, o);
-        acc_n = 0;
-      }
     }
-    cp_wait<0>();
-    if (acc_n > 0) flush_f16(o16, o);
-    h3::kernels::pdl_launch_dependents();
-    store_dense_output<false, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.out_heads, p.order, p.out,
-                                     [&](int d) { return PvFp8::v_scale2(p.ops, h, d); });
-  } else {
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
     float o[16][4];
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.f;
@@ -605,7 +622,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
         scores_and_scale<k_pair>(kt, ks, qa, lane, t, top);
         reduce_top(top, qs);
         if (!__any_sync(0xffffffffu, ((live_q & 1u) && top[0] > m[0] + p.pv_tau) ||
-                                     ((live_q & 2u) && top[1] > m[1] + p.pv_tau)))
+                                         ((live_q & 2u) && top[1] > m[1] + p.pv_tau)))
           continue;
         float ref[2], alpha[2];
 #pragma unroll
@@ -628,14 +645,126 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
       }
     }
     cp_wait<0>();
-    h3::kernels::pdl_launch_dependents();
+    tela::kernels::pdl_launch_dependents();
     store_dense_output<false, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.out_heads, p.order, p.out,
                                      [&](int d) { return Pv::v_scale2(p.ops, h, d); });
+    return;
+  }
+
+  int* meta = reinterpret_cast<int*>(smem + S::bytes);
+  if (tid == 0) meta[0] = int(blockIdx.x);
+  __syncthreads();
+
+  while (meta[0] < p.total_tiles) {
+    if (tid == 0) {
+      std::uint32_t h_u = 0u, qb_u = 0u;
+      p.q_blocks_div.divmod(std::uint32_t(meta[0]), h_u, qb_u);
+      meta[1] = int(h_u);
+      meta[2] = int(qb_u) * block_rows;
+    }
+    __syncthreads();
+    const int h_init = meta[1], warp_init = tid >> 5, row0_init = meta[2] + warp_init * 16;
+
+    uint32_t qa[4][4];
+    float qs[2];
+    if (!load_q_stage<warps, true>(p, smem, h_init, row0_init, warp_init, lane, lane >> 2, qa, qs)) {
+      const int next_tile = tela::kernels::fetch_next_tile(p.tile_counter, p.total_tiles, &meta[0], tid);
+      if (next_tile >= p.total_tiles) tela::kernels::pdl_launch_dependents();
+      continue;
+    }
+    const unsigned state = (qs[0] >= 0.f ? 1u : 0u) | (qs[1] >= 0.f ? 2u : 0u);
+    qs[0] = fmaxf(qs[0], 0.f);
+    qs[1] = fmaxf(qs[1], 0.f);
+
+    int tile_off = h_init * p.tiles + (p.reverse_kv ? (p.tiles - 1) : 0);
+    auto issue = [&](int slot) {
+      constexpr int kc = k_bytes / 16, vc = Pv::v_bytes / 16;
+      const std::size_t toff = std::size_t(tile_off);
+      const char* ksrc = reinterpret_cast<const char*>(p.ops.k) + toff * k_bytes + 16 * tid;
+      const char* vsrc = static_cast<const char*>(p.ops.v) + toff * Pv::v_bytes + 16 * tid;
+      const float2* ksg = p.ops.k_scale + toff * tile;
+      const uint32_t st = base + slot * S::stage;
+      const uint32_t kdst = swizzle_xor8(tid >> 3, tid & 7, head_dim);
+      const uint32_t vdst = k_bytes + Pv::v_dst(tid);
+#pragma unroll
+      for (int n = 0; n < (kc + threads - 1) / threads; ++n)
+        if (kc % threads == 0 || tid + n * threads < kc)
+          cp_async16(st + kdst + 16 * threads * n, ksrc + 16 * threads * n);
+#pragma unroll
+      for (int n = 0; n < (vc + threads - 1) / threads; ++n)
+        if (vc % threads == 0 || tid + n * threads < vc)
+          cp_async16(st + vdst + 16 * threads * n, vsrc + 16 * threads * n);
+      if (tid < tile * 8 / 16) cp_async16(base + S::scales + slot * S::per_stage + 16 * tid, ksg + 2 * tid);
+      tile_off += p.reverse_kv ? -1 : 1;
+    };
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+#pragma unroll 1
+#else
+#pragma unroll
+#endif
+    for (int j = 0; j < stages - 1; ++j) {
+      if (j < p.tiles) issue(j);
+      cp_commit();
+    }
+
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+    float o[16][4];
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) o[nt][0] = o[nt][1] = o[nt][2] = o[nt][3] = 0.f;
+
+    uint32_t o16[16][2];
+#pragma unroll
+    for (int nt = 0; nt < 16; ++nt) o16[nt][0] = o16[nt][1] = 0u;
+    int acc_n = 0;
+    int slot = 0, next = stages - 1;
+    for (int j = 0; j < p.tiles; ++j) {
+      const int cur_slot = (stages == 2) ? (j & 1) : slot;
+      const int nxt_slot = (stages == 2) ? (cur_slot ^ 1) : next;
+      cp_wait<stages - 2>();
+      __syncthreads();
+      if (j + stages - 1 < p.tiles) issue(nxt_slot);
+      cp_commit();
+      if constexpr (stages != 2) {
+        slot = slot + 1 == stages ? 0 : slot + 1;
+        next = next + 1 == stages ? 0 : next + 1;
+      }
+      const uint32_t kt = base + cur_slot * S::stage;
+      const uint32_t ks_s = base + S::scales + cur_slot * S::per_stage;
+      float t[8][4], top[2];
+      scores_and_scale_fp8(kt, ks_s, qa, lane, t, top);
+      reduce_top(top, qs);
+      const bool active = __any_sync(0xffffffffu, ((state & 1u) && top[0] > m[0] + p.pv_tau) ||
+                                                      ((state & 2u) && top[1] > m[1] + p.pv_tau));
+      if (!active) continue;
+      const bool up[2] = {((state & 1u) != 0u) && top[0] > m[0] + PvFp8::slack,
+                          ((state & 2u) != 0u) && top[1] > m[1] + PvFp8::slack};
+      if (__any_sync(0xffffffffu, up[0] || up[1])) {
+        if (acc_n > 0) {
+          flush_f16(o16, o);
+          acc_n = 0;
+        }
+        apply_max_rescale(top, up, m, l, o);
+      }
+      PvFp8::softmax_pv(t, qs, m, kt + k_bytes, lane, l, o16);
+      if (++acc_n == PvFp8::f16_flush_tiles) {
+        flush_f16(o16, o);
+        acc_n = 0;
+      }
+    }
+    if (acc_n > 0) flush_f16(o16, o);
+    cp_wait<0>();
+    const int h_ep = meta[1], row0_ep = meta[2] + (tid >> 5) * 16;
+    const int next_tile = tela::kernels::fetch_next_tile(p.tile_counter, p.total_tiles, &meta[0], tid);
+    if (next_tile >= p.total_tiles) tela::kernels::pdl_launch_dependents();
+    store_dense_output<false, false>(o, l, row0_ep, lane >> 2, lane & 3, h_ep, p.rows, p.src.queries, p.out_heads,
+                                     p.order, p.out, [&](int d) { return Pv::v_scale2(p.ops, h_ep, d); });
+    if (next_tile < p.total_tiles) __syncthreads();
   }
 }
 
 #if defined(TELA_HIP)
-// tela-amd: RDNA4 WMMA form of attend_dense<PvInt8>. Each wave computes S^T = K Q^T, so a lane owns query lane%16 and
+// tela-rocm: RDNA4 WMMA form of attend_dense<PvInt8>. Each wave computes S^T = K Q^T, so a lane owns query lane%16 and
 // the u8 P bytes it quantizes are already the A operand of O = P V. Integer sums are exact and every float op matches
 // PvInt8 element for element (l is kept as the four per-quad partials store_dense_output adds); like ex2.approx.ftz,
 // exponentials flush denormal results. PvInt8's P fragment puts byte 4 t4 + j of each 16-key V chunk at
@@ -813,7 +942,7 @@ __global__ void __launch_bounds__(warps * 32) attend_dense_wmma(const Params p) 
   const int h = blockIdx.y, row0 = blockIdx.x * block_rows + warp * 16;
   const uint32_t base = to_smem(smem);
 
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
 
   WaveInt8 w;
   bool any_query;
@@ -842,13 +971,14 @@ __global__ void __launch_bounds__(warps * 32) attend_dense_wmma(const Params p) 
                     reinterpret_cast<const float*>(scales + tile * 8), p.pv_tau, lane, w);
   }
 
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
   // Lane % 16 owns d = 16 dt + lane % 16 for queries 8 (lane / 16) + v.
   float inv_e[8];
   per_element(1.f / ((w.l[0] + w.l[1]) + (w.l[2] + w.l[3])), inv_e);
 #pragma unroll
   for (int v = 0; v < 8; ++v) {
-    const int r = row0 + half + v, e = r < p.rows ? p.order[std::size_t(h) * p.rows + r] : -1;
+    const int r = row0 + half + v;
+    const int e = r < p.rows ? (p.order ? p.order[std::size_t(h) * p.rows + r] : r) : -1;  // as store_dense_output
     if (e < 0 || e >= p.src.queries) continue;
     __nv_bfloat16* dst = p.out + std::size_t(e) * (p.out_heads * head_dim) + h * head_dim + row;
 #pragma unroll
@@ -858,31 +988,50 @@ __global__ void __launch_bounds__(warps * 32) attend_dense_wmma(const Params p) 
 #endif  // TELA_HIP
 
 template <class Pv, int warps, int stages>
-void launch(const Params& p, cudaStream_t stream) {
-  constexpr int bytes = Smem<Pv, stages>::bytes;
-  const dim3 grid((p.rows + warps * 16 - 1) / (warps * 16), p.heads);
+void launch(Params p, cudaStream_t stream) {
+  constexpr int bytes = Smem<Pv, stages>::total_bytes;
 #if defined(TELA_HIP)
-  if constexpr (std::is_same_v<Pv, PvInt8>) {  // tela-amd
-    configure_smem<attend_dense_wmma<warps, stages>>(bytes);
-    attend_dense_wmma<warps, stages><<<grid, warps * 32, bytes, stream>>>(p);
+  if constexpr (std::is_same_v<Pv, PvInt8>) {  // tela-rocm
+    const dim3 grid((p.rows + warps * 16 - 1) / (warps * 16), p.heads);
+    configure_smem<attend_dense_wmma<warps, stages>>(Smem<Pv, stages>::bytes);
+    attend_dense_wmma<warps, stages><<<grid, warps * 32, Smem<Pv, stages>::bytes, stream>>>(p);
     CUDA_CHECK(cudaGetLastError());
     return;
   }
 #endif
   configure_smem<attend_dense<Pv, warps, stages>>(bytes);
-  attend_dense<Pv, warps, stages><<<grid, warps * 32, bytes, stream>>>(p);
-  CUDA_CHECK(cudaGetLastError());
+  p.q_blocks = div_up(p.rows, warps * 16);
+  p.total_tiles = p.q_blocks * p.heads;
+  p.q_blocks_div = tela::kernels::FastDiv::make(std::uint32_t(p.q_blocks));
+  if (p.total_tiles <= 0) return;
+  if constexpr (!std::is_same_v<Pv, PvFp8>) {
+    const dim3 grid(std::uint32_t(p.q_blocks), std::uint32_t(p.heads));
+    CUDA_CHECK(tela::kernels::pdl_launch(attend_dense<Pv, warps, stages>, grid, dim3(warps * 32), bytes, stream,
+                                         tela::kernels::device_supports_pdl(), p));
+    return;
+  }
+  const int max_ctas = tela::kernels::device_sm_count() * min_ctas<Pv, warps, stages>;
+  dim3 grid(std::uint32_t(p.total_tiles));
+  if (p.ops.k_sum != nullptr && p.total_tiles > max_ctas) {
+    p.tile_counter = reinterpret_cast<std::uint32_t*>(p.ops.k_sum);
+    CUDA_CHECK(cudaMemsetAsync(p.tile_counter, 0, sizeof(std::uint32_t), stream));
+    grid = dim3(std::uint32_t(max_ctas));
+  } else {
+    p.tile_counter = nullptr;
+  }
+  CUDA_CHECK(tela::kernels::pdl_launch(attend_dense<Pv, warps, stages>, grid, dim3(warps * 32), bytes, stream,
+                                       tela::kernels::device_supports_pdl(), p));
 }
 
 }
 
-#if !defined(H3_HAVE_SM120_ARCH)
+#if !defined(TELA_HAVE_SM120_ARCH)
 Shape pick_fp4_shape_120a(const Device&, Fp4PvMode) { return Shape{8, 3}; }
 void prepare_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Fp4PvMode, cudaStream_t) {
   throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
 }
 void run_dense_fp4_120a(const Source&, const std::int32_t*, int, int, const DenseOperands&, Shape, Fp4PvMode,
-                        __nv_bfloat16*, cudaStream_t, int) {
+                        __nv_bfloat16*, cudaStream_t, int, int) {
   throw std::runtime_error("mma_fp4 requires a build with Blackwell sm_120/sm_121 support");
 }
 void repack_dense_int8_to_fp4_120a(const DenseOperands&, int, int, cudaStream_t) {
@@ -893,11 +1042,12 @@ void repack_dense_int8_to_fp4_120a(const DenseOperands&, int, int, cudaStream_t)
 Shape pick_shape(Path path, const Device& device) {
   switch (path) {
     case Path::mma_int8_f16:
-      return device.smem_per_sm >= Smem<PvF16, 3>::bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
+      return device.smem_per_sm >= Smem<PvF16, 3>::total_bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
     case Path::mma_fp8:
-      return device.smem_per_sm >= Smem<PvFp8, 3>::bytes + 1024 ? Shape{8, 3} : Shape{4, 3};
+      if (device.smem_per_sm >= 2 * (Smem<PvFp8, 2>::total_bytes + 1024)) return Shape{4, 2};
+      return device.smem_per_sm >= Smem<PvFp8, 3>::total_bytes + 1024 ? Shape{8, 3} : Shape{4, 2};
     case Path::mma_int8:
-      return device.smem_per_sm >= Smem<PvInt8, 3>::bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
+      return device.smem_per_sm >= Smem<PvInt8, 3>::total_bytes + 1024 ? Shape{12, 3} : Shape{12, 2};
     case Path::mma_fp4:
       return pick_fp4_shape_120a(device, k_default_fp4_pv_mode);
   }
@@ -915,28 +1065,31 @@ void dispatch(const Params& p, Shape shape, cudaStream_t stream) {
     case 83: return launch<Pv, 8, 3>(p, stream);
     case 122:
       if constexpr (!Pv::has_f16_buf) return launch<Pv, 12, 2>(p, stream);
-      return launch<Pv, 8, 3>(p, stream);
+      return launch<Pv, 4, 2>(p, stream);
     case 123:
       if constexpr (!Pv::has_f16_buf) return launch<Pv, 12, 3>(p, stream);
-      return launch<Pv, 8, 3>(p, stream);
+      return launch<Pv, 4, 2>(p, stream);
   }
   throw std::runtime_error("dense attention: no kernel for " + std::to_string(shape.warps) + " warps x " +
                            std::to_string(shape.stages) + " stages");
 }
 
 void run_dense(Path path, const Source& src, const std::int32_t* order, int rows, int heads, const DenseOperands& ops,
-               Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads) {
+               Shape shape, __nv_bfloat16* out, cudaStream_t stream, int out_heads, int kv_rows) {
   const int eff_out_heads = out_heads > 0 ? out_heads : heads;
+  const int eff_kv = kv_rows > 0 ? kv_rows : rows;
   auto make_params = [&](float pv_tau) {
     const float pv_eps = pv_tau > -120.f ? std::exp2(pv_tau) : 0.f;
-    return Params{src, order, ops, rows, div_up(rows, tile), heads, eff_out_heads, out, pv_tau, pv_eps, true};
+    return Params{src, order, ops, rows, div_up(eff_kv, tile), heads, eff_out_heads, out, pv_tau, pv_eps, true,
+                  nullptr, 0, 0, {}};
   };
   switch (path) {
     case Path::mma_int8_f16: return dispatch<PvF16>(make_params(PvF16::pv_tau), shape, stream);
     case Path::mma_fp8: return dispatch<PvFp8>(make_params(PvFp8::pv_tau), shape, stream);
     case Path::mma_int8: return dispatch<PvInt8>(make_params(PvInt8::pv_tau), shape, stream);
     case Path::mma_fp4:
-      return run_dense_fp4_120a(src, order, rows, heads, ops, shape, k_default_fp4_pv_mode, out, stream, eff_out_heads);
+      return run_dense_fp4_120a(src, order, rows, heads, ops, shape, k_default_fp4_pv_mode, out, stream, eff_out_heads,
+                                eff_kv);
   }
 }
 

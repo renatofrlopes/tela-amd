@@ -10,7 +10,7 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::engine {
+namespace tela::engine {
 
 namespace palette {
 inline constexpr std::string_view smoke700 = "\x1b[38;2;57;52;49m";
@@ -30,6 +30,7 @@ inline constexpr std::string_view sfumato_mark =
 
 struct Banner {
   std::string model;
+  std::string preset;
   double ready_s = 0;
   std::string gpu;
   gpu::Profile profile;
@@ -39,6 +40,7 @@ struct Banner {
   int dense_steps = 0;
   std::size_t weights_bytes = 0, arena_bytes = 0, peak_bytes = 0, vram_bytes = 0;
   bool is_colour = false;
+  bool kernel_image_ok = true;
   int resident_blocks = 0, total_blocks = 0;
 };
 

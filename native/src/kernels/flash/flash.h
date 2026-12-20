@@ -6,7 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::flash {
+namespace tela::flash {
 
 enum class Mask : std::uint8_t {
   causal,
@@ -50,6 +50,8 @@ struct Args {
   bool prepare_only = false;
 
   __nv_bfloat16* out = nullptr;
+  int kv_rows = 0;
+  long long kv_row_stride = 0, kv_head_stride = 0;
 
   Args& causal() noexcept {
     mask = Mask::causal;
@@ -88,8 +90,8 @@ struct Args {
     prefix_stride = stride;
     return *this;
   }
-  Args& logit_bias(const float* rows, int r0, int r1) noexcept {
-    key_bias = rows;
+  Args& logit_bias(const float* bias_rows, int r0, int r1) noexcept {
+    key_bias = bias_rows;
     bias_row0 = r0;
     bias_row1 = r1;
     return *this;

@@ -1,6 +1,7 @@
 #include "check.h"
 #include "core/check.h"
 #include "core/math.h"
+#include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
 #include "test_gpu_utils.h"
@@ -18,7 +19,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::require;
 using test_gpu::DeviceBuf;
 using test_gpu::Int4DeviceWeight;
@@ -168,6 +169,31 @@ void check_swiglu_quantize_branch(Rng& rng, int m, int k_fc1, int n_half, int n_
   require(act_rel < 5e-3 && quant_rel < 1e-3 && y_rel < 1.5e-2, "w4a8 multiply_swiglu_quantize+branch mismatch vs unfused reference");
 }
 
+void check_gelu_tanh(Rng& rng) {
+  constexpr double k_c = 0.7978845608028654;
+  constexpr int m = 33, n = 128, k = 256, rank = 32, grp = 256;
+  const Int4HostWeight hw = test_gpu::make_int4_weight(rng, n, k, rank, grp, false);
+  const auto x_host = test_gpu::rand_bf16_g4(rng, sz(m, k), 1.5);
+  std::vector<__nv_bfloat16> x_gelu(x_host.size());
+  for (std::size_t i = 0; i < x_host.size(); ++i) {
+    const double v = test_gpu::scalar_f64(x_host[i]);
+    x_gelu[i] = __float2bfloat16_rn(static_cast<float>(0.5 * v * (1.0 + std::tanh(k_c * (v + 0.044715 * v * v * v)))));
+  }
+  const Int4DeviceWeight w_dev(hw);
+  const DeviceBuf<__nv_bfloat16> x_dev(x_host), x_gelu_dev(x_gelu);
+  DeviceBuf<std::uint8_t> c_gelu_mem(linear::w4a8::coded_bytes(linear::Input::gelu_tanh, m, k, rank, grp));
+  DeviceBuf<std::uint8_t> c_ref_mem(linear::w4a8::coded_bytes(linear::Input::plain, m, k, rank, grp));
+  const linear::Coded c_gelu = linear::w4a8::quantize(linear::Input::gelu_tanh, x_dev.ptr, m, k, w_dev.view, c_gelu_mem.ptr, 0);
+  const linear::Coded c_ref = linear::w4a8::quantize(linear::Input::plain, x_gelu_dev.ptr, m, k, w_dev.view, c_ref_mem.ptr, 0);
+  DeviceBuf<__nv_bfloat16> y_gelu(sz(m, n)), y_ref(sz(m, n));
+  linear::multiply(linear::Format::int4, linear::Path::w4a8, c_gelu, w_dev.view, y_gelu.ptr, 0);
+  linear::multiply(linear::Format::int4, linear::Path::w4a8, c_ref, w_dev.view, y_ref.ptr, 0);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const double rel = test_gpu::rel_l2(y_gelu.download(), y_ref.download());
+  std::printf("  [PASS] w4a8 gelu_tanh g=%d r=%d -> rel_l2=%.3e\n", grp, rank, rel);
+  require(rel < 1.5e-2, "w4a8 quantize(Input::gelu_tanh) drifted from gelu_tanh + plain quantize: rel_l2=" + std::to_string(rel));
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -180,9 +206,12 @@ int main(int argc, char** argv) {
       for (int m : {1, 17}) check_plain(rng, m, 256, 512, 32, 256, false, m == 17);
       check_plain(rng, 33, 256, 256, 32, 64, true);
       check_epilogues_and_norm(rng, 33, 256, 256, 32, 256);
-      const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::w4a8, 33, 256, 256, 256, 32, 32, 256);
-      require(p.q_diffs == 0 && p.y_rel < 1e-3, "w4a8 fast multiply_swiglu_quantize mismatch");
-      check_swiglu_quantize_branch(rng, 33, 256, 256, 256, 32, {32});
+      if (linear::swiglu_quant_supported(linear::Format::int4, linear::Path::w4a8, 256)) {
+        const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::w4a8, 33, 256, 256, 256, 32, 32, 256);
+        require(p.q_diffs == 0 && p.y_rel < 1e-3, "w4a8 fast multiply_swiglu_quantize mismatch");
+        check_swiglu_quantize_branch(rng, 33, 256, 256, 256, 32, {32});
+      }
+      check_gelu_tanh(rng);
       return;
     }
     for (int m : {1, 17, 255, 513}) check_plain(rng, m, 256, 512, 32, 256, false, m == 17);
@@ -198,14 +227,20 @@ int main(int argc, char** argv) {
     check_epilogues_and_norm(rng, 145, 512, 512, 64, 128);
     check_epilogues_and_norm(rng, 73, 256, 320, 32, 64);
 
-    for (int r_fc1 : {32, 0}) {
-      const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::w4a8, 277, 512, 512, 256, r_fc1, 32, 256);
-      std::printf("  [PASS] multiply_swiglu_quantize g=256 r_fc1=%d -> q_diffs=%zu y_rel=%.3e\n", r_fc1, p.q_diffs, p.y_rel);
-      require(p.q_diffs == 0 && p.y_rel < 1e-3, "w4a8 multiply_swiglu_quantize mismatch");
-    }
+    if (linear::swiglu_quant_supported(linear::Format::int4, linear::Path::w4a8, 256)) {
+      for (int r_fc1 : {32, 0}) {
+        const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::w4a8, 277, 512, 512, 256, r_fc1, 32, 256);
+        std::printf("  [PASS] multiply_swiglu_quantize g=256 r_fc1=%d -> q_diffs=%zu y_rel=%.3e\n", r_fc1, p.q_diffs, p.y_rel);
+        require(p.q_diffs == 0 && p.y_rel < 1e-3, "w4a8 multiply_swiglu_quantize mismatch");
+      }
 
-    check_swiglu_quantize_branch(rng, 277, 512, 512, 256, 32, {32});
-    check_swiglu_quantize_branch(rng, 277, 512, 512, 256, 0, {16, 48});
+      check_swiglu_quantize_branch(rng, 277, 512, 512, 256, 32, {32});
+      check_swiglu_quantize_branch(rng, 277, 512, 512, 256, 0, {16, 48});
+    } else {
+      require(gpu::read(0).cc < 86, "w4a8 multiply_swiglu_quantize g=256 must be supported on sm_86+");
+      std::printf("  [SKIP] multiply_swiglu_quantize g=256 (opt-in SMEM < 100992 B)\n");
+    }
     check_w4a8_vs_w4a4_accuracy_gain(rng);
+    check_gelu_tanh(rng);
   });
 }

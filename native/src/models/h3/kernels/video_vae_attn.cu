@@ -12,10 +12,10 @@
 #include "tela_hip/wmma.h"
 #endif
 
-namespace h3::vae {
+namespace tela::vae {
 namespace {
 
-namespace ptx = h3::attn::ptx;
+namespace ptx = tela::attn::ptx;
 
 constexpr int k_attn_tile = 64;
 constexpr float k_log2_e = 1.4426950408889634f;
@@ -206,7 +206,7 @@ prepare_qkv_dec_quant_kernel(const __nv_bfloat16* __restrict__ qkv, const float2
     auto* vt_tile = reinterpret_cast<uint4*>(bufs.vt_q + vt_tile_base * k_attn_tile);
     l2::st16<l2::Evict::first>(vt_tile + tid, reinterpret_cast<const uint4*>(sm_out)[tid], pol);
   }
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 }
 
 // Hadamard-rotates and int4-quantizes 8 attention-output rows a warp staged at epi_w[r * 68 + d] (rows from seg0 on).
@@ -222,9 +222,9 @@ __device__ __forceinline__ void store_quant_rows(const float* epi_w, int lane, i
       const float4 a4 = *reinterpret_cast<const float4*>(&epi_w[r_loc * 68 + l8 * 8]);
       const float4 b4 = *reinterpret_cast<const float4*>(&epi_w[r_loc * 68 + l8 * 8 + 4]);
       float v[8] = {a4.x, a4.y, a4.z, a4.w, b4.x, b4.y, b4.z, b4.w};
-      h3::linear::int4::detail::walsh_hadamard<64>(v, l8);
+      tela::linear::int4::detail::walsh_hadamard<64>(v, l8);
       __half sh;
-      const std::uint32_t packed = h3::linear::int4::detail::quantize_group_pack<64>(v, 1.0f, sh);
+      const std::uint32_t packed = tela::linear::int4::detail::quantize_group_pack<64>(v, 1.0f, sh);
       const int g_row = b * S + r_seg;
       l2::store_u32_cs(q_out + std::size_t(g_row) * (k_dec_dim / 2) + h * 32 + l8 * 4, packed);
       if (l8 == 0) s_out[std::size_t(h) * s_out_stride + g_row] = sh;
@@ -232,8 +232,11 @@ __device__ __forceinline__ void store_quant_rows(const float* epi_w, int lane, i
   }
 }
 
+// The FP8 path accumulates in FP32, which needs two registers more than a 4-CTA
+// budget allows on sm_120 and spills there. Capping occupancy at 3 CTAs keeps every
+// arch spill-free and measured 0.5% slower on sm_89 (0.387 ms vs 0.385 ms, S=4096).
 template <bool IsFp8, bool OutputBf16>
-__global__ void __launch_bounds__(IsFp8 ? 128 : 256, IsFp8 ? 4 : 2)
+__global__ void __launch_bounds__(IsFp8 ? 128 : 256, IsFp8 ? 3 : 2)
 attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_out, __half* __restrict__ s_out,
                         int s_out_stride, __nv_bfloat16* __restrict__ bf16_out) {
   constexpr int kWarps = IsFp8 ? 4 : 8, kThreads = kWarps * 32, kBr = kWarps * 16;
@@ -242,7 +245,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
   __shared__ __align__(128) std::uint8_t kv_smem[kStages * 2 * kTileBytes];
   __shared__ float vs_smem[IsFp8 ? 1 : kStages][IsFp8 ? 1 : k_dec_head_dim];
 
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   if constexpr (!IsFp8) {
@@ -317,8 +320,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
   }
 
   float m[2] = {-3e38f, -3e38f}, l[2] = {0.f, 0.f};
-  std::uint32_t o_h[IsFp8 ? 8 : 1][2] = {};
-  float o_f[IsFp8 ? 1 : 8][4] = {};
+  float o_f[8][4] = {};
 
   const int k_key = lane & 15, k_half = lane >> 4;
   const int vt_r = lane & 7, vt_c = lane >> 3;
@@ -381,8 +383,21 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
 
     if constexpr (IsFp8) {
       const bool up0 = top[0] > m[0] + 0.75f, up1 = top[1] > m[1] + 0.75f;
-      ptx::rescale_o16(up0, up1, top[0], top[1], m, l, o_h);
-      float psum0 = 0.f, psum1 = 0.f;
+      if (__any_sync(k_all_lanes, up0 || up1)) {
+        const float alpha0 = up0 ? ptx::ex2(m[0] - top[0]) : 1.f;
+        const float alpha1 = up1 ? ptx::ex2(m[1] - top[1]) : 1.f;
+        m[0] = up0 ? top[0] : m[0];
+        m[1] = up1 ? top[1] : m[1];
+        l[0] *= alpha0;
+        l[1] *= alpha1;
+#pragma unroll
+        for (int nt = 0; nt < 8; ++nt) {
+          o_f[nt][0] *= alpha0;
+          o_f[nt][1] *= alpha0;
+          o_f[nt][2] *= alpha1;
+          o_f[nt][3] *= alpha1;
+        }
+      }
       const float ref0 = 7.0f - m[0], ref1 = 7.0f - m[1];
       std::uint32_t a[2][4];
 #pragma unroll
@@ -392,20 +407,17 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
         const float p10 = ptx::ex2(s[n + 1][0] + ref0), p11 = ptx::ex2(s[n + 1][1] + ref0);
         const float p20 = ptx::ex2(s[n + 2][0] + ref0), p21 = ptx::ex2(s[n + 2][1] + ref0);
         const float p30 = ptx::ex2(s[n + 3][0] + ref0), p31 = ptx::ex2(s[n + 3][1] + ref0);
-        psum0 += (p00 + p01) + (p10 + p11) + (p20 + p21) + (p30 + p31);
+        l[0] += (p00 + p01) + (p10 + p11) + (p20 + p21) + (p30 + p31);
         a[kk][0] = ptx::pack_e4m3(p00, p01, p10, p11);
         a[kk][2] = ptx::pack_e4m3(p20, p21, p30, p31);
         const float q02 = ptx::ex2(s[n][2] + ref1), q03 = ptx::ex2(s[n][3] + ref1);
         const float q12 = ptx::ex2(s[n + 1][2] + ref1), q13 = ptx::ex2(s[n + 1][3] + ref1);
         const float q22 = ptx::ex2(s[n + 2][2] + ref1), q23 = ptx::ex2(s[n + 2][3] + ref1);
         const float q32 = ptx::ex2(s[n + 3][2] + ref1), q33 = ptx::ex2(s[n + 3][3] + ref1);
-        psum1 += (q02 + q03) + (q12 + q13) + (q22 + q23) + (q32 + q33);
+        l[1] += (q02 + q03) + (q12 + q13) + (q22 + q23) + (q32 + q33);
         a[kk][1] = ptx::pack_e4m3(q02, q03, q12, q13);
         a[kk][3] = ptx::pack_e4m3(q22, q23, q32, q33);
       }
-      l[0] += psum0;
-      l[1] += psum1;
-
       const std::uint32_t v0 = v_smem + ptx::swizzle64(vt_r, vt_c);
       std::uint32_t vb0[4], vb1[4];
       ptx::ldsm4(vb0, v0);
@@ -413,11 +425,19 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
       for (int np = 0; np < 4; ++np) {
         const int nt0 = 2 * np, nt1 = nt0 + 1;
         ptx::ldsm4(vb1, v0 + std::uint32_t(nt1 * 8 * k_attn_tile));
-        ptx::mma_e4m3_f16(o_h[nt0], a[0], vb0[0], vb0[1]);
-        ptx::mma_e4m3_f16(o_h[nt1], a[0], vb1[0], vb1[1]);
-        ptx::mma_e4m3_f16(o_h[nt0], a[1], vb0[2], vb0[3]);
+        std::uint32_t t[2] = {0u, 0u};
+        ptx::mma_e4m3_f16(t, a[0], vb0[0], vb0[1]);
+        ptx::mma_e4m3_f16(t, a[1], vb0[2], vb0[3]);
+        const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&t[0]));
+        const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&t[1]));
+        o_f[nt0][0] += p0.x, o_f[nt0][1] += p0.y, o_f[nt0][2] += p1.x, o_f[nt0][3] += p1.y;
         if (np + 1 < 4) ptx::ldsm4(vb0, v0 + std::uint32_t((nt0 + 2) * 8 * k_attn_tile));
-        ptx::mma_e4m3_f16(o_h[nt1], a[1], vb1[2], vb1[3]);
+        t[0] = t[1] = 0u;
+        ptx::mma_e4m3_f16(t, a[0], vb1[0], vb1[1]);
+        ptx::mma_e4m3_f16(t, a[1], vb1[2], vb1[3]);
+        const float2 q0 = __half22float2(*reinterpret_cast<const __half2*>(&t[0]));
+        const float2 q1 = __half22float2(*reinterpret_cast<const __half2*>(&t[1]));
+        o_f[nt1][0] += q0.x, o_f[nt1][1] += q0.y, o_f[nt1][2] += q1.x, o_f[nt1][3] += q1.y;
       }
     } else {
       constexpr float kU8Shift = 7.99435344f;
@@ -486,7 +506,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
   const float out_scale = IsFp8 ? k_fp8_v_scale : 1.f;
   const float inv_l0 = l[0] > 0.f ? (out_scale / l[0]) : 0.f;
   const float inv_l1 = l[1] > 0.f ? (out_scale / l[1]) : 0.f;
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
 
   if constexpr (OutputBf16) {
     const int r_segs[2] = {r0_seg, r1_seg};
@@ -500,8 +520,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
         float2 fv;
-        if constexpr (IsFp8) fv = __half22float2(*reinterpret_cast<const __half2*>(&o_h[nt][half]));
-        else fv = {o_f[nt][half * 2], o_f[nt][half * 2 + 1]};
+        fv = {o_f[nt][half * 2], o_f[nt][half * 2 + 1]};
         *reinterpret_cast<__nv_bfloat162*>(dst + nt * 8) = __floats2bfloat162_rn(fv.x * sc, fv.y * sc);
       }
     }
@@ -515,8 +534,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
         float2 fv;
-        if constexpr (IsFp8) fv = __half22float2(*reinterpret_cast<const __half2*>(&o_h[nt][half]));
-        else fv = {o_f[nt][half * 2], o_f[nt][half * 2 + 1]};
+        fv = {o_f[nt][half * 2], o_f[nt][half * 2 + 1]};
         epi_w[gid * 68 + nt * 8 + col_pair] = fv.x * sc;
         epi_w[gid * 68 + nt * 8 + col_pair + 1] = fv.y * sc;
       }
@@ -529,7 +547,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
 
 
 #if defined(TELA_HIP)
-// tela-amd: RDNA4 WMMA form of attend_dec_quant_kernel<false, *>. Each wave computes S^T = K Q^T and O^T = V^T P^T, so
+// tela-rocm: RDNA4 WMMA form of attend_dec_quant_kernel<false, *>. Each wave computes S^T = K Q^T and O^T = V^T P^T, so
 // a lane owns query lane%16 and its u8 P bytes are the B operand of the PV product. V slot 4 t4 + j of each 16-key chunk
 // holds key attn_orig_k, so wave row r of the score tile loads key chunk_key(r). Integer sums are exact and every float op
 // matches the mma.sync kernel element for element (l stays as the four per-quad partials), so outputs are bit-identical.
@@ -706,7 +724,7 @@ void launch_dec_attend(const __nv_bfloat16* qkv, const float2* rope, int B, int 
   prepare_qkv_dec_quant_kernel<IsFp8><<<pgrid, 256, 0, stream>>>(qkv, rope, S, bufs);
   CUDA_CHECK(cudaGetLastError());
 #if defined(TELA_HIP)
-  if constexpr (!IsFp8) {  // tela-amd
+  if constexpr (!IsFp8) {  // tela-rocm
     attend_dec_wmma<OutputBf16><<<agrid, 256, 0, stream>>>(bufs, S, q_out, s_out, s_out_stride, bf16_out);
     CUDA_CHECK(cudaGetLastError());
     return;

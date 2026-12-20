@@ -8,7 +8,7 @@
 
 #include <cstdint>
 
-namespace h3::attn::fp4 {
+namespace tela::attn::fp4 {
 
 inline constexpr float k_e2m1_max = 6.0f;
 inline constexpr float k_ue4m3_max = 448.0f;
@@ -130,25 +130,6 @@ __device__ __forceinline__ void decode_e2m1x4(std::uint16_t w, float (&out)[4]) 
 #endif
 }
 
-__device__ __forceinline__ void unrotate(float (&x)[4], int lane) {
-  constexpr std::uint64_t lo = 0x9E3779B97F4A7C15ull, hi = 0xBF58476D1CE4E5B9ull;
-  float a = x[0] + x[1], b = x[0] - x[1], c = x[2] + x[3], d = x[2] - x[3];
-  x[0] = a + c, x[1] = b + d, x[2] = a - c, x[3] = b - d;
-#pragma unroll
-  for (int o = 1; o < 32; o <<= 1)
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      const float y = __shfl_xor_sync(0xffffffffu, x[i], o);
-      x[i] = lane & o ? y - x[i] : x[i] + y;
-    }
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    const int col = 4 * lane + i;
-    const float v = x[i] * 0.08838834764831845f;
-    x[i] = ((col < 64 ? lo >> col : hi >> (col - 64)) & 1) ? -v : v;
-  }
-}
-
 __device__ __forceinline__ std::uint16_t quantize_row_128(const float (&x)[4], float s2, std::uint32_t& sf0_out,
                                                           std::uint32_t& sf1_out) {
   float bmax = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
@@ -210,11 +191,8 @@ __device__ __forceinline__ void store_row_64(std::uint8_t* dst, std::uint16_t q4
   }
 }
 
-__device__ __forceinline__ void accumulate_pv_fp4(const std::uint32_t (&a)[4], std::uint32_t (&vb)[2][4],
-                                                  std::uint32_t v_base, std::uint32_t v_off0,
-                                                  const std::uint32_t* vsf, std::uint8_t sf0_lo, std::uint8_t sf0_hi,
-                                                  std::uint8_t sf1_lo, std::uint8_t sf1_hi, int lane,
-                                                  float (&o)[16][4]) {
+__device__ __forceinline__ std::uint32_t pack_sfa_p(std::uint8_t sf0_lo, std::uint8_t sf0_hi, std::uint8_t sf1_lo,
+                                                    std::uint8_t sf1_hi, int lane) {
   const int t4 = lane & 3;
   const std::uint32_t my_lo = (t4 & 1) ? std::uint32_t(sf1_lo) : std::uint32_t(sf0_lo);
   const std::uint32_t my_hi = (t4 & 1) ? std::uint32_t(sf1_hi) : std::uint32_t(sf0_hi);
@@ -224,7 +202,15 @@ __device__ __forceinline__ void accumulate_pv_fp4(const std::uint32_t (&a)[4], s
   const std::uint32_t b1 = (t4 & 2) ? my_lo : ot_lo;
   const std::uint32_t b2 = (t4 & 2) ? ot_hi : my_hi;
   const std::uint32_t b3 = (t4 & 2) ? my_hi : ot_hi;
-  const std::uint32_t sfa_p = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+__device__ __forceinline__ void accumulate_pv_fp4(const std::uint32_t (&a)[4], std::uint32_t (&vb)[2][4],
+                                                  std::uint32_t v_base, std::uint32_t v_off0,
+                                                  const std::uint32_t* vsf, std::uint8_t sf0_lo, std::uint8_t sf0_hi,
+                                                  std::uint8_t sf1_lo, std::uint8_t sf1_hi, int lane,
+                                                  float (&o)[16][4]) {
+  const std::uint32_t sfa_p = pack_sfa_p(sf0_lo, sf0_hi, sf1_lo, sf1_hi, lane);
 
   const int sfb_l = sf_b_row(lane);
 #pragma unroll
@@ -236,17 +222,6 @@ __device__ __forceinline__ void accumulate_pv_fp4(const std::uint32_t (&a)[4], s
     mma_nvfp4(o[2 * ni2], a, vb[cur][0], vb[cur][1], sfa_p, sfb0);
     mma_nvfp4(o[2 * ni2 + 1], a, vb[cur][2], vb[cur][3], sfa_p, sfb1);
   }
-}
-
-__device__ __forceinline__ void unpack_row_128(const std::uint8_t* codes, std::uint32_t sf0, std::uint32_t sf1,
-                                               float s2, int lane, float (&out)[4]) {
-  const std::uint16_t w = *reinterpret_cast<const std::uint16_t*>(codes + 2 * lane);
-  const int blk = lane >> 2;
-  const std::uint8_t sf = static_cast<std::uint8_t>(((blk < 4 ? sf0 : sf1) >> ((blk & 3) * 8)) & 0xFFu);
-  const float eff = decode_ue4m3(sf) * s2;
-  decode_e2m1x4(w, out);
-#pragma unroll
-  for (int i = 0; i < 4; ++i) out[i] *= eff;
 }
 
 }

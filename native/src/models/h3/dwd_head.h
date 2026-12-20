@@ -10,7 +10,7 @@
 #include <memory>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 
 struct DwdOutput {
   std::vector<std::uint8_t> frames;
@@ -23,6 +23,7 @@ class SolH3DWDHead {
   static int output_frames(int video_t);
 
   static int validate(const std::filesystem::path& path);
+  static std::size_t working_set_bytes(const std::filesystem::path& path, int video_t, int video_h_lat, int video_w_lat);
   static std::unique_ptr<SolH3DWDHead> load(const std::filesystem::path& path, cudaStream_t stream);
 
   ~SolH3DWDHead();

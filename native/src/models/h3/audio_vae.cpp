@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "core/math.h"
+#include "kernels/conv/conv1d.h"
 #include "models/h3/kernels/audio_vae_kernels.cuh"
 #include "nn/ctx.h"
 #include "nn/linear.h"
@@ -13,7 +14,7 @@
 #include <string>
 #include <utility>
 
-namespace h3::audio_vae {
+namespace tela::audio_vae {
 
 namespace {
 
@@ -38,12 +39,9 @@ float* alloc_floats(nn::Ctx& c, std::size_t count) {
   return static_cast<float*>(c.alloc_ws(count * sizeof(float)).data);
 }
 
-void zero_halos(const Act& a, cudaStream_t stream) {
-  const std::size_t pad_bytes = std::size_t(a.pad) * a.cols * sizeof(float);
-  CUDA_CHECK(cudaMemsetAsync(a.data, 0, pad_bytes, stream));
-  CUDA_CHECK(cudaMemsetAsync(a.data + std::size_t(a.pad + a.rows) * a.cols, 0, pad_bytes, stream));
-  CUDA_CHECK(cudaMemsetAsync(a.data + std::size_t(2 * a.pad + 2 * a.rows) * a.cols, 0, pad_bytes, stream));
-}
+kernels::Seq1d as_seq(const Act& a) noexcept { return {a.data, a.rows, a.cols, a.pad, k_streams}; }
+
+void zero_halos(const Act& a, cudaStream_t stream) { kernels::zero_seq1d_halos(as_seq(a), stream); }
 
 void zero_act(const Act& a, cudaStream_t stream) {
   CUDA_CHECK(cudaMemsetAsync(a.data, 0, a.floats() * sizeof(float), stream));
@@ -60,40 +58,17 @@ void gemm_f32(nn::Ctx& c, Math math, const nn::Workspace& ws, linear::DenseGemm 
 void convolve(nn::Ctx& c, const float* device, Math math, const nn::Workspace& ws, const Layer& layer, const Act& x,
               int stride, int dilation, int pad, const Act& y, bool accumulate) {
   if (c.is_measuring()) return;
-  for (int tap = 0; tap < layer.taps; ++tap) {
-    gemm_f32(c, math, ws,
-             {.w = device + layer.weight + std::size_t(tap) * layer.out * layer.in,
-              .x = x.at(0) + std::ptrdiff_t(tap * dilation - pad) * x.cols,
-              .y = y.at(0),
-              .bias = tap == 0 ? device + layer.bias : nullptr,
-              .m = y.rows, .n = layer.out, .k = layer.in,
-              .ldx = std::int64_t(stride) * x.cols, .stride_x = std::int64_t(x.stride()),
-              .ldy = y.cols, .stride_y = std::int64_t(y.stride()),
-              .batches = k_streams, .beta = (tap > 0 || accumulate) ? 1.f : 0.f});
-  }
+  const kernels::Conv1dParams p{layer.in, layer.out, layer.taps, stride, dilation, pad, 1, accumulate, math == Math::tf32};
+  kernels::conv1d(as_seq(x), device + layer.weight, device + layer.bias, p, as_seq(y), ws.data, ws.bytes, c.stream);
 }
 
 void convolve_transpose(nn::Ctx& c, const float* device, Math math, const nn::Workspace& ws, const Layer& layer,
                         int stride, const Act& x, const Act& y) {
   if (c.is_measuring()) return;
-  const int pad = (layer.taps - stride) / 2;
-  bool phase_seen[8] = {};
-  for (int tap = 0; tap < layer.taps; ++tap) {
-    const int v = tap - pad;
-    int delta = v / stride, r = v % stride;
-    if (r < 0) { r += stride; --delta; }
-    const bool first = !phase_seen[r];
-    phase_seen[r] = true;
-    gemm_f32(c, math, ws,
-             {.w = device + layer.weight + std::size_t(tap) * layer.out * layer.in,
-              .x = x.at(0) - std::ptrdiff_t(delta) * x.cols,
-              .y = y.at(0) + std::ptrdiff_t(r) * layer.out,
-              .bias = first ? device + layer.bias : nullptr,
-              .m = x.rows, .n = layer.out, .k = layer.in,
-              .ldx = x.cols, .stride_x = std::int64_t(x.stride()),
-              .ldy = std::int64_t(stride) * y.cols, .stride_y = std::int64_t(y.stride()),
-              .batches = k_streams, .beta = first ? 0.f : 1.f});
-  }
+  const kernels::Conv1dParams p{layer.in, layer.out, layer.taps, stride, 1, (layer.taps - stride) / 2, 1, false,
+                                math == Math::tf32};
+  kernels::conv_transpose1d(as_seq(x), device + layer.weight, device + layer.bias, p, as_seq(y), ws.data, ws.bytes,
+                            c.stream);
 }
 
 void linear_f32(nn::Ctx& c, const float* device, Math math, const nn::Workspace& ws, const Layer& layer, const float* x,
@@ -105,12 +80,12 @@ void linear_f32(nn::Ctx& c, const float* device, Math math, const nn::Workspace&
 
 void record_stage(std::vector<Stage>* stages, const char* name, const Act& act, cudaStream_t stream) {
   if (!stages) return;
-  gpu::sync_diagnostic(stream);
   Stage stage{name, act.rows, act.cols, std::vector<float>(std::size_t(k_streams) * act.rows * act.cols)};
   for (int s = 0; s < k_streams; ++s) {
-    CUDA_CHECK(cudaMemcpy(&stage.values[std::size_t(s) * act.rows * act.cols], act.at(s),
-                          std::size_t(act.rows) * act.cols * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpyAsync(&stage.values[std::size_t(s) * act.rows * act.cols], act.at(s),
+                               std::size_t(act.rows) * act.cols * sizeof(float), cudaMemcpyDeviceToHost, stream));
   }
+  gpu::sync_diagnostic(stream);
   stages->push_back(std::move(stage));
 }
 
@@ -148,12 +123,12 @@ void run_conv_chunk(nn::Ctx& c, const Layout& model, const float* device, const 
     Act h{p_h, cur_rows, cur_cols, k_halo}, g{p_g, cur_rows, cur_cols, 0};
     zero_halos(h, c.stream);
     for (const Unit& unit : blk.units) {
-      launch_snake(x, h, device + unit.alpha_a, c.stream);
+      kernels::snake1d(as_seq(x), device + unit.alpha_a, as_seq(h), c.stream);
       convolve(c, device, model.math, ws, unit.wide, h, 1, unit.dilation, 3 * unit.dilation, g, false);
-      launch_snake(g, h, device + unit.alpha_b, c.stream);
+      kernels::snake1d(as_seq(g), device + unit.alpha_b, as_seq(h), c.stream);
       convolve(c, device, model.math, ws, unit.narrow, h, 1, 1, 0, x, true);
     }
-    launch_snake(x, h, device + blk.alpha, c.stream);
+    kernels::snake1d(as_seq(x), device + blk.alpha, as_seq(h), c.stream);
     Act x_next{p_g, c_len / k_stage_divisor[i + 1], 64 << (i + 1), 0};
     convolve(c, device, model.math, ws, blk.down, h, blk.stride, 1, (blk.stride + 1) / 2, x_next, false);
     std::swap(p_x, p_g);
@@ -163,7 +138,7 @@ void run_conv_chunk(nn::Ctx& c, const Layout& model, const float* device, const 
 
   Act h5{p_h, c_steps, k_width, k_halo};
   zero_halos(h5, c.stream);
-  launch_snake(x, h5, device + model.alpha, c.stream);
+  kernels::snake1d(as_seq(x), device + model.alpha, as_seq(h5), c.stream);
   if (single_chunk) {
     convolve(c, device, model.math, ws, model.last, h5, 1, 1, 1, enc, false);
   } else {
@@ -268,10 +243,9 @@ std::size_t max_dec_act_floats(const DecoderLayout& model, int steps) {
   return best;
 }
 
-void run_anti_alias_act(const float* device, const AntiAliasAct& act, const Act& x, const Act& y, float* buf_up,
-                        cudaStream_t stream) {
-  launch_upsample_snake(x, device + act.up_filter, device + act.alpha, device + act.inv_beta, buf_up, stream);
-  launch_downsample(buf_up, device + act.down_filter, y, stream);
+void run_anti_alias_act(const float* device, const AntiAliasAct& act, const Act& x, const Act& y, cudaStream_t stream) {
+  launch_alias_free_snake(x, device + act.up_filter, device + act.down_filter, device + act.alpha,
+                          device + act.inv_beta, y, stream);
 }
 
 void run_decode_chunk(nn::Ctx& c, const DecoderLayout& model, const float* device, const nn::Workspace& ws,
@@ -316,7 +290,6 @@ void run_decode_chunk(nn::Ctx& c, const DecoderLayout& model, const float* devic
     Act acc{alloc_floats(c, stage_floats), next_rows, next_cols, k_halo};
     Act tmp1{alloc_floats(c, stage_floats), next_rows, next_cols, k_halo};
     Act tmp2{alloc_floats(c, stage_floats), next_rows, next_cols, k_halo};
-    float* buf_up = alloc_floats(c, std::size_t(k_streams) * next_rows * 2 * next_cols);
 
     if (!c.is_measuring()) {
       zero_act(up_out, c.stream);
@@ -329,9 +302,9 @@ void run_decode_chunk(nn::Ctx& c, const DecoderLayout& model, const float* devic
         CUDA_CHECK(cudaMemcpyAsync(rb_x.data, up_out.data, stage_floats * sizeof(float), cudaMemcpyDeviceToDevice, c.stream));
         for (int m = 0; m < 3; ++m) {
           const int d = k_dilations[m];
-          run_anti_alias_act(device, blk.acts[2 * m], rb_x, tmp1, buf_up, c.stream);
+          run_anti_alias_act(device, blk.acts[2 * m], rb_x, tmp1, c.stream);
           convolve(c, device, model.math, ws, blk.convs1[m], tmp1, 1, d, (blk.kernel * d - d) / 2, tmp2, false);
-          run_anti_alias_act(device, blk.acts[2 * m + 1], tmp2, tmp1, buf_up, c.stream);
+          run_anti_alias_act(device, blk.acts[2 * m + 1], tmp2, tmp1, c.stream);
           convolve(c, device, model.math, ws, blk.convs2[m], tmp1, 1, 1, (blk.kernel - 1) / 2, rb_x, true);
         }
         if (j == 0) CUDA_CHECK(cudaMemcpyAsync(acc.data, rb_x.data, stage_floats * sizeof(float), cudaMemcpyDeviceToDevice, c.stream));
@@ -344,11 +317,10 @@ void run_decode_chunk(nn::Ctx& c, const DecoderLayout& model, const float* devic
 
   auto post_scope = c.scope();
   Act post{alloc_floats(c, cur.floats()), cur.rows, cur.cols, k_halo};
-  float* post_up = alloc_floats(c, std::size_t(k_streams) * cur.rows * 2 * cur.cols);
   auto dev_pcm = c.alloc<float>(cur.rows, k_streams);
   if (!c.is_measuring()) {
     zero_act(post, c.stream);
-    run_anti_alias_act(device, model.act_post, cur, post, post_up, c.stream);
+    run_anti_alias_act(device, model.act_post, cur, post, c.stream);
     launch_conv_post(post, device + model.conv_post_weight, dev_pcm.data, c.stream);
     const std::size_t src_off = std::size_t(trim_steps) * k_step_samples * k_streams;
     const std::size_t keep_floats = std::size_t(keep_steps) * k_step_samples * k_streams;

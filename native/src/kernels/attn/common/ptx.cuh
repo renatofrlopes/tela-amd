@@ -3,43 +3,30 @@
 #include "core/check.h"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
+#include "kernels/common/mma.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 #if defined(TELA_HIP)
 #include "tela_hip/ptx_emu.h"
 #endif
 
-namespace h3::attn::ptx {
+namespace tela::attn::ptx {
 
 __device__ __forceinline__ std::uint32_t to_smem(const void* p) {
-  return static_cast<std::uint32_t>(__cvta_generic_to_shared(p));
+  return tela::kernels::smem_addr(p);
 }
 
-using h3::l2::cp_async16;
-
-template <h3::l2::Evict E>
-__device__ __forceinline__ void cp_async16_evict(std::uint32_t dst, const void* src, std::uint64_t pol) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  if constexpr (h3::l2::k_hinted<E>) {
-    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "l"(pol)
-                 : "memory");
-  } else {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(src) : "memory");
-  }
-#else
-  (void)pol;
-  cp_async16(dst, src);
-#endif
-}
+using tela::l2::cp_async16;
 
 #if defined(TELA_HIP)
-// tela-amd: NVIDIA warp-PTX wrappers implemented with exact fragment semantics (tela_hip/ptx_emu.h).
+// tela-rocm: NVIDIA warp-PTX wrappers implemented with exact fragment semantics (tela_hip/ptx_emu.h).
 __device__ __forceinline__ void cp_async16_z(std::uint32_t dst, const void* src, int src_bytes) {
   tela_hip::emu::cp16(dst, src, src_bytes);
 }
@@ -83,80 +70,107 @@ __device__ __forceinline__ std::uint32_t pack_u8(float a, float b, float c, floa
 }
 #else
 __device__ __forceinline__ void cp_async16_z(std::uint32_t dst, const void* src, int src_bytes) {
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "r"(src_bytes));
+  tela::kernels::cp_async16(dst, src, src_bytes);
 }
 
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;"); }
+__device__ __forceinline__ void cp_commit() { tela::kernels::cp_async_commit(); }
 
 template <int N>
 __device__ __forceinline__ void cp_wait() {
-  asm volatile("cp.async.wait_group %0;" ::"n"(N));
+  tela::kernels::cp_async_wait<N>();
 }
 
 __device__ __forceinline__ void ldsm2(std::uint32_t (&r)[2], std::uint32_t addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(r[0]), "=r"(r[1]) : "r"(addr));
+  tela::kernels::ldmatrix_x2(r, addr);
 }
 
 __device__ __forceinline__ void ldsm4(std::uint32_t (&r)[4], std::uint32_t addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(addr));
+  tela::kernels::ldmatrix_x4(r, addr);
 }
 
 __device__ __forceinline__ void ldsm4_t(std::uint32_t (&r)[4], std::uint32_t addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(addr));
+  tela::kernels::ldmatrix_x4_trans(r, addr);
 }
 
 __device__ __forceinline__ void mma_s8(int (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
-  asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  tela::kernels::mma_m16n8k32_s8(d, a, b0, b1);
 }
 
 __device__ __forceinline__ void mma_s8_sat(std::int32_t (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0,
                                            std::uint32_t b1) {
-  asm("mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  tela::kernels::mma_m16n8k32_s8_sat(d, a, b0, b1);
 }
 
 __device__ __forceinline__ void mma_u8s8(int (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
       : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  asm("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+      : "+r"(d[0]), "+r"(d[1])
+      : "r"(a[0]), "r"(b0));
+  asm("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+      : "+r"(d[0]), "+r"(d[1])
+      : "r"(a[2]), "r"(b1));
+  asm("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+      : "+r"(d[2]), "+r"(d[3])
+      : "r"(a[1]), "r"(b0));
+  asm("mma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+      : "+r"(d[2]), "+r"(d[3])
+      : "r"(a[3]), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ void mma_u8s8_sat(std::int32_t (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0,
                                              std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm("mma.sync.aligned.m16n8k32.row.col.satfinite.s32.u8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
       : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+      : "+r"(d[0]), "+r"(d[1])
+      : "r"(a[0]), "r"(b0));
+  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+      : "+r"(d[0]), "+r"(d[1])
+      : "r"(a[2]), "r"(b1));
+  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+      : "+r"(d[2]), "+r"(d[3])
+      : "r"(a[1]), "r"(b0));
+  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.u8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
+      : "+r"(d[2]), "+r"(d[3])
+      : "r"(a[3]), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ void mma_f16(float (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  tela::kernels::mma_m16n8k16_f16(d, a, b0, b1);
 }
 
 __device__ __forceinline__ void mma_f16_f16(std::uint32_t (&d)[2], const std::uint32_t (&a)[4], std::uint32_t b0,
                                             std::uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
       : "+r"(d[0]), "+r"(d[1])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+  asm("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};"
+      : "+r"(d[0]), "+r"(d[1])
+      : "r"(a[0]), "r"(a[1]), "r"(b0));
+  asm("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};"
+      : "+r"(d[0]), "+r"(d[1])
+      : "r"(a[2]), "r"(a[3]), "r"(b1));
+#endif
 }
 
 __device__ __forceinline__ void mma_bf16(float (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+  tela::kernels::mma_m16n8k16_bf16(d, a, b0, b1);
 }
 
 __device__ __forceinline__ void mma_e4m3_f16(std::uint32_t (&d)[2], const std::uint32_t (&a)[4], std::uint32_t b0,
                                              std::uint32_t b1) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   asm("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
       : "+r"(d[0]), "+r"(d[1])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
@@ -199,9 +213,9 @@ __device__ __forceinline__ std::uint32_t pack_bf16(float lo, float hi) {
 }
 
 __device__ __forceinline__ std::uint16_t pack_e4m3x2(float a, float b) {
-#if defined(TELA_HIP)
+#if defined(TELA_HIP)  // tela-rocm
   return tela_hip::emu::pack_e4m3x2(a, b);
-#elif __CUDA_ARCH__ >= 890
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   std::uint16_t lo;
   asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(lo) : "f"(b), "f"(a));
   return lo;
@@ -214,7 +228,7 @@ __device__ __forceinline__ std::uint16_t pack_e4m3x2(float a, float b) {
 }
 
 __device__ __forceinline__ std::uint32_t pack_e4m3(float a, float b, float c, float d) {
-#if defined(TELA_HIP) || __CUDA_ARCH__ >= 890
+#if defined(TELA_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890)  // tela-rocm
   const std::uint16_t lo = pack_e4m3x2(a, b);
   const std::uint16_t hi = pack_e4m3x2(c, d);
   return std::uint32_t(lo) | (std::uint32_t(hi) << 16);
@@ -284,7 +298,7 @@ __device__ __forceinline__ void store_dense_output(const float (&o)[16][4], floa
   }
 #pragma unroll
   for (int rr = 0; rr < 2; ++rr) {
-    const int r = row0 + gid + 8 * rr, e = r < rows ? order[std::size_t(h) * rows + r] : -1;
+    const int r = row0 + gid + 8 * rr, e = r < rows ? (order ? order[std::size_t(h) * rows + r] : r) : -1;
     if (e < 0 || e >= queries) continue;
     const float inv = ClampDen ? (1.f / fmaxf(l[rr], 1e-30f)) : (1.f / l[rr]);
     __nv_bfloat16* dst = out + std::size_t(e) * (out_heads * 128) + h * 128 + 2 * t4;
@@ -301,32 +315,6 @@ __device__ __forceinline__ void store_dense_output(const float (&o)[16][4], floa
       }
       *reinterpret_cast<__nv_bfloat162*>(dst + nt * 8) = __floats2bfloat162_rn(y0, y1);
     }
-  }
-}
-
-__device__ __forceinline__ void accumulate_pv_fp8(const float (&p)[8][4], std::uint32_t v, int lane,
-                                                  std::uint32_t (&o16)[16][2]) {
-  std::uint32_t a[2][4];
-#pragma unroll
-  for (int kk = 0; kk < 2; ++kk) {
-    const int n = 4 * kk;
-    a[kk][0] = pack_e4m3(p[n][0], p[n][1], p[n + 1][0], p[n + 1][1]);
-    a[kk][1] = pack_e4m3(p[n][2], p[n][3], p[n + 1][2], p[n + 1][3]);
-    a[kk][2] = pack_e4m3(p[n + 2][0], p[n + 2][1], p[n + 3][0], p[n + 3][1]);
-    a[kk][3] = pack_e4m3(p[n + 2][2], p[n + 2][3], p[n + 3][2], p[n + 3][3]);
-  }
-  const std::uint32_t v0 = v + swizzle64(lane & 7, lane >> 3);
-  std::uint32_t b0[4], b1[4];
-  ldsm4(b0, v0);
-#pragma unroll
-  for (int np = 0; np < 8; ++np) {
-    const int nt0 = 2 * np, nt1 = nt0 + 1;
-    ldsm4(b1, v0 + std::uint32_t(nt1 * 8 * 64));
-    mma_e4m3_f16(o16[nt0], a[0], b0[0], b0[1]);
-    mma_e4m3_f16(o16[nt1], a[0], b1[0], b1[1]);
-    mma_e4m3_f16(o16[nt0], a[1], b0[2], b0[3]);
-    if (np + 1 < 8) ldsm4(b0, v0 + std::uint32_t((nt0 + 2) * 8 * 64));
-    mma_e4m3_f16(o16[nt1], a[1], b1[2], b1[3]);
   }
 }
 
@@ -390,11 +378,12 @@ __device__ __forceinline__ float s32_to_f32_biased(int x) {
   return __int_as_float(int(unsigned(x) + 0x4B400000u));
 }
 
-using h3::kernels::configure_smem;
-using h3::kernels::device_cc;
-using h3::kernels::device_has_fp4;
-using h3::kernels::device_has_fp8;
-using h3::kernels::device_sm_count;
+using tela::kernels::configure_smem;
+using tela::kernels::device_cc;
+using tela::kernels::device_has_fp4;
+using tela::kernels::device_has_fp8;
+using tela::kernels::device_sm_count;
+using tela::kernels::device_smem_per_block_optin;
 
 inline int wave_split(int base_ctas, int k_tiles, int sms, int ctas_per_sm, int max_splits, int min_tiles_per_split) {
   if (base_ctas <= 0 || sms <= 0 || ctas_per_sm <= 0 || max_splits <= 1) return 1;

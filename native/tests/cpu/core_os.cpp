@@ -26,7 +26,7 @@
 
 using check::require;
 namespace fs = std::filesystem;
-namespace os = h3::os;
+namespace os = tela::os;
 
 namespace {
 
@@ -196,31 +196,29 @@ void test_direct_io() {
 }
 
 void test_perf_notes_uaf() {
-  h3::perf::state().reset();
+  tela::perf::state().reset();
   const std::string expected_tag = std::string(64, 'k') + "_tag";
   const std::string expected_reason = std::string(64, 'r') + "_reason";
   {
     std::string tag = expected_tag;
     std::string reason = expected_reason;
-    h3::perf::state().note(tag.c_str(), reason.c_str());
-    h3::perf::state().note(tag.c_str(), "second_reason_ignored");
+    tela::perf::state().note(tag.c_str(), reason.c_str());
+    tela::perf::state().note(tag.c_str(), "second_reason_ignored");
     std::fill(tag.begin(), tag.end(), 'X');
     std::fill(reason.begin(), reason.end(), 'Y');
   }
   std::vector<std::string> churn(32, std::string(72, 'Z'));
-  h3::perf::state().note(nullptr, nullptr);
+  tela::perf::state().note(nullptr, nullptr);
   {
-    std::lock_guard<std::mutex> lk(h3::perf::state().notes_mu);
-    const auto it = h3::perf::state().notes.find(expected_tag);
-    require(it != h3::perf::state().notes.end(), "perf::State::notes preserved owned key after tag freed");
-    require(it->second.first == 2, "perf::State::notes counted repeated note");
-    require(it->second.second == expected_reason, "perf::State::notes preserved owned reason after reason freed");
-    const auto unk = h3::perf::state().notes.find("unknown");
-    require(unk != h3::perf::state().notes.end() && unk->second.first == 1 && unk->second.second.empty(),
+    const tela::perf::Snapshot snap = tela::perf::state().snapshot();
+    require(snap.note_count(expected_tag) == 2, "perf::State::notes preserved owned key and counted repeated note");
+    require(snap.note_reason(expected_tag) == expected_reason,
+            "perf::State::notes preserved owned reason after reason freed");
+    require(snap.note_count("unknown") == 1 && snap.note_reason("unknown").empty(),
             "perf::State::note(nullptr, nullptr) recorded under unknown with empty reason");
   }
   (void)churn;
-  h3::perf::state().reset();
+  tela::perf::state().reset();
 }
 
 void test_write_safetensors_roundtrip() {
@@ -229,35 +227,35 @@ void test_write_safetensors_roundtrip() {
   fs::remove(path, ec);
 
   const std::vector<float> seed_f32 = {99.0f};
-  const std::vector<std::pair<std::string, h3::TensorView>> initial = {
-      {"old", {h3::Dtype::f32, {1}, reinterpret_cast<const std::byte*>(seed_f32.data()), sizeof(float)}}};
-  h3::write_safetensors(path, initial);
+  const std::vector<std::pair<std::string, tela::TensorView>> initial = {
+      {"old", {tela::Dtype::f32, {1}, reinterpret_cast<const std::byte*>(seed_f32.data()), sizeof(float)}}};
+  tela::write_safetensors(path, initial);
 
   const std::vector<float> f32_vals = {1.25f, -2.5f, 3.75f, 0.0f};
   const std::vector<std::int8_t> i8_vals = {10, -20, 30, -40, 50};
   const std::vector<std::int32_t> i32_vals = {100000, -200000, 300000};
-  const std::vector<std::pair<std::string, h3::TensorView>> tensors = {
-      {"b_i8", {h3::Dtype::i8, {5}, reinterpret_cast<const std::byte*>(i8_vals.data()), i8_vals.size()}},
-      {"a_f32", {h3::Dtype::f32, {2, 2}, reinterpret_cast<const std::byte*>(f32_vals.data()), f32_vals.size() * sizeof(float)}},
-      {"c_i32", {h3::Dtype::i32, {3}, reinterpret_cast<const std::byte*>(i32_vals.data()), i32_vals.size() * sizeof(std::int32_t)}},
+  const std::vector<std::pair<std::string, tela::TensorView>> tensors = {
+      {"b_i8", {tela::Dtype::i8, {5}, reinterpret_cast<const std::byte*>(i8_vals.data()), i8_vals.size()}},
+      {"a_f32", {tela::Dtype::f32, {2, 2}, reinterpret_cast<const std::byte*>(f32_vals.data()), f32_vals.size() * sizeof(float)}},
+      {"c_i32", {tela::Dtype::i32, {3}, reinterpret_cast<const std::byte*>(i32_vals.data()), i32_vals.size() * sizeof(std::int32_t)}},
   };
   const std::vector<std::pair<std::string, std::string>> meta = {{"format", "pt"}, {"tag", "atomic"}};
-  h3::write_safetensors(path, tensors, meta);
+  tela::write_safetensors(path, tensors, meta);
 
-  const h3::Safetensors st(path);
+  const tela::Safetensors st(path);
   require(!st.has("old"), "atomic write_safetensors replaced prior file");
   require(st.has("a_f32") && st.has("b_i8") && st.has("c_i32"), "round-trip tensor names present");
   require(st.metadata().at("format") == "pt" && st.metadata().at("tag") == "atomic", "round-trip metadata intact");
 
   std::vector<float> got_f32(f32_vals.size(), 0.f);
-  h3::read_into(st, "a_f32", got_f32.data(), got_f32.size());
+  tela::read_into(st, "a_f32", got_f32.data(), got_f32.size());
   require(got_f32 == f32_vals, "round-trip f32 values match");
-  const h3::TensorView& got_i8 = st.at("b_i8");
-  require(got_i8.dtype == h3::Dtype::i8 && got_i8.bytes == i8_vals.size() &&
+  const tela::TensorView& got_i8 = st.at("b_i8");
+  require(got_i8.dtype == tela::Dtype::i8 && got_i8.bytes == i8_vals.size() &&
               std::memcmp(got_i8.data, i8_vals.data(), i8_vals.size()) == 0,
           "round-trip i8 bytes match");
-  const h3::TensorView& got_i32 = st.at("c_i32");
-  require(got_i32.dtype == h3::Dtype::i32 && got_i32.bytes == i32_vals.size() * sizeof(std::int32_t) &&
+  const tela::TensorView& got_i32 = st.at("c_i32");
+  require(got_i32.dtype == tela::Dtype::i32 && got_i32.bytes == i32_vals.size() * sizeof(std::int32_t) &&
               std::memcmp(got_i32.data, i32_vals.data(), got_i32.bytes) == 0,
           "round-trip i32 bytes match");
 
@@ -282,19 +280,20 @@ void test_host_memory() {
 
   check::EnvGuard pin_guard("H3_HOST_PIN_LIMIT_MB");
   os::set_env("H3_HOST_RAM_MB", "4096");
-  constexpr std::size_t kOverride = std::size_t(4096) << 20;
-  require(os::host_mem_total_bytes() == kOverride, "H3_HOST_RAM_MB overrides total");
-  require(os::host_mem_available_bytes() > 0 && os::host_mem_available_bytes() <= kOverride,
+  constexpr std::size_t k_override = std::size_t(4096) << 20;
+  require(os::host_mem_total_bytes() == k_override, "H3_HOST_RAM_MB overrides total");
+  require(os::host_mem_available_bytes() > 0 && os::host_mem_available_bytes() <= k_override,
           "H3_HOST_RAM_MB caps available");
   const std::size_t capped_commit = os::host_mem_info().commit_available_bytes;
-  require(capped_commit > 0 && capped_commit <= kOverride, "H3_HOST_RAM_MB caps commit_available");
-  require(os::host_pin_limit_bytes() > 0 && os::host_pin_limit_bytes() <= kOverride,
+  require(capped_commit > 0 && capped_commit <= k_override, "H3_HOST_RAM_MB caps commit_available");
+  require(os::host_pin_limit_bytes() > 0 && os::host_pin_limit_bytes() <= k_override,
           "host_pin_limit_bytes bounded by total");
-  require(os::host_pin_headroom_bytes() > 0 && os::host_pin_headroom_bytes() < kOverride,
+  require(os::host_pin_headroom_bytes() > 0 && os::host_pin_headroom_bytes() < k_override,
           "host_pin_headroom_bytes positive and below total");
 
   os::set_env("H3_HOST_RAM_MB", "10");
-  require(os::host_pin_limit_bytes() == (std::size_t(5) << 20), "small host pin limit scales to total / 2");
+  constexpr std::size_t k_small_pin_limit = os::k_is_windows ? (std::size_t(5) << 20) : ((std::size_t(10) << 20) / 4) * 3;
+  require(os::host_pin_limit_bytes() == k_small_pin_limit, "small host pin limit scales continuously");
   require(os::host_pin_headroom_bytes() == (std::size_t(10) << 20) / 4, "small host pin headroom scales to total / 4");
 
   os::set_env("H3_HOST_PIN_LIMIT_MB", "128");
@@ -302,7 +301,7 @@ void test_host_memory() {
   os::set_env("H3_HOST_PIN_LIMIT_MB", "0");
   require(os::host_pin_limit_bytes() == 0, "H3_HOST_PIN_LIMIT_MB=0 sets pin limit to 0");
   os::set_env("H3_HOST_PIN_LIMIT_MB", "128abc");
-  require(os::host_pin_limit_bytes() == (std::size_t(5) << 20), "trailing garbage in H3_HOST_PIN_LIMIT_MB ignored");
+  require(os::host_pin_limit_bytes() == k_small_pin_limit, "trailing garbage in H3_HOST_PIN_LIMIT_MB ignored");
   os::set_env("H3_HOST_PIN_LIMIT_MB", "99999999999999999999");
   require(os::host_pin_limit_bytes() == std::numeric_limits<std::size_t>::max(), "H3_HOST_PIN_LIMIT_MB overflow clamps");
   os::unset_env("H3_HOST_PIN_LIMIT_MB");
@@ -382,13 +381,13 @@ void test_read_cached_and_atomic_replace() {
   require(mf.prefers_cached_read(), "prefers_cached_read enabled on Win32 and Linux");
 #endif
 #if defined(__linux__)
-  if (!os::prefers_nvme_spill() && os::host_mem_available_bytes() > (std::size_t(8) << 30)) {
+  if (!os::prefers_nvme_spill(mf.size()) && os::host_mem_available_bytes() > (std::size_t(8) << 30)) {
     require(mf.prefers_cached_read_cold(), "small file prefers_cached_read_cold on Linux with RAM headroom");
-  } else if (os::prefers_nvme_spill()) {
+  } else if (os::prefers_nvme_spill(mf.size())) {
     require(!mf.prefers_cached_read_cold(), "tight host disables prefers_cached_read_cold");
   }
   {
-    check::EnvGuard guard("H3_HOST_RAM_MB", "512");
+    check::EnvGuard guard("H3_HOST_RAM_MB", "1");
     os::MappedFile mf_tight(dst);
     require(!mf_tight.prefers_cached_read_cold(), "tight RAM disables prefers_cached_read_cold");
   }
@@ -405,6 +404,51 @@ void test_read_cached_and_atomic_replace() {
 
   fs::remove(dst, ec);
   fs::remove(tmp, ec);
+}
+
+void test_utf8_env_and_paths() {
+  const std::string samples[] = {
+      "\xE8\xBD\xAF\xE4\xBB\xB6_\xE6\xA8\xA1\xE5\x9E\x8B.safetensors",
+      "\xD0\xBC\xD0\xBE\xD0\xB4\xD0\xB5\xD0\xBB\xD1\x8C_\xD1\x82\xD0\xB5\xD1\x81\xD1\x82.safetensors",
+      "caf\xC3\xA9_r\xC3\xA9sum\xC3\xA9_\xF0\x9F\x8E\xAC.png",
+  };
+  check::EnvGuard guard("TELA_UTF8_ROUNDTRIP_TEST");
+  for (const std::string& sample : samples) {
+    os::set_env("TELA_UTF8_ROUNDTRIP_TEST", sample.c_str());
+    require(os::env_var("TELA_UTF8_ROUNDTRIP_TEST") == sample, "env_var round-trips UTF-8 value");
+
+    const fs::path p = tela::parse::path_from_utf8(sample);
+    require(tela::parse::utf8_from_path(p) == sample, "path_from_utf8/utf8_from_path round-trip");
+    require(tela::parse::is_bare_filename(p), "is_bare_filename accepts UTF-8 bare filename");
+
+    const std::string nested = "\xE6\xA8\xA1\xE5\x9E\x8B/" + sample;
+    const fs::path nested_p = tela::parse::path_from_utf8(nested);
+    require(tela::parse::utf8_from_path(nested_p) == nested, "nested UTF-8 path round-trip");
+    require(!tela::parse::is_bare_filename(nested_p), "is_bare_filename rejects nested UTF-8 path");
+  }
+  os::unset_env("TELA_UTF8_ROUNDTRIP_TEST");
+  require(os::env_var("TELA_UTF8_ROUNDTRIP_TEST").empty(), "unset_env clears UTF-8 var");
+
+  const fs::path expanded = tela::parse::expand_env_path("~/\xE6\xA8\xA1\xE5\x9E\x8B/\xD1\x82\xD0\xB5\xD1\x81\xD1\x82");
+  require(expanded == (os::home_dir() / tela::parse::path_from_utf8("\xE6\xA8\xA1\xE5\x9E\x8B/\xD1\x82\xD0\xB5\xD1\x81\xD1\x82")),
+          "expand_env_path preserves UTF-8 segments");
+
+  const check::ScratchDir utf8_dir("utf8_roundtrip");
+  const fs::path utf8_dst =
+      utf8_dir.dir / tela::parse::path_from_utf8("caf\xC3\xA9_\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E_\xD1\x82\xD0\xB5\xD1\x81\xD1\x82.bin");
+  const fs::path utf8_tmp =
+      utf8_dir.dir / tela::parse::path_from_utf8("caf\xC3\xA9_\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E_\xD1\x82\xD0\xB5\xD1\x81\xD1\x82.tmp");
+  const std::string payload = "utf8_file_roundtrip_payload_1234";
+  std::FILE* fp = os::open_file_write(utf8_tmp);
+  require(fp != nullptr, "open_file_write succeeds on UTF-8 path");
+  require(std::fwrite(payload.data(), 1, payload.size(), fp) == payload.size(), "fwrite UTF-8 payload");
+  require(std::fflush(fp) == 0, "fflush UTF-8 payload");
+  os::sync_file(fp, utf8_tmp);
+  require(std::fclose(fp) == 0, "fclose UTF-8 payload");
+  os::atomic_replace(utf8_tmp, utf8_dst);
+  os::MappedFile mf(utf8_dst);
+  require(mf.size() == payload.size() && std::memcmp(mf.data(), payload.data(), payload.size()) == 0,
+          "MappedFile round-trips UTF-8 path");
 }
 
 void test_paths_env_tty(int argc, char** argv) {
@@ -439,15 +483,6 @@ void test_paths_env_tty(int argc, char** argv) {
 }
 
 void test_subprocess() {
-  std::FILE* pipe = os::popen_cmd("echo tela_os_popen_ok", "r");
-  require(pipe != nullptr, "popen_cmd succeeded");
-  char buf[128] = {};
-  const std::size_t got = std::fread(buf, 1, sizeof(buf) - 1, pipe);
-  const int rc = os::pclose_cmd(pipe);
-  require(rc == 0, "pclose_cmd returned 0, got " + std::to_string(rc));
-  require(std::string(buf, got).find("tela_os_popen_ok") != std::string::npos, "popen_cmd captured output");
-  require(os::pclose_cmd(nullptr) == -1, "pclose_cmd(nullptr) returns -1");
-
   const std::string token = "sfumato-stdin-check\n";
 #ifdef _WIN32
   const std::vector<std::string> ok_cmd = {"findstr.exe", "/C:sfumato-stdin-check"};
@@ -581,6 +616,68 @@ void test_synthetic_cgroup_v2_parser() {
   fs::remove_all(root, ec);
 }
 
+void test_synthetic_cgroup_v1_parser() {
+  constexpr std::size_t k_gib = std::size_t(1) << 30;
+  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+  const check::ScratchDir tmp("cgroup_mem_v1");
+
+  {
+    const fs::path root = tmp.dir / "cg1_combined";
+    const fs::path proc_cg = tmp.dir / "proc_cg1_combined";
+    check::write_text(proc_cg,
+                      "11:blkio:/kubepods/pod1\n"
+                      "4:cpu,memory:/kubepods/pod1\n"
+                      "2:cpuset:/kubepods/pod1\n");
+    check::write_text(root / "memory" / "kubepods" / "memory.limit_in_bytes", std::to_string(48 * k_gib) + "\n");
+    check::write_text(root / "memory" / "kubepods" / "memory.usage_in_bytes", std::to_string(8 * k_gib) + "\n");
+    check::write_text(root / "memory" / "kubepods" / "pod1" / "memory.limit_in_bytes", std::to_string(24 * k_gib) + "\n");
+    check::write_text(root / "memory" / "kubepods" / "pod1" / "memory.usage_in_bytes", std::to_string(6 * k_gib) + "\n");
+    check::write_text(root / "memory" / "kubepods" / "pod1" / "memory.stat",
+                      "inactive_file " + std::to_string(1 * k_gib) + "\ntotal_inactive_file " + std::to_string(2 * k_gib) + "\n");
+
+    const os::detail::CgroupMemCap cap = os::detail::read_cgroup_v1_mem_at(proc_cg, root);
+    require(cap.limit == 24 * k_gib, "cgroup v1 comma-separated cpu,memory parses 24 GiB limit");
+    require(cap.available == 20 * k_gib, "cgroup v1 prefers total_inactive_file -> 20 GiB available");
+  }
+
+  {
+    const fs::path root = tmp.dir / "cg1_fallback_root";
+    const fs::path proc_cg = tmp.dir / "proc_cg1_fallback";
+    check::write_text(proc_cg, "5:memory:/app\n");
+    check::write_text(root / "app" / "memory.limit_in_bytes", std::to_string(16 * k_gib) + "\n");
+    check::write_text(root / "app" / "memory.usage_in_bytes", std::to_string(5 * k_gib) + "\n");
+    check::write_text(root / "app" / "memory.stat", "inactive_file " + std::to_string(1 * k_gib) + "\n");
+
+    const os::detail::CgroupMemCap cap = os::detail::read_cgroup_v1_mem_at(proc_cg, root);
+    require(cap.limit == 16 * k_gib && cap.available == 12 * k_gib,
+            "cgroup v1 falls back to <cgroup_root>/<rel> and inactive_file");
+  }
+
+  {
+    const fs::path root = tmp.dir / "cg1_sentinels";
+    const fs::path proc_cg = tmp.dir / "proc_cg1_sentinels";
+    check::write_text(proc_cg, "6:memory:/unlimited\n");
+    check::write_text(root / "memory" / "unlimited" / "memory.limit_in_bytes", "9223372036854771712\n");
+    check::write_text(root / "memory" / "unlimited" / "memory.usage_in_bytes", std::to_string(4 * k_gib) + "\n");
+
+    const os::detail::CgroupMemCap cap = os::detail::read_cgroup_v1_mem_at(proc_cg, root);
+    require(cap.limit == k_max && cap.available == k_max, "cgroup v1 9223372036854771712 sentinel ignored");
+
+    check::write_text(root / "memory" / "unlimited" / "memory.limit_in_bytes", std::to_string(64 * k_gib) + "\n");
+    const os::detail::CgroupMemCap cap_ge_host = os::detail::read_cgroup_v1_mem_at(proc_cg, root, 64 * k_gib);
+    require(cap_ge_host.limit == k_max, "cgroup v1 limit >= host_total ignored");
+  }
+
+  {
+    const fs::path root = tmp.dir / "cg1_substring_nomatch";
+    const fs::path proc_cg = tmp.dir / "proc_cg1_nomatch";
+    check::write_text(proc_cg, "7:memory_extra,cpu:/fake\n");
+    check::write_text(root / "memory" / "fake" / "memory.limit_in_bytes", std::to_string(8 * k_gib) + "\n");
+    const os::detail::CgroupMemCap cap = os::detail::read_cgroup_v1_mem_at(proc_cg, root);
+    require(cap.limit == k_max, "cgroup v1 requires exact memory controller token");
+  }
+}
+
 void test_cgroup_mem_info() {
   const os::HostMemInfo info = os::host_mem_info();
   require(info.total_bytes > 0, "total_bytes > 0");
@@ -597,61 +694,158 @@ void test_cgroup_mem_info() {
     require(info.available_bytes <= expect_max, "cgroup available_bytes clamped <= MemoryMax");
     require(info.commit_available_bytes <= expect_max, "cgroup commit_available_bytes clamped <= MemoryMax");
     if (expect_max <= (std::size_t(24) << 30)) {
-      require(os::prefers_nvme_spill(), "prefers_nvme_spill enabled under tight cgroup");
-      require(os::MappedFile::prefers_file_backed_tail(), "prefers_file_backed_tail enabled under tight cgroup");
+      require(os::prefers_nvme_spill(expect_max), "prefers_nvme_spill enabled when need exceeds tight cgroup");
+      require(os::MappedFile::prefers_file_backed_tail(expect_max),
+              "prefers_file_backed_tail enabled when need exceeds tight cgroup");
     }
   }
 }
 
 
+void test_windows_pin_guardrails() {
+  constexpr std::size_t k_m = std::size_t(1) << 20;
+  constexpr std::size_t k_g = std::size_t(1) << 30;
+  constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
+  constexpr std::size_t k_commit_guard = std::size_t(4352) * k_m;
+
+  require(os::mul_div_floor(0, 35, 100) == 0, "mul_div_floor zero val");
+  require(os::mul_div_floor(100, 0, 100) == 0, "mul_div_floor zero num");
+  require(os::mul_div_floor(100, 35, 0) == 0, "mul_div_floor zero den");
+  require(os::mul_div_floor(20 * k_g, 35, 100) == 7 * k_g, "mul_div_floor exact 35% of 20 GiB");
+  require(os::mul_div_floor(k_max, 35, 100) == (k_max / 100) * 35 + ((k_max % 100) * 35) / 100,
+          "mul_div_floor SIZE_MAX * 35 / 100 overflow-safe exact");
+  require(os::mul_div_floor(k_max, 2, 1) == k_max, "mul_div_floor saturates on >100% overflow");
+
+  const os::HostMemInfo win16_ok{16 * k_g, 10 * k_g, 12 * k_g, 0};
+  require(os::host_pin_free_bytes(win16_ok, 0, std::nullopt, true) == os::mul_div_floor(10 * k_g, 35, 100),
+          "16 GiB Windows normal capped by 35% avail_phys (3.5 GiB)");
+  const os::HostMemInfo win16_tight_commit{16 * k_g, 10 * k_g, 6 * k_g, 0};
+  require(os::host_pin_free_bytes(win16_tight_commit, 0, std::nullopt, true) == 6 * k_g - k_commit_guard,
+          "16 GiB Windows with 6 GiB commit leaves 1792 MiB positive headroom");
+  const os::HostMemInfo win16_at_floor{16 * k_g, 10 * k_g, k_commit_guard, 0};
+  require(os::host_pin_free_bytes(win16_at_floor, 0, std::nullopt, true) == 0,
+          "Windows commit at exact 4352 MiB floor returns 0");
+  const os::HostMemInfo win16_exhausted{16 * k_g, 10 * k_g, 3 * k_g, 0};
+  require(os::host_pin_free_bytes(win16_exhausted, 0, std::nullopt, true) == 0,
+          "Windows commit below 4352 MiB floor saturates to 0");
+
+  const os::HostMemInfo win32_desk{32 * k_g, 22 * k_g, 28 * k_g, 0};
+  require(os::host_pin_free_bytes(win32_desk, 0, std::nullopt, true) == os::mul_div_floor(22 * k_g, 35, 100),
+          "32 GiB Windows desktop capped by 35% avail_phys instead of 50% total");
+  const os::HostMemInfo win32_tight_commit{32 * k_g, 22 * k_g, 8 * k_g, 0};
+  require(os::host_pin_free_bytes(win32_tight_commit, 0, std::nullopt, true) == 8 * k_g - k_commit_guard,
+          "32 GiB Windows tight commit capped by avail_pagefile - 4352 MiB");
+
+  const os::HostMemInfo win48_high{48 * k_g, 47 * k_g, 50 * k_g, 0};
+  require(os::host_pin_free_bytes(win48_high, 0, std::nullopt, true) == 16 * k_g,
+          "48 GiB Windows high avail clamps <=48 GiB ratio guard at 16 GiB");
+  const os::HostMemInfo win48_mid{48 * k_g, 40 * k_g, 50 * k_g, 0};
+  require(os::host_pin_free_bytes(win48_mid, 0, std::nullopt, true) == 14 * k_g,
+          "48 GiB Windows 40 GiB avail uses 35% ratio guard (14 GiB)");
+
+  const os::HostMemInfo win64_roomy{64 * k_g, 54 * k_g, 60 * k_g, 0};
+  require(os::host_pin_free_bytes(win64_roomy, 0, std::nullopt, true) == 32 * k_g,
+          "64 GiB Windows (>48 GiB) keeps total/2 = 32 GiB ceiling");
+  const os::HostMemInfo win64_tight_commit{64 * k_g, 54 * k_g, 12 * k_g, 0};
+  require(os::host_pin_free_bytes(win64_tight_commit, 0, std::nullopt, true) == 12 * k_g - k_commit_guard,
+          "64 GiB Windows still enforces commit-charge guard when pagefile is tight");
+
+  const os::HostMemInfo win32_pinned{32 * k_g, 16 * k_g, 12 * k_g, 0};
+  require(os::host_pin_free_bytes(win32_pinned, 8 * k_g, std::nullopt, true) == os::mul_div_floor(16 * k_g, 35, 100),
+          "Windows 32 GiB never double-subtracts already_pinned from avail_phys or avail_pagefile");
+  const os::HostMemInfo win64_pinned{64 * k_g, 30 * k_g, 12 * k_g, 0};
+  require(os::host_pin_free_bytes(win64_pinned, 10 * k_g, std::nullopt, true) == 12 * k_g - k_commit_guard,
+          "Windows 64 GiB never double-subtracts already_pinned from avail_pagefile");
+  const os::HostMemInfo win64_near_half{64 * k_g, 30 * k_g, 40 * k_g, 0};
+  require(os::host_pin_free_bytes(win64_near_half, 28 * k_g, std::nullopt, true) == 4 * k_g,
+          "Windows 64 GiB still subtracts already_pinned from static total/2 ceiling");
+  require(os::host_pin_free_bytes(win64_near_half, 35 * k_g, std::nullopt, true) == 0,
+          "Windows already_pinned above static ceiling saturates cleanly to 0");
+
+  require(os::host_pin_free_bytes(win16_exhausted, 2 * k_g, 12 * k_g, true) == 10 * k_g,
+          "explicit H3_HOST_PIN_LIMIT_MB override applies cleanly on Windows");
+  require(os::host_pin_free_bytes(win64_roomy, 0, 0, true) == 0,
+          "explicit H3_HOST_PIN_LIMIT_MB=0 disables pinning");
+
+  const os::HostMemInfo win_max{k_max, k_max, k_max, 0};
+  require(os::host_pin_free_bytes(win_max, 0, std::nullopt, true) == k_max / 2,
+          "Windows SIZE_MAX total/avail/commit is overflow-safe");
+  const os::HostMemInfo win48_max_avail{48 * k_g, k_max, k_max, 0};
+  require(os::host_pin_free_bytes(win48_max_avail, 0, std::nullopt, true) == 16 * k_g,
+          "Windows 48 GiB with SIZE_MAX avail clamps cleanly to 16 GiB");
+  const os::HostMemInfo unknown_ram{};
+  require(os::host_pin_free_bytes(unknown_ram, 1 * k_g, std::nullopt, true) == k_max - 1 * k_g,
+          "unknown total_bytes=0 preserves unbounded fallback");
+
+  require(os::host_pin_free_bytes(win16_tight_commit, 0, std::nullopt, false) == 12 * k_g,
+          "Linux 16 GiB keeps (total/4)*3 = 12 GiB unchanged");
+  require(os::host_pin_free_bytes(win32_tight_commit, 0, std::nullopt, false) == 24 * k_g,
+          "Linux 32 GiB keeps (total/4)*3 = 24 GiB unchanged");
+  require(os::host_pin_free_bytes(win64_roomy, 10 * k_g, std::nullopt, false) == 38 * k_g,
+          "Linux 64 GiB keeps (total/4)*3 - pinned = 38 GiB unchanged");
+  require(os::host_pin_free_bytes(win_max, 0, std::nullopt, false) == (k_max / 4) * 3,
+          "Linux SIZE_MAX is overflow-safe");
+
+  check::EnvGuard pin_guard("H3_HOST_PIN_LIMIT_MB");
+  os::unset_env("H3_HOST_PIN_LIMIT_MB");
+  const std::size_t expected_free = os::host_pin_free_bytes(win32_pinned, 8 * k_g, std::nullopt, os::k_is_windows);
+  require(os::host_pin_ceiling_bytes(win32_pinned, 8 * k_g) == 8 * k_g + expected_free,
+          "host_pin_ceiling_bytes adds already_pinned + host_pin_free_bytes without double-subtraction");
+  require(os::host_pin_ceiling_bytes(win_max, k_max) == k_max,
+          "host_pin_ceiling_bytes saturates cleanly at SIZE_MAX");
+  os::set_env("H3_HOST_PIN_LIMIT_MB", "4096");
+  require(os::host_pin_ceiling_bytes(win16_exhausted, 1 * k_g) == 4 * k_g,
+          "host_pin_ceiling_bytes honors H3_HOST_PIN_LIMIT_MB override");
+}
+
 void test_ring_pin_budget() {
   constexpr std::size_t k_m = std::size_t(1) << 20;
   constexpr std::size_t k_g = std::size_t(1) << 30;
   constexpr std::size_t k_max = std::numeric_limits<std::size_t>::max();
-  constexpr h3::os::HostMemInfo k_l16{16 * k_g, 5 * k_g, 5 * k_g, 0};
-  constexpr h3::os::HostMemInfo k_l32{32 * k_g, 12 * k_g, 12 * k_g, 0};
-  constexpr h3::os::HostMemInfo k_w16{16 * k_g, 5 * k_g, 10 * k_g, 3 * k_g};
+  constexpr tela::os::HostMemInfo k_l16{16 * k_g, 5 * k_g, 5 * k_g, 0};
+  constexpr tela::os::HostMemInfo k_l32{32 * k_g, 12 * k_g, 12 * k_g, 0};
+  constexpr tela::os::HostMemInfo k_w16{16 * k_g, 5 * k_g, 10 * k_g, 3 * k_g};
 
   struct Case {
     const char* name;
-    h3::PinBudget in;
-    h3::PinPlan expect;
+    tela::PinBudget in;
+    tela::PinPlan expect;
   };
   const Case cases[] = {
-      {"16g_prefaulted", {9 * k_g, 1 * k_g, 0, 12 * k_g, k_l16, {9 * k_g, 9 * k_g}, true}, h3::PinPlan::ok},
-      {"16g_unfaulted", {9 * k_g, 1 * k_g, 0, 12 * k_g, k_l16, {0, 0}, true}, h3::PinPlan::low_host_ram},
-      {"16g_partial", {9 * k_g, 1 * k_g, 0, 12 * k_g, k_l16, {6 * k_g, 6 * k_g}, true}, h3::PinPlan::ok},
-      {"16g_tight_headroom", {9 * k_g, 1 * k_g, 0, 12 * k_g, {16 * k_g, 512 * k_m, 512 * k_m, 0}, {9 * k_g, 9 * k_g}, true}, h3::PinPlan::low_host_ram},
-      {"32g_prefaulted", {14 * k_g, 2 * k_g, 0, 24 * k_g, k_l32, {14 * k_g, 14 * k_g}, true}, h3::PinPlan::ok},
-      {"32g_wddm_cap", {14 * k_g, 4 * k_g, 0, 16 * k_g, k_l32, {14 * k_g, 14 * k_g}, true}, h3::PinPlan::ok},
-      {"32g_at_pin_limit", {12 * k_g, 2 * k_g, 12 * k_g, 24 * k_g, k_l32, {12 * k_g, 12 * k_g}, true}, h3::PinPlan::ok},
-      {"32g_over_pin_limit", {12 * k_g + 4096, 2 * k_g, 12 * k_g, 24 * k_g, k_l32, {12 * k_g + 4096, 12 * k_g + 4096}, true}, h3::PinPlan::pin_limit},
-      {"win16g_no_trim", {7 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {7 * k_g, 7 * k_g}, true}, h3::PinPlan::ok},
-      {"win16g_over_wddm", {9 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {9 * k_g, 9 * k_g}, true}, h3::PinPlan::pin_limit},
-      {"win16g_ws_trim", {7 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {6 * k_g, 7 * k_g}, true}, h3::PinPlan::trim_ws},
-      {"win16g_paged_out", {7 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {2 * k_g, 7 * k_g}, true}, h3::PinPlan::low_host_ram},
-      {"win16g_tight_commit", {6 * k_g, 2 * k_g, 0, 8 * k_g, {16 * k_g, 8 * k_g, 5 * k_g, 0}, {2 * k_g, 2 * k_g}, true}, h3::PinPlan::low_host_ram},
-      {"unreserved_commit", {4 * k_g, 2 * k_g, 0, 8 * k_g, {16 * k_g, 4 * k_g, 512 * k_m, 0}, {4 * k_g, 4 * k_g}, false}, h3::PinPlan::ok},
-      {"residency_clamp", {4 * k_m, 1 * k_m, 0, 8 * k_m, {16 * k_m, 2 * k_m, 2 * k_m, 0}, {8 * k_m, 8 * k_m}, true}, h3::PinPlan::ok},
-      {"unknown_ram_limit", {4 * k_g, 1 * k_g, 6 * k_g, 8 * k_g, {}, {}, true}, h3::PinPlan::pin_limit},
-      {"pinned_overflow", {4 * k_m, 1 * k_m, k_max - k_m, k_max, {}, {}, false}, h3::PinPlan::pin_limit},
+      {"16g_prefaulted", {9 * k_g, 1 * k_g, 0, 12 * k_g, k_l16, {9 * k_g, 9 * k_g}, true}, tela::PinPlan::ok},
+      {"16g_unfaulted", {9 * k_g, 1 * k_g, 0, 12 * k_g, k_l16, {0, 0}, true}, tela::PinPlan::low_host_ram},
+      {"16g_partial", {9 * k_g, 1 * k_g, 0, 12 * k_g, k_l16, {6 * k_g, 6 * k_g}, true}, tela::PinPlan::ok},
+      {"16g_tight_headroom", {9 * k_g, 1 * k_g, 0, 12 * k_g, {16 * k_g, 512 * k_m, 512 * k_m, 0}, {9 * k_g, 9 * k_g}, true}, tela::PinPlan::low_host_ram},
+      {"32g_prefaulted", {14 * k_g, 2 * k_g, 0, 24 * k_g, k_l32, {14 * k_g, 14 * k_g}, true}, tela::PinPlan::ok},
+      {"32g_wddm_cap", {14 * k_g, 4 * k_g, 0, 16 * k_g, k_l32, {14 * k_g, 14 * k_g}, true}, tela::PinPlan::ok},
+      {"32g_at_pin_limit", {12 * k_g, 2 * k_g, 12 * k_g, 24 * k_g, k_l32, {12 * k_g, 12 * k_g}, true}, tela::PinPlan::ok},
+      {"32g_over_pin_limit", {12 * k_g + 4096, 2 * k_g, 12 * k_g, 24 * k_g, k_l32, {12 * k_g + 4096, 12 * k_g + 4096}, true}, tela::PinPlan::pin_limit},
+      {"win16g_no_trim", {7 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {7 * k_g, 7 * k_g}, true}, tela::PinPlan::ok},
+      {"win16g_over_wddm", {9 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {9 * k_g, 9 * k_g}, true}, tela::PinPlan::pin_limit},
+      {"win16g_ws_trim", {7 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {6 * k_g, 7 * k_g}, true}, tela::PinPlan::trim_ws},
+      {"win16g_paged_out", {7 * k_g, 2 * k_g, 0, 8 * k_g, k_w16, {2 * k_g, 7 * k_g}, true}, tela::PinPlan::low_host_ram},
+      {"win16g_tight_commit", {6 * k_g, 2 * k_g, 0, 8 * k_g, {16 * k_g, 8 * k_g, 5 * k_g, 0}, {2 * k_g, 2 * k_g}, true}, tela::PinPlan::low_host_ram},
+      {"unreserved_commit", {4 * k_g, 2 * k_g, 0, 8 * k_g, {16 * k_g, 4 * k_g, 512 * k_m, 0}, {4 * k_g, 4 * k_g}, false}, tela::PinPlan::ok},
+      {"residency_clamp", {4 * k_m, 1 * k_m, 0, 8 * k_m, {16 * k_m, 2 * k_m, 2 * k_m, 0}, {8 * k_m, 8 * k_m}, true}, tela::PinPlan::ok},
+      {"unknown_ram_limit", {4 * k_g, 1 * k_g, 6 * k_g, 8 * k_g, {}, {}, true}, tela::PinPlan::pin_limit},
+      {"pinned_overflow", {4 * k_m, 1 * k_m, k_max - k_m, k_max, {}, {}, false}, tela::PinPlan::pin_limit},
   };
   for (const Case& c : cases) {
-    require(h3::check_pin_budget(c.in) == c.expect, c.name);
+    require(tela::check_pin_budget(c.in) == c.expect, c.name);
   }
 
 #if defined(__linux__) || defined(_WIN32)
-  auto buf = h3::Pinned::reserved(4 * k_m);
-  const auto zero = h3::os::host_range_residency(buf->data(), buf->size());
+  auto buf = tela::Pinned::reserved(4 * k_m);
+  const auto zero = tela::os::host_range_residency(buf->data(), buf->size());
   require(zero.resident_bytes == 0 && zero.committed_bytes == 0, "fresh Pinned::reserved zero residency");
 
   buf->commit(2 * k_m, 2 * k_m);
   std::memset(buf->data() + 2 * k_m, 0x5a, 2 * k_m);
-  const auto touched = h3::os::host_range_residency(buf->data() + 2 * k_m, 2 * k_m);
+  const auto touched = tela::os::host_range_residency(buf->data() + 2 * k_m, 2 * k_m);
   require(touched.resident_bytes == 2 * k_m && touched.committed_bytes == 2 * k_m, "touched tail exact residency");
 
   buf->decommit(2 * k_m, 2 * k_m);
-  const auto cleared = h3::os::host_range_residency(buf->data() + 2 * k_m, 2 * k_m);
+  const auto cleared = tela::os::host_range_residency(buf->data() + 2 * k_m, 2 * k_m);
   require(cleared.resident_bytes == 0 && cleared.committed_bytes == 0, "decommitted tail clears residency");
 #endif
 }
@@ -662,8 +856,10 @@ int main(int argc, char** argv) {
   const bool cgroup_only = argc > 1 && std::string_view(argv[1]) == "--cgroup-only";
   return check::run(cgroup_only ? "os_cgroup_mem_info" : "core_os", [cgroup_only, argc, argv] {
     test_synthetic_cgroup_v2_parser();
+    test_synthetic_cgroup_v1_parser();
     test_cgroup_mem_info();
     if (cgroup_only) return;
+    test_windows_pin_guardrails();
     test_ring_pin_budget();
     test_mapped_file();
     test_alloc_host();
@@ -674,6 +870,7 @@ int main(int argc, char** argv) {
     test_host_memory();
     test_reserved_host_va();
     test_read_cached_and_atomic_replace();
+    test_utf8_env_and_paths();
     test_paths_env_tty(argc, argv);
     test_subprocess();
     test_async_prefaulter();

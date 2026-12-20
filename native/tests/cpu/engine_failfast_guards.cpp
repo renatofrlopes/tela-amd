@@ -1,4 +1,5 @@
 #include "check.h"
+#include "controlnet_synth.h"
 #include "core/os.h"
 #include "core/safetensors.h"
 #include "engine/options.h"
@@ -19,7 +20,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-using namespace h3;
+using namespace tela;
 using check::require;
 
 namespace {
@@ -82,6 +83,20 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
                                                                "dwd_pixel_refiner.blocks.0.norm1.weight"});
   const std::string miss_png = (tmp.dir / "missing.png").string();
   const std::string miss_st = (tmp.dir / "missing.safetensors").string();
+  const std::string cn = "controlnet=" +
+                         test_controlnet::write_net(
+                             tmp.dir, "union.safetensors",
+                             test_controlnet::FakeNet{.blocks = 1,
+                                                      .metadata = {{"minimax_h3_fun_controlnet", "adaln_basis"},
+                                                                   {"control_blocks_places", "[0]"}}})
+                             .string();
+  const std::string cn_media = "control=" + touch(tmp.dir / "depth.mp4");
+  const std::string bad_cn = "controlnet=" + write_st(tmp.dir / "not_cn.safetensors", {"blocks.0.attn.out_proj.weight"});
+  const std::string lu_path = write_st(tmp.dir / "lu.safetensors", {"conv_in.weight", "conv_out.weight"});
+  const std::string lu_up = "latent-upscaler=" + lu_path + ":x2";
+  const std::string lu_split = "latent-upscaler=" + lu_path + ":2+1";
+  const std::string lu_refine = "latent-upscaler=" + lu_path + ":x2:denoise=0.5";
+  const std::string lat_canvas = "canvas=" + touch(tmp.dir / "latent_canvas.safetensors");
 
   struct Case {
     const char* name;
@@ -98,12 +113,32 @@ void test_validate_matrix(const engine::Family& fam, const TempDir& tmp) {
       {"mask without canvas", {mask}, "--canvas"},
       {"facefix without canvas", {"facefix=on"}, "--canvas"},
       {"denoise<1 without canvas", {"denoise=0.5"}, "--canvas"},
+      {"denoise<1 without canvas hint", {"denoise=0.5"}, "latent-upscaler"},
       {"canvas+facefix without mask", {canvas, "facefix=on"}, "--mask"},
       {"facefix + first-frame", {canvas, mask, "facefix=on", ff}, "--facefix"},
       {"facefix + last-frame", {canvas, mask, "facefix=on", lf}, "--facefix"},
       {"facefix + pins", {canvas, mask, "facefix=on", "pins=0"}, "--facefix"},
       {"dwd missing tensors", {bad_dwd}, "dwd"},
       {"dwd 0 blocks", {noblk_dwd}, "dwd"},
+      {"missing controlnet", {"controlnet=" + miss_st, cn_media}, "ControlNet"},
+      {"controlnet not a ControlNet", {bad_cn, cn_media}, "missing control_proj_in.weight"},
+      {"controlnet without control", {cn}, "--control"},
+      {"control without controlnet", {cn_media}, "--controlnet"},
+      {"missing control", {cn, "control=" + miss_png}, "control"},
+      {"controlnet start after end", {cn + ":1.0:0.8:0.2", cn_media}, "start <= end"},
+      {"controlnet + step-cache", {cn, cn_media, "step-cache=tea"}, "--step-cache"},
+      {"controlnet + window-frames", {cn, cn_media, "window-frames=49"}, "--window-frames"},
+      {"controlnet + ref-cache", {cn, cn_media, "ref-cache=on"}, "--ref-cache"},
+      {"controlnet + reuse", {cn, cn_media, "reuse-blocks=10"}, "--reuse"},
+      {"controlnet + canvas", {cn, cn_media, canvas}, "--canvas"},
+      {"latent-upscaler upscale_only + canvas+mask", {lu_up, canvas, mask}, "latent-upscaler"},
+      {"latent-upscaler upscale_only + facefix", {lu_up, canvas, mask, "facefix=on"}, "latent-upscaler"},
+      {"latent-upscaler split + canvas", {lu_split, canvas}, "latent-upscaler"},
+      {"latent-upscaler split + latent canvas + mask", {lu_split, lat_canvas, mask}, "latent-upscaler"},
+      {"latent-upscaler refine + facefix", {lu_refine, canvas, mask, "facefix=on"}, "latent-upscaler"},
+      {"latent-upscaler split + controlnet", {lu_split, cn, cn_media}, "controlnet"},
+      {"latent-upscaler refine + controlnet", {lu_refine, cn, cn_media}, "controlnet"},
+      {"valid controlnet", {cn + ":1.5:0:0.75", cn_media}, ""},
       {"valid full inpaint+dwd", {canvas, mask, "denoise=0.6", ref_mask, refmod, good_dwd}, ""},
       {"valid facefix", {canvas, mask, "facefix=on", "denoise=0.5"}, ""},
   };
@@ -130,7 +165,8 @@ void test_windowed_attention_and_vram_invariants() {
           "unsanitized RefCache::on leaks ReuseCache bytes");
   const std::size_t spark_bytes = plan::state_bytes(ref_spark, lay.plan, dims);
 
-  for (plan::StepCache sc : {plan::StepCache::off, plan::StepCache::reuse, plan::StepCache::tea, plan::StepCache::taylor}) {
+  for (plan::StepCache sc : {plan::StepCache::off, plan::StepCache::reuse, plan::StepCache::tea, plan::StepCache::taylor,
+                             plan::StepCache::liteca}) {
     for (plan::RefCache rc : {plan::RefCache::off, plan::RefCache::on, plan::RefCache::auto_, plan::RefCache::steps}) {
       plan::Settings s;
       s.variant = plan::Variant::spark;
@@ -153,7 +189,7 @@ void test_windowed_attention_and_vram_invariants() {
 void test_geometry_and_cli_guards(const TempDir& tmp) {
   const std::uint8_t dummy[16]{};
 
-  h3_inputs gv{};
+  tela_inputs gv{};
   gv.guide = dummy, gv.guide_frames = 22, gv.guide_width = 128, gv.guide_height = 128, gv.guide_fps = 24.f, gv.frames = 1;
   expect("guide + frames=1", check::error_of([&] { (void)engine::geometry(gv, {}); }), "--frames >= 5");
 
@@ -169,7 +205,7 @@ void test_geometry_and_cli_guards(const TempDir& tmp) {
 
   engine::PackSettings ff_s;
   ff_s.is_facefix = true;
-  h3_inputs ff_in{};
+  tela_inputs ff_in{};
   ff_in.frames = 22, ff_in.width = 512, ff_in.height = 512;
   const engine::KeyframeInputs kf_f{.first = {dummy, 512, 512, 0.0}};
   const engine::KeyframeInputs kf_l{.last = {dummy, 512, 512, 0.0}};
@@ -183,7 +219,7 @@ void test_geometry_and_cli_guards(const TempDir& tmp) {
   (void)model::apply_head_defaults(non_pdd_img, model::StepHead{}, false);
   require(non_pdd_img.pack.is_image_model && non_pdd_img.pack.audio_mode == engine::AudioMode::none,
           "non-PDD !has_audio checkpoint marked image-only");
-  h3_inputs img_in{};
+  tela_inputs img_in{};
   img_in.frames = 22;
   expect("image-only frames>1", check::error_of([&] { (void)engine::geometry(img_in, non_pdd_img.pack); }), "--frames 1");
   img_in.frames = 0;
@@ -209,7 +245,15 @@ void test_render_compat_matrix() {
   engine::Geometry g_guide = g_t2v;
   g_guide.guides.push_back({73, 384, 640, 384, 640, {}});
   engine::Geometry g_guide_aud = g_guide;
+  g_guide_aud.guides[0].audio.cut = 97333;
+  g_guide_aud.guides[0].audio.samples = 97333;
   g_guide_aud.guides[0].audio.reference_t = 121;
+  engine::Geometry g_guide_short_aud = g_guide;
+  g_guide_short_aud.guides[0].audio.cut = 32000;
+  g_guide_short_aud.guides[0].audio.samples = 32000;
+  g_guide_short_aud.guides[0].audio.reference_t = 40;
+  engine::Geometry g_still{};
+  g_still.frames = 1, g_still.video_t = 1, g_still.audio_t = 0;
   engine::Geometry g_kf = g_t2v;
   g_kf.has_first_frame = true;
   engine::Geometry g_mv = g_guide;
@@ -218,8 +262,11 @@ void test_render_compat_matrix() {
   g_remake.is_remake = true;
   engine::Geometry g_ma3 = g_t2v;
   g_ma3.standalone_audios = {{48000, 48000, 40, 0}, {48000, 48000, 40, 0}, {48000, 48000, 40, 0}};
+  engine::Geometry g_prompt_only = g_guide;
+  g_prompt_only.guides[0].is_prompt_only = true;
 
   using AM = engine::AudioMode;
+  using AW = engine::AudioWindow;
   using RT = engine::RefTokensMode;
   using S = model::Sampler;
   using WBM = engine::WindowBlendMode;
@@ -233,6 +280,8 @@ void test_render_compat_matrix() {
   const Case cases[] = {
       {"windowed + dwd", &g_t2v, &win, {.has_dwd_adapter = true, .audio_mode = AM::generate}, "--dwd-adapter"},
       {"windowed + cfg>1", &g_t2v, &win, {.cfg_scale = 2.f, .audio_mode = AM::generate}, "--cfg"},
+      {"windowed + stop-after-step", &g_t2v, &win, {.audio_mode = AM::generate, .stop_after_step = 6}, "pass --window-frames 0"},
+      {"stop-after-step single-pass ok", &g_t2v, &single, {.audio_mode = AM::generate, .stop_after_step = 6}, ""},
       {"windowed + kf-until + kf", &g_kf, &win, {.keyframe_until = 0.8f, .audio_mode = AM::generate}, "--keyframe-until"},
       {"windowed + kf-until no kf", &g_t2v, &win, {.keyframe_until = 0.8f, .audio_mode = AM::generate}, ""},
       {"windowed + guide + codec", &g_guide_aud, &win, {.ref_tokens_mode = RT::codec, .audio_mode = AM::forced}, "--ref-tokens"},
@@ -246,6 +295,9 @@ void test_render_compat_matrix() {
       {"forced remake silent ok", &g_remake, &single, {.audio_mode = AM::forced}, ""},
       {"multi-video + window ok", &g_mv, &win, {.audio_mode = AM::generate}, ""},
       {"multi-video + pcrg", &g_mv, &single, {.ref_tokens_mode = RT::pcrg, .audio_mode = AM::generate}, "pcrg"},
+      {"prompt-only guide + pcrg", &g_prompt_only, &single, {.ref_tokens_mode = RT::pcrg, .audio_mode = AM::generate}, "pcrg"},
+      {"windowed + prompt-only guide + codec ok", &g_prompt_only, &win, {.ref_tokens_mode = RT::codec, .audio_mode = AM::generate}, ""},
+      {"windowed + prompt-only guide + auto er_sde ok", &g_prompt_only, &win, {.audio_mode = AM::generate, .sampler = S::er_sde, .window_blend = {WBM::auto_}, .steps = 10}, ""},
       {"multi-video + ref-mask", &g_mv, &single, {.has_ref_mask = true, .audio_mode = AM::generate}, "--ref-mask"},
       {"windowed avg + er_sde", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::er_sde, .window_blend = {WBM::average}, .steps = 10}, "blended windowing"},
       {"windowed avg + dpmpp_2m", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::dpmpp_2m, .window_blend = {WBM::average}, .steps = 10}, "blended windowing"},
@@ -255,8 +307,21 @@ void test_render_compat_matrix() {
       {"windowed warmup + er_sde", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::er_sde, .window_blend = {WBM::warmup, 4, 0}, .steps = 10}, "blended windowing"},
       {"windowed pin + er_sde ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::er_sde, .window_blend = {WBM::pin}, .steps = 10}, ""},
       {"windowed avg + euler_ancestral ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::euler_ancestral, .window_blend = {WBM::average}, .steps = 10}, ""},
+      {"windowed avg + res_2s ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::res_2s, .window_blend = {WBM::average}, .steps = 10}, ""},
+      {"windowed warmup + res_2s ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::res_2s, .window_blend = {WBM::warmup, 4, 0}, .steps = 10}, ""},
+      {"windowed pin + res_2s ok", &g_t2v, &win, {.audio_mode = AM::generate, .sampler = S::res_2s, .window_blend = {WBM::pin}, .steps = 10}, ""},
       {"multi-audio N=3 forced rejected", &g_ma3, &single, {.audio_mode = AM::forced}, "3 audio refs"},
       {"multi-audio N=3 windowed generate ok", &g_ma3, &win, {.audio_mode = AM::generate}, ""},
+      {"audio-window + generate rejected", &g_guide_aud, &single, {.audio_mode = AM::generate, .audio_window = AW{300, 800}}, "forced audio"},
+      {"audio-window + none rejected", &g_guide_aud, &single, {.audio_mode = AM::none, .audio_window = AW{300, 800}}, "forced audio"},
+      {"audio-window + frames 1 rejected", &g_still, &single, {.audio_mode = AM::forced, .audio_window = AW{300, 800}}, "--frames >= 5"},
+      {"audio-window + silent guide rejected", &g_guide, &single, {.audio_mode = AM::forced, .audio_window = AW{300, 800}}, "forced audio"},
+      {"audio-window + silent remake rejected", &g_remake, &single, {.audio_mode = AM::forced, .audio_window = AW{300, 800}}, "--remake"},
+      {"audio-window start past output duration rejected", &g_guide_aud, &single, {.audio_mode = AM::forced, .audio_window = AW{3042, 3500}}, "output duration"},
+      {"audio-window start past input duration rejected", &g_guide_short_aud, &single, {.audio_mode = AM::forced, .audio_window = AW{1500, 2000}}, "input audio duration"},
+      {"audio-window forced 1-guide ok", &g_guide_aud, &single, {.audio_mode = AM::forced, .audio_window = AW{300, 800}}, ""},
+      {"audio-window end past duration ok (clamped)", &g_guide_aud, &single, {.audio_mode = AM::forced, .audio_window = AW{1000, 5000}}, ""},
+      {"audio-window windowed forced ok", &g_guide_aud, &win, {.audio_mode = AM::forced, .audio_window = AW{300, 800}}, ""},
   };
   for (const Case& tc : cases)
     expect(tc.name, check::error_of([&] { engine::check_render_compat(*tc.g, *tc.wp, tc.c); }), tc.needle);
@@ -292,7 +357,7 @@ void test_canvas_audio_matrix() {
       {"silent video canvas explicit forced", AM::forced, true, false, false, 73, nullptr, 0, AM::forced, false},
   };
   for (const Case& tc : cases) {
-    h3_inputs eff{};
+    tela_inputs eff{};
     if (tc.has_audio) eff.audio = explicit_pcm.data(), eff.audio_samples = 48000, eff.audio_rate = 48000, eff.audio_channels = 2;
     if (tc.has_guide) eff.guide = dummy_rgb, eff.guide_frames = 22, eff.guide_width = 64, eff.guide_height = 64, eff.guide_fps = 24.f;
     engine::PackSettings pack;
@@ -306,9 +371,9 @@ void test_canvas_audio_matrix() {
     require((!buf.empty() && eff.audio == buf.data() && eff.audio_channels == 2) == tc.want_attached,
             std::string(tc.name) + ": canvas audio attachment mismatch");
   }
-  const h3_audio_ref ma3[3] = {
+  const tela_audio_ref ma3[3] = {
       {explicit_pcm.data(), 48000, 48000, 2}, {explicit_pcm.data(), 48000, 48000, 2}, {explicit_pcm.data(), 48000, 48000, 2}};
-  h3_inputs ma_eff{};
+  tela_inputs ma_eff{};
   ma_eff.audio_refs = ma3, ma_eff.audio_ref_count = 3;
   engine::PackSettings ma_pack;
   ma_pack.audio_mode = AM::forced;
@@ -318,26 +383,111 @@ void test_canvas_audio_matrix() {
   engine::resolve_render_audio(ma_eff, ma_pack, false, ma_buf, ma_cm, 73);
   require(ma_pack.audio_mode == AM::generate && ma_buf.empty() && ma_eff.audio == nullptr,
           "N=3 audio_refs auto-switches to generate and does not attach canvas audio");
+
+  for (bool explicit_mode : {false, true}) {
+    tela_inputs cv{};
+    engine::PackSettings cp;
+    cp.audio_mode = AM::forced;
+    cp.prompt_refs.sheets = {0};
+    engine::inpaint::CanvasMedia cm;
+    cm.audio = full_pcm, cm.audio_samples = 48000, cm.audio_rate = 48000;
+    std::vector<float> buf;
+    engine::resolve_render_audio(cv, cp, explicit_mode, buf, cm, 73);
+    require(cp.audio_mode == AM::forced && !buf.empty() && cv.audio == buf.data(),
+            ":prompt sheet with zero guides keeps the canvas audio");
+  }
 }
 
 void test_resident_codec_vram_guard() {
   constexpr std::size_t GiB = std::size_t(1) << 30;
-  require(!engine::allows_resident_codecs(false, 24 * GiB, 24 * GiB), "preload=off always disables residency");
-  require(!engine::allows_resident_codecs(true, 0, 8 * GiB), "auto budget on 8 GiB must block codec preload");
-  require(!engine::allows_resident_codecs(true, 0, 12 * GiB), "auto budget on 12 GiB must block codec preload");
-  require(!engine::allows_resident_codecs(true, 0, 16 * GiB), "auto budget on 16 GiB must block codec preload");
-  require(!engine::allows_resident_codecs(true, 16 * GiB, 24 * GiB), "16 GiB budget on 24 GiB must block codec preload");
-  require(!engine::allows_resident_codecs(true, 24 * GiB, 16 * GiB), "24 GiB budget on 16 GiB must block codec preload");
-  require(!engine::allows_resident_codecs(true, 0, 0), "unknown GPU with auto budget must block codec preload");
-  require(engine::allows_resident_codecs(true, 0, 24 * GiB), "auto budget on 24 GiB allows codec preload");
-  require(engine::allows_resident_codecs(true, 24 * GiB, 24 * GiB), "24 GiB budget on 24 GiB allows codec preload");
-  require(engine::allows_resident_codecs(true, 20 * GiB, 24 * GiB), "20 GiB budget on 24 GiB allows codec preload");
-
   const std::size_t wddm_16gb_budget = vram::usable_from_free(30 * GiB, 14 * GiB, true, 0, 0, 0);
-  require(!engine::allows_resident_codecs(true, wddm_16gb_budget, 16 * GiB),
-          "WDDM 16 GiB (cuda_free=30G, nvml_free=14G) must disable resident codecs");
-  require(!engine::allows_resident_codecs(true, wddm_16gb_budget, 24 * GiB),
-          "WDDM-clamped 14 GiB budget must disable resident codecs even on 24 GiB nominal total");
+  require(wddm_16gb_budget < 14 * GiB, "WDDM NVML cap constrains GPU VRAM independently of host RAM");
+
+  const os::HostBudget host_64g_linux{64 * GiB, 54 * GiB, 48 * GiB, true};
+  const os::HostBudget host_64g_wddm{64 * GiB, 54 * GiB, 16 * GiB, true};
+  const os::HostBudget host_24g_cap{24 * GiB, 20 * GiB, 18 * GiB, true};
+  const std::size_t text_32b_i8 = (std::size_t(253) << 30) / 10;
+  const std::size_t dit_tail_6g = 6 * GiB;
+  require(os::plan_host_tier(text_32b_i8 + dit_tail_6g, text_32b_i8, host_64g_linux) == os::HostTier::host_pinned,
+          "16 GiB GPU on 64 GiB Linux host allows pinned 32B INT8 codec residency");
+  require(os::plan_host_tier(text_32b_i8 + dit_tail_6g, text_32b_i8, host_64g_wddm) == os::HostTier::host_pageable,
+          "16 GiB GPU on 64 GiB WDDM host allows pageable 32B INT8 codec residency");
+  require(os::plan_host_tier(text_32b_i8, text_32b_i8, host_24g_cap) == os::HostTier::disk,
+          "24 GiB host RAM cap degrades 32B INT8 to disk");
+}
+
+void test_ffmpeg_cli_preflight(const TempDir& tmp) {
+  const fs::path dir = os::executable_dir();
+  const fs::path bin = fs::exists(dir / "tela.exe") ? (dir / "tela.exe") : (dir / "tela");
+  require(fs::exists(bin), "missing tela binary at " + bin.string());
+  const fs::path empty_models = tmp.dir / "empty_models";
+  fs::create_directories(empty_models);
+  const fs::path shots_json = tmp.dir / "shots.json";
+  check::write_text(shots_json, R"([{"prompt":"shot one"}])");
+
+  std::string stripped_path;
+  if constexpr (os::k_is_windows) {
+    const std::string cur = os::env_var("PATH");
+    for (std::size_t pos = 0; pos <= cur.size();) {
+      const std::size_t cut = cur.find(';', pos);
+      const std::string_view ent = std::string_view(cur).substr(pos, cut == std::string::npos ? std::string::npos : cut - pos);
+      std::string_view clean = ent;
+      if (clean.size() >= 2 && clean.front() == '"' && clean.back() == '"') clean = clean.substr(1, clean.size() - 2);
+      const fs::path d = parse::path_from_utf8(clean);
+      if (!clean.empty() && !os::is_executable(d / "ffmpeg.exe") && !os::is_executable(d / "ffmpeg")) {
+        if (!stripped_path.empty()) stripped_path.push_back(';');
+        stripped_path.append(ent);
+      }
+      if (cut == std::string::npos) break;
+      pos = cut + 1;
+    }
+  }
+
+  check::EnvGuard g_ff("TELA_FFMPEG");
+  check::EnvGuard g_fp("TELA_FFPROBE");
+  check::EnvGuard g_path("PATH", stripped_path);
+  check::EnvGuard g_home("HOME");
+  check::EnvGuard g_up("USERPROFILE");
+
+  const std::string out_mp4 = (tmp.dir / "out.mp4").string();
+  const std::string out_png = (tmp.dir / "out.png").string();
+  const std::string out_jpg = (tmp.dir / "out.jpg").string();
+  const std::string out_st = (tmp.dir / "out.safetensors").string();
+
+  const auto [c_mp4, o_mp4] = run_cli(bin, {"render", "--frames", "22", "--prompt", "hi", "-o", out_mp4});
+  require(c_mp4 == 1 && o_mp4.find("ffmpeg") != std::string::npos && o_mp4.find("TELA_FFMPEG") != std::string::npos,
+          "CLI fails fast on .mp4 without ffmpeg: " + o_mp4);
+
+  const auto [c_def, o_def] = run_cli(bin, {"render", "--frames", "22", "--prompt", "hi"});
+  require(c_def == 1 && o_def.find("ffmpeg") != std::string::npos, "CLI fails fast on default video output without ffmpeg: " + o_def);
+
+  const auto [c_jpg, o_jpg] = run_cli(bin, {"render", "--frames", "1", "--prompt", "hi", "-o", out_jpg});
+  require(c_jpg == 1 && o_jpg.find("ffmpeg") != std::string::npos, "CLI fails fast on .jpg without ffmpeg: " + o_jpg);
+
+  const auto [c_shots, o_shots] = run_cli(bin, {"render", "--shots", "@" + shots_json.string(), "-o", out_mp4});
+  require(c_shots == 1 && o_shots.find("ffmpeg") != std::string::npos, "CLI fails fast on --shots without ffmpeg: " + o_shots);
+
+  const auto [c_dec, o_dec] = run_cli(bin, {"render", "--decode=off", "--prompt", "hi", "-o", out_mp4});
+  require(c_dec == 1 && o_dec.find("--decode=off") != std::string::npos && o_dec.find("ffmpeg") == std::string::npos,
+          "--decode=off error must precede ffmpeg preflight: " + o_dec);
+
+  const auto [c_f22_png, o_f22_png] = run_cli(bin, {"render", "--frames", "22", "--prompt", "hi", "-o", out_png});
+  require(c_f22_png == 1 && o_f22_png.find("--frames 1") != std::string::npos && o_f22_png.find("ffmpeg") == std::string::npos,
+          "--frames 1 image guard must precede ffmpeg preflight: " + o_f22_png);
+
+  const auto [c_png, o_png] = run_cli(bin, {"render", "--frames", "1", "--prompt", "hi", "-o", out_png, "--models", empty_models.string()});
+  require(c_png == 1 && o_png.find("ffmpeg") == std::string::npos, ".png output must not require ffmpeg: " + o_png);
+
+  const auto [c_def1, o_def1] = run_cli(bin, {"render", "--frames", "1", "--prompt", "hi", "--models", empty_models.string()});
+  require(c_def1 == 1 && o_def1.find("ffmpeg") == std::string::npos, "default --frames 1 (.png) must not require ffmpeg: " + o_def1);
+
+  const auto [c_st, o_st] = run_cli(bin, {"render", "--decode=off", "--prompt", "hi", "-o", out_st, "--models", empty_models.string()});
+  require(c_st == 1 && o_st.find("ffmpeg") == std::string::npos, ".safetensors output must not require ffmpeg: " + o_st);
+
+  os::set_env("TELA_FFMPEG", (tmp.dir / "missing_override").string().c_str());
+  const auto [c_doc, o_doc] = run_cli(bin, {"doctor", "--json", "--models", empty_models.string()});
+  require(o_doc.find("\"ffmpeg\": false") != std::string::npos && o_doc.find("TELA_FFMPEG") != std::string::npos,
+          "doctor --json must not crash on invalid TELA_FFMPEG (rc=" + std::to_string(c_doc) + "): " + o_doc);
 }
 
 }
@@ -355,5 +505,6 @@ int main() {
     test_render_compat_matrix();
     test_canvas_audio_matrix();
     test_resident_codec_vram_guard();
+    test_ffmpeg_cli_preflight(tmp);
   });
 }

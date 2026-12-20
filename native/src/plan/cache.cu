@@ -14,11 +14,10 @@
 #include <string>
 #include <type_traits>
 
-namespace h3::plan {
+namespace tela::plan {
 namespace {
 
-constexpr double k_max_host_pin_fraction = 0.35;
-constexpr double k_tight_host_pin_fraction = 0.25;
+constexpr double k_max_host_pin_fraction = 0.30;
 
 std::size_t raw_kv_bytes(int reusable_rows, int heads, int head_dim) {
   return std::size_t(reusable_rows) * std::size_t(heads) *
@@ -51,21 +50,19 @@ __global__ void forecast_x0_kernel(const float* prev, const float* prev2, float*
 }
 
 std::size_t host_pin_budget_bytes(std::size_t current_owned_bytes) noexcept {
-  const os::HostMemInfo mem = os::host_mem_info();
-  if (mem.total_bytes == 0) return std::numeric_limits<std::size_t>::max();
-  const std::size_t avail = mem.effective_available_bytes();
-  constexpr std::size_t k_min_headroom_bytes = std::size_t(2) << 30;
-  const std::size_t pool = avail + current_owned_bytes;
-  if (pool <= k_min_headroom_bytes) return 0;
-  const double frac = os::prefers_nvme_spill() ? k_tight_host_pin_fraction : k_max_host_pin_fraction;
-  const std::size_t raw = std::min(pool - k_min_headroom_bytes, std::size_t(double(pool) * frac));
-  const std::size_t pin_lim = os::host_pin_limit_bytes();
-  const std::size_t cur_pin = Pinned::total_pinned_bytes();
-  const std::size_t headroom_pin = pin_lim > cur_pin ? (pin_lim - cur_pin) : std::size_t(0);
-  const std::size_t pin_rem =
-      headroom_pin > (std::numeric_limits<std::size_t>::max() - current_owned_bytes)
+  const os::HostBudget b = os::probe_host_budget(true);
+  if (b.total_bytes == 0) return std::numeric_limits<std::size_t>::max();
+  const std::size_t reserve = os::host_reserve_bytes(b.total_bytes);
+  const std::size_t pool =
+      b.avail_bytes > (std::numeric_limits<std::size_t>::max() - current_owned_bytes)
           ? std::numeric_limits<std::size_t>::max()
-          : (headroom_pin + current_owned_bytes);
+          : (b.avail_bytes + current_owned_bytes);
+  if (pool <= reserve) return 0;
+  const std::size_t raw = std::min(pool - reserve, std::size_t(double(pool) * k_max_host_pin_fraction));
+  const std::size_t pin_rem =
+      b.pin_free_bytes > (std::numeric_limits<std::size_t>::max() - current_owned_bytes)
+          ? std::numeric_limits<std::size_t>::max()
+          : (b.pin_free_bytes + current_owned_bytes);
   return std::min(raw, pin_rem);
 }
 
@@ -86,9 +83,7 @@ ReuseCache::ReuseCache()
     : copy_(gpu::Stream::create(true)),
       ready_(gpu::Event::create()),
       done_(gpu::Event::create()),
-      step_sync_(gpu::Event::create()),
-      h_ready_(gpu::Event::create()),
-      h_done_(gpu::Event::create()) {}
+      step_sync_(gpu::Event::create()) {}
 
 ReuseCache::~ReuseCache() { release(); }
 
@@ -138,6 +133,7 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, int head_dim,
     log("reuse_cache", std::format("capped blocks={}/{} need_gib={:.2f} cap_gib={:.2f}", fit, blocks,
                                    double(need) / (1024.0 * 1024.0 * 1024.0), double(cap) / (1024.0 * 1024.0 * 1024.0)));
     if (fit == 0) {
+      if (compute) gpu::sync_setup(compute);
       gpu::sync_setup(copy_);
       pinned_.reset();
       blocks_ = 0, heads_ = 0, head_dim_ = 0, hidden_ = 0, slot_ = nullptr, copy_bytes_ = slot_bytes_ = h_bytes_ = 0;
@@ -148,6 +144,7 @@ void ReuseCache::prepare(int blocks, int reusable_rows, int heads, int head_dim,
     capped = true;
   }
   if (!pinned_ || (capped ? pinned_->size() != need : pinned_->size() < need)) {
+    if (compute) gpu::sync_setup(compute);
     gpu::sync_setup(copy_);
     pinned_ = try_pin(need, os::host_pin_headroom_bytes());
   }
@@ -176,15 +173,11 @@ void ReuseCache::commit_store(int block, cudaStream_t compute) {
 
 void ReuseCache::store_boundary(const __nv_bfloat16* h_tail, cudaStream_t compute) {
   if (h_bytes_ == 0 || !h_tail) return;
-  h_ready_.record(compute);
-  h_ready_.wait_on(copy_);
-  CUDA_CHECK(cudaMemcpyAsync(host_h(), h_tail, h_bytes_, cudaMemcpyDeviceToHost, copy_));
-  h_done_.record(copy_);
+  CUDA_CHECK(cudaMemcpyAsync(host_h(), h_tail, h_bytes_, cudaMemcpyDeviceToHost, compute));
 }
 
 void ReuseCache::load_boundary(__nv_bfloat16* h_tail, cudaStream_t compute) {
   if (h_bytes_ == 0 || !h_tail) return;
-  h_done_.wait_on(compute);
   CUDA_CHECK(cudaMemcpyAsync(h_tail, host_h(), h_bytes_, cudaMemcpyHostToDevice, compute));
 }
 
@@ -252,10 +245,7 @@ void ReblockCache::prepare(int blocks, int sparse, int heads, bool use_stage) {
   if (!use_stage) {
     dev_stage_.release();
   } else if (perm_bytes_ > dev_stage_.capacity()) {
-    if (dev_stage_.try_resize(perm_bytes_)) {
-      logged_stage_oom_ = false;
-    } else if (!logged_stage_oom_) {
-      logged_stage_oom_ = true;
+    if (!dev_stage_.try_resize(perm_bytes_)) {
       perf::state().note("reblock_stage_fallback", "vram_oom; direct_h2d");
     }
   }

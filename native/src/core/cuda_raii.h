@@ -4,10 +4,11 @@
 
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <stdexcept>
 #include <utility>
 
-namespace h3::gpu {
+namespace tela::gpu {
 
 class Stream {
  public:
@@ -118,6 +119,12 @@ class Event {
   cudaEvent_t event_ = nullptr;
 };
 
+inline void sync_download(const Event& ev) { ev.sync(); }
+inline void sync_stage(const Event& ev) { ev.sync(); }
+inline void sync_setup(const Event& ev) { ev.sync(); }
+inline void sync_diagnostic(const Event& ev) { ev.sync(); }
+inline void drain_teardown(const Event& ev) noexcept { ev.sync_nothrow(); }
+
 class StreamSyncGuard {
  public:
   explicit StreamSyncGuard(cudaStream_t s) noexcept : stream_(s) {}
@@ -153,5 +160,33 @@ class DeviceGuard {
   int prev_ = -1;
   bool switched_ = false;
 };
+
+struct NothrowDeviceGuard {
+  explicit NothrowDeviceGuard(int device) noexcept {
+    if (device < 0) return;
+    if (cudaGetDevice(&prev_) != cudaSuccess) {
+      (void)cudaGetLastError();
+      return;
+    }
+    if (prev_ != device) {
+      if (cudaSetDevice(device) == cudaSuccess) switched_ = true;
+      else (void)cudaGetLastError();
+    }
+  }
+  ~NothrowDeviceGuard() noexcept {
+    if (switched_) (void)cudaSetDevice(prev_);
+  }
+  NothrowDeviceGuard(const NothrowDeviceGuard&) = delete;
+  NothrowDeviceGuard& operator=(const NothrowDeviceGuard&) = delete;
+
+ private:
+  int prev_ = -1;
+  bool switched_ = false;
+};
+
+inline void copy_d2d(void* dst, const void* src, std::size_t bytes, cudaStream_t stream) {
+  if (bytes == 0) return;
+  CUDA_CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream));
+}
 
 }

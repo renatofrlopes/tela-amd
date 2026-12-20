@@ -9,11 +9,11 @@ You are **NOT** a style reviewer, linter, or theoretical speculator. Every findi
 1. Read **`docs/CODING_STYLE.md`** FIRST, then `docs/PERF_ENGINEERING.md` and `AGENTS.md` (if present).
 2. Work strictly in an isolated clean worktree off `origin/main` (never dirty the active checkout; delete temporary scratch binaries/outputs before finishing).
 3. Before touching any GPU, check `nvidia-smi --query-compute-apps=pid,process_name,used_gpu_memory --format=csv,noheader` so you never collide with active GPU jobs.
-4. Respect local disk & host RAM limits; keep builds and heavy scratch on the target workstation.
+4. Respect local disk & host RAM limits; keep builds and heavy scratch on the target workstation (maintainers follow [PROFESSOR_LOOP_PROMPT.md](PROFESSOR_LOOP_PROMPT.md) Step 2: `sfumato-guard`, `/mnt/stash4t/tmp-tela/<wt>/build`, `ssh 3090 'flock /tmp/rtx3090.lock bash -lc "..."'`).
 
 ## Operating Modes
 - **Mode 1 — Hunt & Profile (Default, Read-Only on `main`):** Profile real workloads, run sanitizers & adversarial probes, and deliver a proof-backed Dossier without pushing commits.
-- **Mode 2 — Hunt & Fix (Only when explicitly requested):** Branch cleanly off `origin/main`, write the failing regression test first (proving it FAILS on `main`), apply the minimal `docs/CODING_STYLE.md`-compliant fix, prove repro + sanitizers + benchmarks PASS with `0` regressions, `0` hot spills, `0` `perf_lint`, and `0` `style_scan`.
+- **Mode 2 — Hunt & Fix (Only when explicitly requested):** Branch cleanly off `origin/main`, write the failing regression test first (proving it FAILS on `main`), apply the minimal `docs/CODING_STYLE.md`-compliant fix, and clear `python3 scripts/premerge_gate.py --build build --mode gpu` (`0` regressions, `0` skips, `0` hot spills, `0` `perf_lint`, `0` `style_scan`).
 
 ---
 
@@ -29,7 +29,7 @@ You are **NOT** a style reviewer, linter, or theoretical speculator. Every findi
 ## The Four-Phase Hunting Loop (Execute Early — Never Stall in Static Reading)
 
 1. **Phase 1 — Live Baseline Profile (First!):** Measure an end-to-end workload stage-by-stage (`load`, `encode`, `dit`, `vae`, `total`, `nvidia-smi` peak, `VmHWM`, cgroup `memory.stat`, `/proc/<pid>/fd`, `strace -c` / `nsys profile --stats=true` / `check_spills.py --strict-hot`). Compare every stage against its hardware Roofline (Tensor Core TFLOPS, PCIe GB/s, NVMe `O_DIRECT` GB/s).
-2. **Phase 2 — Automated Sanitizer Blitz:** Run `ASan+UBSan` (`ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`), `TSan` (`TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1`, `5×` loops), and `compute-sanitizer --error-exitcode=1` (`memcheck`, `racecheck`, `initcheck`, `synccheck`).
+2. **Phase 2 — Automated Sanitizer Blitz:** Run `python3 scripts/premerge_gate.py --build <build_dir> --mode cpu|gpu`, `-DTELA_SANITIZER=asan` (`ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:protect_shadow_gap=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`), `-DTELA_SANITIZER=tsan` (`TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1`, `5×` `-L mt` loops), and `python3 scripts/check_cuda_sanitizers.py --build <build_dir> --full` (`memcheck`, `synccheck`, `racecheck`, `initcheck`, `--leak-check full`; `--filter <regex>` for targeted kernel hunts).
 3. **Phase 3 — Targeted Adversarial Hunting:** Attack the hottest stages, newest code paths, and highest-risk seams across the Seven Hunting Grounds below.
 4. **Phase 4 — Weaponize & Verify:** Reduce each hit to the smallest deterministic repro, double-check against false positives, rank by real user impact, and write the minimal zero-slop fix recipe.
 
@@ -42,7 +42,7 @@ You are **NOT** a style reviewer, linter, or theoretical speculator. Every findi
 3. **Concurrency, Deadlocks & Multi-Request Lifecycles:** GPU-only mutex re-entry/lock-order inversions, `tela serve` concurrent `/render` + `/free` + cancel + half-closed disconnect + `SIGINT`/`SIGTERM`, non-idempotent `reset`/reconfigure drift, `noexcept` destructors/signal handlers throwing (`std::terminate()`).
 4. **OS, Filesystem, Cgroup & Cross-Platform Forensics:** FD exhaustion (`ulimit -n 1024` / `EMFILE`), RAM/VRAM/NVMe leaks across `POST /free` or `SIGINT`, `ENOSPC`/read-only/truncated partial-write corruption, Win32 sharing/narrow-path/unsigned-underflow hazards, Linux cgroup v2 `inactive_file` accounting under `MemorySwapMax=0`.
 5. **Numerical, Quantization & Silent-Quality Forensics:** Silent `NaN`/`Inf`, dropped `.smooth_scale`/quant scales, double-folded LoRAs, wrong RoPE/mask/padding strides on odd dims/frames, audio/video drift, cross-arch (`sm_86`/`sm_89`/`sm_120`) divergence vs FP64/BF16 oracles.
-6. **Adversarial Boundary & Evil-Input Fuzzing:** `0`, negative, `SIZE_MAX`, empty strings, corrupt headers, unaligned offsets (`+256 B`, `+4608 B`), odd `W×H`, tight OS/VRAM caps (`MemoryMax` + `MemorySwapMax=0` + `tools/vram_balloon` with two-sided controls).
+6. **Adversarial Boundary & Evil-Input Fuzzing:** `0`, negative, `SIZE_MAX`, empty strings, corrupt headers, unaligned offsets (`+256 B`, `+4608 B`), odd `W×H`, tight OS/VRAM caps (`MemoryMax` + `MemorySwapMax=0` + `build/vram_balloon` (`tools/vram_balloon.cu`) with two-sided controls).
 7. **Server & Loader Security Hygiene:** Untrusted HTTP/JSON/safetensors/media inputs: path traversal, per-request policy/filesystem override (`spill_dir`, `models`, `device`), unbounded header allocs, stuck worker-slot DoS.
 
 ---
@@ -53,7 +53,7 @@ You are **NOT** a style reviewer, linter, or theoretical speculator. Every findi
 - **`P2 — Medium`:** Reconfigure/reset state bug, edge-case boundary bug, Win32 hazard, or missing fail-fast error guard.
 
 ## Output Format (Proof-Backed Dossier)
-Write the full dossier to `<repo>/.agents/BUG_HUNT_<shortsha>.md` (untracked, zero git dirt on `main`) and return:
+Write the full dossier to `<repo>/work/BUG_HUNT_<shortsha>.md` (gitignored, zero git dirt on `main`) and return:
 1. **Executive Summary:** Base SHA, hardware profiled, proven counts (`P0 / P1 / P2`), top measured win (`ms` / `GiB` / `FDs` / bugs), sanitizers/profilers run.
 2. **Stage-by-Stage Profile Table:** Measured time, peak VRAM, peak Host RAM, peak FDs, measured vs Roofline per stage (`load`, `encode`, `dit`, `vae`, `total`).
 3. **Proven Findings (`P0` -> `P1` -> `P2`):** Each with `[P0|P1|P2] Title`, exact `file:line`, 2–4 sentence Root Cause, Reproducible Proof (command + verbatim failure/profiler output), Minimal Fix + regression test.

@@ -13,7 +13,7 @@
 #include <string>
 #include <type_traits>
 
-namespace h3::norm {
+namespace tela::norm {
 namespace {
 
 constexpr int warp_size = 32;
@@ -407,6 +407,63 @@ ada_norm_kernel(__nv_bfloat16* h, const __nv_bfloat16* __restrict__ res_y, const
   }
 }
 
+template <bool HasResidual>
+__global__ void __launch_bounds__(block_threads, 1)
+ada_norm_slice_vec8_kernel(uint4* __restrict__ h, const uint4* __restrict__ res_y, const float* __restrict__ res_gate,
+                           const uint4* __restrict__ weight, float eps, const float* __restrict__ shift,
+                           const float* __restrict__ scale, int stride, const Range* __restrict__ ranges,
+                           int range_count, const std::int32_t* __restrict__ row_mod, int row_begin, int row_count,
+                           int width, uint4* __restrict__ out) {
+  constexpr int k_max_norm_vecs = 24;
+  const int vectors = width / vector_width, lane = int(threadIdx.x) & 31;
+  const int warp = (int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x)) >> 5;
+  const int warps = (int(gridDim.x) * int(blockDim.x)) >> 5;
+  for (int local = warp; local < row_count; local += warps) {
+    const int row = row_begin + local;
+    int mod = 0;
+    if (lane == 0) mod = find_mod(ranges, range_count, row_mod, row);
+    mod = __shfl_sync(0xffffffffu, mod, 0);
+    const std::size_t mod_off = std::size_t(mod) * stride;
+    uint4 held[k_max_norm_vecs];
+    float sum_sq = 0.f;
+#pragma unroll
+    for (int i = 0; i < k_max_norm_vecs; ++i) {
+      const int v = lane + i * warp_size;
+      if (v >= vectors) continue;
+      const std::size_t h_idx = std::size_t(row) * vectors + v;
+      held[i] = h[h_idx];
+      Floats8 a = unpack(held[i]);
+      if constexpr (HasResidual) {
+        const Floats8 yv = unpack(res_y[h_idx]);
+        const Floats8 gv = load_floats(res_gate + mod_off + v * vector_width);
+#pragma unroll
+        for (int k = 0; k < vector_width; ++k) a.v[k] = fmaf(yv.v[k], gv.v[k], a.v[k]);
+        held[i] = pack(a);
+        h[h_idx] = held[i];
+        a = unpack(held[i]);
+      }
+#pragma unroll
+      for (int k = 0; k < vector_width; ++k) sum_sq = fmaf(a.v[k], a.v[k], sum_sq);
+    }
+#pragma unroll
+    for (int offset = warp_size / 2; offset > 0; offset >>= 1) sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, offset);
+    const float inv = rsqrtf(sum_sq / float(width) + eps);
+#pragma unroll
+    for (int i = 0; i < k_max_norm_vecs; ++i) {
+      const int v = lane + i * warp_size;
+      if (v >= vectors) continue;
+      const Floats8 a = unpack(held[i]);
+      const Floats8 g = unpack(weight[v]);
+      const Floats8 sh = load_floats(shift + mod_off + v * vector_width);
+      const Floats8 sc = load_floats(scale + mod_off + v * vector_width);
+      Floats8 res;
+#pragma unroll
+      for (int k = 0; k < vector_width; ++k) res.v[k] = fmaf(a.v[k] * inv * g.v[k], 1.f + sc.v[k], sh.v[k]);
+      out[std::size_t(local) * vectors + v] = pack(res);
+    }
+  }
+}
+
 __global__ void __launch_bounds__(block_threads)
 gate_broadcast_vec8_kernel(uint4* __restrict__ h, const uint4* __restrict__ y, const float* __restrict__ scale,
                            int stride, const Range* __restrict__ ranges, int count,
@@ -508,6 +565,22 @@ __global__ void __launch_bounds__(block_threads)
 act_inplace_kernel(T* __restrict__ x, std::size_t count) {
   const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
   if (i < count) x[i] = from_f32<T>(apply_act<Kind, std::is_same_v<T, __nv_bfloat16>>(to_f32(x[i])));
+}
+
+__global__ void __launch_bounds__(block_threads)
+swiglu_strip_vec8_kernel(const __nv_bfloat16* __restrict__ fc1, int row_begin, int row_count, int cols,
+                         __nv_bfloat16* __restrict__ out) {
+  const std::size_t vecs = std::size_t(cols) / vector_width;
+  const std::size_t idx = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (idx >= std::size_t(row_count) * vecs) return;
+  const int row = row_begin + int(idx / vecs), col = int((idx % vecs) * vector_width);
+  const __nv_bfloat16* r = fc1 + std::size_t(row) * (std::size_t(cols) * 2);
+  const Floats8 g = unpack(*reinterpret_cast<const uint4*>(r + col));
+  const Floats8 u = unpack(*reinterpret_cast<const uint4*>(r + cols + col));
+  Floats8 res;
+#pragma unroll
+  for (int k = 0; k < vector_width; ++k) res.v[k] = apply_act<ActKind::silu, true>(g.v[k]) * u.v[k];
+  reinterpret_cast<uint4*>(out)[idx] = pack(res);
 }
 
 template <int Threads = block_threads, class Kernel>
@@ -684,33 +757,33 @@ void gate_rows(__nv_bfloat16* x, const __nv_bfloat16* y, const float* gate, int 
   CUDA_CHECK(cudaGetLastError());
 }
 
-#define H3_DEFINE_RMS_NORM(ActT, WeightT)                                                           \
+#define TELA_DEFINE_RMS_NORM(ActT, WeightT)                                                           \
   void rms_norm(const ActT* x, const WeightT* weight, int rows, int cols, float eps, ActT* out,     \
                 cudaStream_t stream) {                                                              \
     launch_row_norm<false>(x, weight, static_cast<const WeightT*>(nullptr), rows, cols, eps, out,   \
                            stream);                                                                 \
   }
-H3_DEFINE_RMS_NORM(__nv_bfloat16, __nv_bfloat16)
-H3_DEFINE_RMS_NORM(__half, __half)
-H3_DEFINE_RMS_NORM(__nv_bfloat16, float)
-H3_DEFINE_RMS_NORM(__half, float)
-#undef H3_DEFINE_RMS_NORM
+TELA_DEFINE_RMS_NORM(__nv_bfloat16, __nv_bfloat16)
+TELA_DEFINE_RMS_NORM(__half, __half)
+TELA_DEFINE_RMS_NORM(__nv_bfloat16, float)
+TELA_DEFINE_RMS_NORM(__half, float)
+#undef TELA_DEFINE_RMS_NORM
 
-#define H3_DEFINE_LAYER_NORM(ActT, WeightT)                                                         \
+#define TELA_DEFINE_LAYER_NORM(ActT, WeightT)                                                         \
   void layer_norm(const ActT* x, const WeightT* weight, const WeightT* bias, int rows, int cols,    \
                   float eps, ActT* out, cudaStream_t stream) {                                      \
     launch_row_norm<true>(x, weight, bias, rows, cols, eps, out, stream);                           \
   }
-H3_DEFINE_LAYER_NORM(__nv_bfloat16, __nv_bfloat16)
-H3_DEFINE_LAYER_NORM(__nv_bfloat16, __half)
-H3_DEFINE_LAYER_NORM(__nv_bfloat16, float)
-H3_DEFINE_LAYER_NORM(__half, __nv_bfloat16)
-H3_DEFINE_LAYER_NORM(__half, __half)
-H3_DEFINE_LAYER_NORM(__half, float)
-H3_DEFINE_LAYER_NORM(float, __nv_bfloat16)
-H3_DEFINE_LAYER_NORM(float, __half)
-H3_DEFINE_LAYER_NORM(float, float)
-#undef H3_DEFINE_LAYER_NORM
+TELA_DEFINE_LAYER_NORM(__nv_bfloat16, __nv_bfloat16)
+TELA_DEFINE_LAYER_NORM(__nv_bfloat16, __half)
+TELA_DEFINE_LAYER_NORM(__nv_bfloat16, float)
+TELA_DEFINE_LAYER_NORM(__half, __nv_bfloat16)
+TELA_DEFINE_LAYER_NORM(__half, __half)
+TELA_DEFINE_LAYER_NORM(__half, float)
+TELA_DEFINE_LAYER_NORM(float, __nv_bfloat16)
+TELA_DEFINE_LAYER_NORM(float, __half)
+TELA_DEFINE_LAYER_NORM(float, float)
+#undef TELA_DEFINE_LAYER_NORM
 
 void add_inplace(__nv_bfloat16* dst, const __nv_bfloat16* src, std::size_t count, cudaStream_t stream) {
   if (count == 0) return;
@@ -739,7 +812,24 @@ void ada_norm_slice(__nv_bfloat16* h, const __nv_bfloat16* res_y, const float* r
                     int row_begin, int row_count, int cols, bool center_mean, __nv_bfloat16* out, cudaStream_t stream,
                     const std::int32_t* row_mod) {
   if (row_count <= 0 || cols <= 0) return;
-  if (center_mean) {
+  auto aligned16 = [](const void* p) noexcept { return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0; };
+  const bool fast_vec8 = !center_mean && cols <= 6144 && (cols % vector_width) == 0 && (stride % vector_width) == 0 &&
+                         weight != nullptr && shift != nullptr && scale != nullptr && aligned16(h) && aligned16(out) &&
+                         aligned16(weight) && aligned16(shift) && aligned16(scale) &&
+                         (!res_y || (res_gate != nullptr && aligned16(res_y) && aligned16(res_gate)));
+  if (fast_vec8) {
+    const int grid = std::min(1024, std::max(1, div_up(row_count, block_threads / warp_size)));
+    if (res_y) {
+      ada_norm_slice_vec8_kernel<true><<<grid, block_threads, 0, stream>>>(
+          reinterpret_cast<uint4*>(h), reinterpret_cast<const uint4*>(res_y), res_gate,
+          reinterpret_cast<const uint4*>(weight), eps, shift, scale, stride, ranges, count, row_mod, row_begin,
+          row_count, cols, reinterpret_cast<uint4*>(out));
+    } else {
+      ada_norm_slice_vec8_kernel<false><<<grid, block_threads, 0, stream>>>(
+          reinterpret_cast<uint4*>(h), nullptr, nullptr, reinterpret_cast<const uint4*>(weight), eps, shift, scale,
+          stride, ranges, count, row_mod, row_begin, row_count, cols, reinterpret_cast<uint4*>(out));
+    }
+  } else if (center_mean) {
     ada_norm_kernel<true><<<row_count, block_threads, 0, stream>>>(
         h, res_y, res_gate, weight, eps, shift, scale, stride, ranges, count, row_mod, row_begin, row_count, cols, out);
   } else {
@@ -784,16 +874,181 @@ void gate_broadcast(__nv_bfloat16* h, const __nv_bfloat16* y, const float* scale
   CUDA_CHECK(cudaGetLastError());
 }
 
-#define H3_DEFINE_ACT(Name)                                                      \
+void swiglu_strip(const __nv_bfloat16* fc1, int row_begin, int row_count, int cols, __nv_bfloat16* out,
+                  cudaStream_t stream) {
+  if (row_count <= 0 || cols <= 0) return;
+  if (cols % vector_width != 0) throw std::invalid_argument("norm::swiglu_strip: cols must be divisible by 8");
+  swiglu_strip_vec8_kernel<<<blocks_for(std::size_t(row_count) * (std::size_t(cols) / vector_width), block_threads),
+                             block_threads, 0, stream>>>(fc1, row_begin, row_count, cols, out);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+#define TELA_DEFINE_ACT(Name)                                                      \
   void Name(__nv_bfloat16* x, std::size_t count, cudaStream_t stream) {          \
     launch_act<__nv_bfloat16, ActKind::Name>(x, count, stream);                  \
   }                                                                              \
   void Name(float* x, std::size_t count, cudaStream_t stream) {                  \
     launch_act<float, ActKind::Name>(x, count, stream);                          \
   }
-H3_DEFINE_ACT(gelu_tanh)
-H3_DEFINE_ACT(gelu_exact)
-H3_DEFINE_ACT(silu)
-#undef H3_DEFINE_ACT
+TELA_DEFINE_ACT(gelu_tanh)
+TELA_DEFINE_ACT(gelu_exact)
+TELA_DEFINE_ACT(silu)
+#undef TELA_DEFINE_ACT
+
+namespace {
+
+__global__ void __launch_bounds__(block_threads)
+add_f32_to_bf16_kernel(__nv_bfloat16* __restrict__ dst, const float* __restrict__ src, std::size_t count) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i < count) dst[i] = __float2bfloat16_rn(__bfloat162float(dst[i]) + src[i]);
+}
+
+template <class Src, class Dst>
+__global__ void __launch_bounds__(block_threads)
+cast_kernel(const Src* __restrict__ src, Dst* __restrict__ dst, std::size_t count) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i < count) dst[i] = tela::from_f32<Dst>(tela::to_f32(src[i]));
+}
+
+template <class Src, class Dst>
+void launch_cast(const Src* src, Dst* dst, std::size_t count, cudaStream_t stream, const char* op) {
+  if (count == 0) return;
+  TELA_CHECK(src != nullptr && dst != nullptr, std::string(op) + ": null pointer");
+  TELA_CHECK(!tela::overlaps(src, count * sizeof(Src), dst, count * sizeof(Dst)),
+             std::string(op) + ": src overlaps dst");
+  cast_kernel<Src, Dst><<<blocks_for(count, block_threads), block_threads, 0, stream>>>(src, dst, count);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+__global__ void __launch_bounds__(block_threads)
+f16_to_bf16_inplace_vec8_kernel(uint4* data, std::size_t n_vec8) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i >= n_vec8) return;
+  const uint4 u = data[i];
+  const std::uint32_t words[4] = {u.x, u.y, u.z, u.w};
+  std::uint32_t out_w[4];
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&words[k]));
+    const __nv_bfloat162 b = __floats2bfloat162_rn(f.x, f.y);
+    out_w[k] = *reinterpret_cast<const std::uint32_t*>(&b);
+  }
+  data[i] = make_uint4(out_w[0], out_w[1], out_w[2], out_w[3]);
+}
+
+__global__ void __launch_bounds__(block_threads)
+f16_to_bf16_inplace_scalar_kernel(std::uint16_t* data, std::size_t count) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i >= count) return;
+  const __half h = *reinterpret_cast<const __half*>(&data[i]);
+  const __nv_bfloat16 b = __float2bfloat16_rn(__half2float(h));
+  data[i] = *reinterpret_cast<const std::uint16_t*>(&b);
+}
+
+__global__ void __launch_bounds__(block_threads)
+add_bias_bf16_kernel(__nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restrict__ bias, int rows, int cols) {
+  const int row = static_cast<int>(blockIdx.x);
+  if (row >= rows) return;
+  __nv_bfloat16* yr = y + std::size_t(row) * cols;
+  for (int c = static_cast<int>(blockIdx.y) * block_threads + static_cast<int>(threadIdx.x);
+       c < cols; c += static_cast<int>(gridDim.y) * block_threads) {
+    yr[c] = __float2bfloat16_rn(__bfloat162float(yr[c]) + __bfloat162float(bias[c]));
+  }
+}
+
+__global__ void __launch_bounds__(block_threads)
+geglu_tanh_split_kernel(const __nv_bfloat16* gate, const __nv_bfloat16* __restrict__ up, __nv_bfloat16* out,
+                        std::size_t count) {
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i >= count) return;
+  const float g = apply_act<ActKind::gelu_tanh, false>(__bfloat162float(gate[i]));
+  out[i] = __float2bfloat16_rn(g * __bfloat162float(up[i]));
+}
+
+__global__ void __launch_bounds__(block_threads)
+swiglu_packed_kernel(const __nv_bfloat16* __restrict__ gate_up, __nv_bfloat16* __restrict__ out, int rows, int cols) {
+  const std::size_t total = std::size_t(rows) * std::size_t(cols);
+  const std::size_t i = std::size_t(blockIdx.x) * block_threads + threadIdx.x;
+  if (i >= total) return;
+  const std::size_t r = i / std::size_t(cols);
+  const std::size_t c = i % std::size_t(cols);
+  const __nv_bfloat16* row_ptr = gate_up + r * (std::size_t(cols) * 2u);
+  const float g = apply_act<ActKind::silu, false>(__bfloat162float(row_ptr[c]));
+  out[i] = __float2bfloat16_rn(g * __bfloat162float(row_ptr[std::size_t(cols) + c]));
+}
+
+}  // namespace
+
+void add_f32_to_bf16(__nv_bfloat16* dst, const float* src, std::size_t count, cudaStream_t stream) {
+  if (count == 0) return;
+  TELA_CHECK(dst != nullptr && src != nullptr, "norm::add_f32_to_bf16: null pointer");
+  TELA_CHECK(!tela::overlaps(dst, count * sizeof(__nv_bfloat16), src, count * sizeof(float)),
+           "norm::add_f32_to_bf16: dst overlaps src");
+  add_f32_to_bf16_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(dst, src, count);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void f32_to_bf16(const float* src, __nv_bfloat16* dst, std::size_t count, cudaStream_t stream) {
+  launch_cast(src, dst, count, stream, "norm::f32_to_bf16");
+}
+
+void bf16_to_f32(const __nv_bfloat16* x, float* out, std::size_t count, cudaStream_t stream) {
+  launch_cast(x, out, count, stream, "norm::bf16_to_f32");
+}
+
+void f16_to_f32(const __half* src, float* dst, std::size_t count, cudaStream_t stream) {
+  launch_cast(src, dst, count, stream, "norm::f16_to_f32");
+}
+
+void f16_to_bf16_inplace(void* data, std::size_t count, cudaStream_t stream) {
+  if (count == 0) return;
+  TELA_CHECK(data != nullptr, "norm::f16_to_bf16_inplace: null pointer");
+  if ((count & 7u) == 0 && (reinterpret_cast<std::uintptr_t>(data) & 15u) == 0) {
+    const std::size_t n8 = count >> 3;
+    f16_to_bf16_inplace_vec8_kernel<<<blocks_for(n8, block_threads), block_threads, 0, stream>>>(
+        static_cast<uint4*>(data), n8);
+  } else {
+    f16_to_bf16_inplace_scalar_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(
+        static_cast<std::uint16_t*>(data), count);
+  }
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void add_bias(__nv_bfloat16* y, const __nv_bfloat16* bias, int rows, int cols, cudaStream_t stream) {
+  TELA_CHECK(rows >= 0 && cols >= 0, "norm::add_bias: negative rows or cols");
+  if (rows == 0 || cols == 0 || bias == nullptr) return;
+  TELA_CHECK(y != nullptr, "norm::add_bias: null y");
+  const std::size_t y_bytes = std::size_t(rows) * std::size_t(cols) * sizeof(__nv_bfloat16);
+  const std::size_t b_bytes = std::size_t(cols) * sizeof(__nv_bfloat16);
+  TELA_CHECK(!tela::overlaps(y, y_bytes, bias, b_bytes), "norm::add_bias: y overlaps bias");
+  const unsigned grid_y = blocks_for(static_cast<std::size_t>(cols), block_threads);
+  TELA_CHECK(grid_y <= 65535u, "norm::add_bias: grid.y exceeds 65535");
+  const dim3 grid(static_cast<unsigned>(rows), grid_y);
+  add_bias_bf16_kernel<<<grid, block_threads, 0, stream>>>(y, bias, rows, cols);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void geglu_tanh(const __nv_bfloat16* gate, const __nv_bfloat16* up, __nv_bfloat16* out, std::size_t count,
+                cudaStream_t stream) {
+  if (count == 0) return;
+  TELA_CHECK(gate != nullptr && up != nullptr && out != nullptr, "norm::geglu_tanh: null pointer");
+  const std::size_t bytes = count * sizeof(__nv_bfloat16);
+  TELA_CHECK(!tela::overlaps(up, bytes, out, bytes) && (gate == out || !tela::overlaps(gate, bytes, out, bytes)),
+           "norm::geglu_tanh: overlapping buffers");
+  geglu_tanh_split_kernel<<<blocks_for(count, block_threads), block_threads, 0, stream>>>(gate, up, out, count);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void swiglu(const __nv_bfloat16* gate_up, __nv_bfloat16* out, int rows, int cols, cudaStream_t stream) {
+  TELA_CHECK(rows >= 0 && cols >= 0, "norm::swiglu: negative rows or cols");
+  if (rows == 0 || cols == 0) return;
+  TELA_CHECK(gate_up != nullptr && out != nullptr, "norm::swiglu: null pointer");
+  const std::size_t total = std::size_t(rows) * std::size_t(cols);
+  const std::size_t out_bytes = total * sizeof(__nv_bfloat16);
+  TELA_CHECK(!tela::overlaps(gate_up, out_bytes * 2u, out, out_bytes), "norm::swiglu: gate_up overlaps out");
+  swiglu_packed_kernel<<<blocks_for(total, block_threads), block_threads, 0, stream>>>(
+      gate_up, out, rows, cols);
+  CUDA_CHECK(cudaGetLastError());
+}
 
 }

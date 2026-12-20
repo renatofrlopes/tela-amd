@@ -1,9 +1,9 @@
 #pragma once
-// tela-amd: CUDA runtime -> HIP mapping for the HIP (ROCm) build.
+// tela-rocm: CUDA runtime -> HIP mapping for the HIP (ROCm) build.
 //
 // Only used by the HIP build: native/hip/include is put first on the include path, so
 // `#include <cuda_runtime.h>` etc. in unmodified tela sources land here. The CUDA build never sees it.
-// Modification notice (LICENSE section 4b): this file is new in the tela-amd port.
+// Modification notice (LICENSE section 4b): this file is new in the tela-rocm port.
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
@@ -27,6 +27,11 @@
 #define cudaSuccess hipSuccess
 #define cudaErrorMemoryAllocation hipErrorOutOfMemory
 #define cudaErrorNotReady hipErrorNotReady
+#define cudaErrorInvalidDevice hipErrorInvalidDevice
+#define cudaErrorNoDevice hipErrorNoDevice
+#define cudaErrorNoKernelImageForDevice hipErrorNoBinaryForGpu
+#define cudaErrorInvalidPtx hipErrorInvalidKernelFile
+#define cudaErrorUnsupportedPtxVersion hipErrorInvalidImage  // no HIP twin: the nearest "code object unusable" error
 #define cudaMemcpyHostToDevice hipMemcpyHostToDevice
 #define cudaMemcpyDeviceToHost hipMemcpyDeviceToHost
 #define cudaMemcpyDeviceToDevice hipMemcpyDeviceToDevice
@@ -62,9 +67,11 @@
 #define cudaDevAttrMaxSharedMemoryPerBlockOptin hipDeviceAttributeSharedMemPerBlockOptin
 #define cudaDevAttrMaxSharedMemoryPerBlock hipDeviceAttributeMaxSharedMemoryPerBlock
 #define cudaDevAttrMaxSharedMemoryPerMultiprocessor hipDeviceAttributeMaxSharedMemoryPerMultiprocessor
+#define cudaDevAttrMaxThreadsPerMultiProcessor hipDeviceAttributeMaxThreadsPerMultiProcessor
 
 // ---- functions -----------------------------------------------------------------------------------------
 #define cudaGetLastError hipGetLastError
+#define cudaPeekAtLastError hipPeekAtLastError
 #define cudaGetErrorString hipGetErrorString
 #define cudaGetErrorName hipGetErrorName
 #define cudaMalloc hipMalloc
@@ -109,6 +116,7 @@
 #define cudaEventElapsedTime hipEventElapsedTime
 #define cudaGraphInstantiate(exec, graph, ...) hipGraphInstantiate((exec), (graph), nullptr, nullptr, 0)
 #define cudaGraphLaunch hipGraphLaunch
+#define cudaGraphGetNodes hipGraphGetNodes
 #define cudaGraphDestroy hipGraphDestroy
 #define cudaGraphExecDestroy hipGraphExecDestroy
 #define cudaFuncSetAttribute(fn, attr, value) hipFuncSetAttribute(reinterpret_cast<const void*>(fn), (attr), (value))
@@ -162,7 +170,7 @@ __host__ __device__ inline __hip_bfloat162 __floats2bfloat162_rn(float a, float 
 #if defined(__HIP__)
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE != 32
-#error "tela-amd requires wave32 (RDNA). A CUDA warp is mapped 1:1 onto an AMD wave."
+#error "tela-rocm requires wave32 (RDNA). A CUDA warp is mapped 1:1 onto an AMD wave."
 #endif
 
 // RDNA runs wave32 (-mwavefrontsize32 is forced by the build), so a CUDA warp maps 1:1 onto an AMD wave.
@@ -210,4 +218,28 @@ __device__ __forceinline__ void* tela_hip_shared_ptr(std::uint32_t addr) {
   return (void*)(__attribute__((address_space(3))) char*)(std::uintptr_t)addr;
 }
 
+
+// HIP has __hmax2 for bf16 pairs only; CUDA also has the __half2 overload (no NaN propagation, as __hmax).
+__device__ __forceinline__ __half2 __hmax2(const __half2 a, const __half2 b) {
+  return __halves2half2(__hmax(__low2half(a), __low2half(b)), __hmax(__high2half(a), __high2half(b)));
+}
+
+// clang's HIP __fadd_rn/__fsub_rn/__fmul_rn are plain operators, so -ffp-contract fuses __fadd_rn(c, __fmul_rn(a, b))
+// into an FMA; nvcc never contracts them, and tela uses them to pin FP32 rounding order. The pragma keeps each
+// operation rounded on its own after inlining (the HIP default, fast-honor-pragmas, respects it).
+__device__ __forceinline__ float tela_hip_fadd_rn(float a, float b) {
+#pragma clang fp contract(off)
+  return a + b;
+}
+__device__ __forceinline__ float tela_hip_fsub_rn(float a, float b) {
+#pragma clang fp contract(off)
+  return a - b;
+}
+__device__ __forceinline__ float tela_hip_fmul_rn(float a, float b) {
+#pragma clang fp contract(off)
+  return a * b;
+}
+#define __fadd_rn tela_hip_fadd_rn
+#define __fsub_rn tela_hip_fsub_rn
+#define __fmul_rn tela_hip_fmul_rn
 #endif

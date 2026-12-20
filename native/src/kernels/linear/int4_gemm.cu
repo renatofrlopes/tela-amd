@@ -5,7 +5,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace h3::linear::int4 {
+namespace tela::linear::int4 {
 namespace {
 
 using namespace detail;
@@ -46,7 +46,7 @@ __global__ void __launch_bounds__(kThreads, 2)
                      const __half* __restrict__ w_scale, const __nv_bfloat16* __restrict__ lora_up,
                      const __nv_bfloat16* __restrict__ bias, __nv_bfloat16* __restrict__ y, Gate gate, int M, int N,
                      int K, int s_x_stride, int w_scale_stride, int rank, bool n_serpentine) {
-  static_assert(GroupSize == 64 || GroupSize == 128);
+  static_assert(GroupSize == 64 || GroupSize == 128 || GroupSize == 256);
   extern __shared__ std::uint8_t smem_raw[];
   SmemUnion& sm = *reinterpret_cast<SmemUnion*>(smem_raw);
 
@@ -62,7 +62,7 @@ __global__ void __launch_bounds__(kThreads, 2)
   const auto [tid, warp, lane, wm, wn, gid, t4] = warp_coord<1>();
 
   const int k_bytes = K >> 1;
-  const int n_groups = (GroupSize == 128) ? (K >> 7) : (K >> 6);
+  const int n_groups = (GroupSize == 256) ? (K >> 8) : ((GroupSize == 128) ? (K >> 7) : (K >> 6));
   const int num_k_tiles = (K + kBK - 1) / kBK;
 
   auto global_n_row = [&](int r) -> int {
@@ -88,8 +88,8 @@ __global__ void __launch_bounds__(kThreads, 2)
       const int r = idx >> 2, c = idx & 3;
       const int g_row = bm + r;
       const int byte_col = k_byte_off + c * 16;
-      const bool pred = (GroupSize == 128) ? (g_row < M) : ((g_row < M) && (byte_col < k_bytes));
-      const int col_off = (GroupSize == 128) ? byte_col : (pred ? byte_col : 0);
+      const bool pred = (GroupSize >= 128) ? (g_row < M) : ((g_row < M) && (byte_col < k_bytes));
+      const int col_off = (GroupSize >= 128) ? byte_col : (pred ? byte_col : 0);
       cp_async_cg_16(buf.A + swizzle64_offset(r, c), q_x + std::size_t(min(g_row, M - 1)) * k_bytes + col_off, pred);
     }
 #pragma unroll
@@ -98,22 +98,23 @@ __global__ void __launch_bounds__(kThreads, 2)
       const int r = idx >> 2, c = idx & 3;
       const int g_row = global_n_row(r);
       const int byte_col = k_byte_off + c * 16;
-      const bool pred = (GroupSize == 128) ? valid_n_row(r) : (valid_n_row(r) && (byte_col < k_bytes));
-      const int col_off = (GroupSize == 128) ? byte_col : (pred ? byte_col : 0);
+      const bool pred = (GroupSize >= 128) ? valid_n_row(r) : (valid_n_row(r) && (byte_col < k_bytes));
+      const int col_off = (GroupSize >= 128) ? byte_col : (pred ? byte_col : 0);
       cp_async_cg_16(buf.B + swizzle64_offset(r, c), q_w + std::size_t(min(g_row, N - 1)) * k_bytes + col_off, pred);
     }
 
-    if constexpr (GroupSize == 128) {
+    if constexpr (GroupSize >= 128) {
+      const int g_kt = (GroupSize == 256) ? (kt >> 1) : kt;
       if (tid < 16) {
         const int r = tid * 8;
         const int m_row = bm + r;
-        const bool pred = (kt < n_groups) && (m_row < M);
-        cp_async_cg_16(&buf.sA[0][r], &s_x[std::size_t(min(kt, n_groups - 1)) * s_x_stride + (pred ? m_row : 0)], pred);
+        const bool pred = (g_kt < n_groups) && (m_row < M);
+        cp_async_cg_16(&buf.sA[0][r], &s_x[std::size_t(min(g_kt, n_groups - 1)) * s_x_stride + (pred ? m_row : 0)], pred);
       } else if (tid < 32) {
         const int r = (tid - 16) * 8;
         const int n_row = global_n_row(r);
-        const bool pred = (kt < n_groups) && valid_n_row(r);
-        cp_async_cg_16(&buf.sB[0][r], &w_scale[std::size_t(min(kt, n_groups - 1)) * w_scale_stride + (pred ? n_row : 0)], pred);
+        const bool pred = (g_kt < n_groups) && valid_n_row(r);
+        cp_async_cg_16(&buf.sB[0][r], &w_scale[std::size_t(min(g_kt, n_groups - 1)) * w_scale_stride + (pred ? n_row : 0)], pred);
       }
     } else {
       const int g0 = kt * 2;
@@ -157,7 +158,7 @@ __global__ void __launch_bounds__(kThreads, 2)
 
     const StageBuf& buf = sm.main.st[st];
 
-    if constexpr (GroupSize == 128) {
+    if constexpr (GroupSize >= 128) {
       std::uint32_t fa0[4][4], fa1[4][4];
 #pragma unroll
       for (int mi = 0; mi < 4; ++mi) {
@@ -180,7 +181,7 @@ __global__ void __launch_bounds__(kThreads, 2)
         if (ni2 > 0) {
           std::uint32_t dep;
           memcpy(&dep, &acc[3][ni2 * 2 - 1][3], sizeof(dep));
-          TELA_SCHED_BARRIER(br, dep);  // tela-amd: "+v" under HIP, where "r" is a scalar register
+          TELA_SCHED_BARRIER(br, dep);  // tela-rocm: "+v" under HIP, where "r" is a scalar register
         }
         const int bc = (lane >> 3) & 1;
         std::uint32_t b00, b10, b01, b11, c00, c10, c01, c11;
@@ -364,7 +365,7 @@ struct SmemSvd256 {
 };
 
 #if defined(TELA_HIP)
-// tela-amd: RDNA allows 64 KB per workgroup. cp.async is synchronous under HIP, so one stage costs no overlap, and
+// tela-rocm: RDNA allows 64 KB per workgroup. cp.async is synchronous under HIP, so one stage costs no overlap, and
 // the Plain/Gate epilogue stages 128 of the 256 rows per pass. Numerics are unchanged (same fp16 accumulation).
 constexpr int kStages256 = 1;
 constexpr int kEpiRows256 = 128;
@@ -757,15 +758,21 @@ void run_lora_down(const __nv_bfloat16* x_bf16, const Weight& w, int rows, __nv_
 template <EpilogueKind Epilogue>
 void launch_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
   if (x.rows == 0 || w.rows == 0) {
-    H3_CHECK(x.cols == w.cols, "int4 gemm: activations have " + std::to_string(x.cols) + " cols, weight has " +
+    TELA_CHECK(x.cols == w.cols, "int4 gemm: activations have " + std::to_string(x.cols) + " cols, weight has " +
                                    std::to_string(w.cols));
     return;
   }
   const int grp = validate_gemm_args<Epilogue>(x, w, "int4 gemm");
   auto run_bias = [&]<bool HasBias>() {
-    if (grp == 256) dispatch_gemm_256<Epilogue, HasBias>(x, w, y, gate, stream);
-    else if (grp == 128) dispatch_gemm_impl<Epilogue, 128, HasBias>(x, w, y, gate, stream);
-    else dispatch_gemm_impl<Epilogue, 64, HasBias>(x, w, y, gate, stream);
+    if (grp == 256) {
+      if (kernels::device_smem_per_block_optin() < int(kSmemBytes256))
+        dispatch_gemm_impl<Epilogue, 256, HasBias>(x, w, y, gate, stream);
+      else dispatch_gemm_256<Epilogue, HasBias>(x, w, y, gate, stream);
+    } else if (grp == 128) {
+      dispatch_gemm_impl<Epilogue, 128, HasBias>(x, w, y, gate, stream);
+    } else {
+      dispatch_gemm_impl<Epilogue, 64, HasBias>(x, w, y, gate, stream);
+    }
   };
   if constexpr (Epilogue != EpilogueKind::DualSwiGLU) {
     if (w.bias != nullptr) { run_bias.template operator()<true>(); return; }

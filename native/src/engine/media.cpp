@@ -2,6 +2,9 @@
 
 #include "core/os.h"
 #include "core/parse.h"
+#include "core/perf.h"
+#include "engine/inpaint.h"
+#include "models/common/fit.h"
 
 #include <algorithm>
 #include <array>
@@ -11,17 +14,19 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
-#include <future>
-#include <queue>
 #include <fstream>
+#include <future>
+#include <mutex>
+#include <queue>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 
-namespace h3::engine {
+namespace tela::engine {
 
 namespace {
 
@@ -29,6 +34,57 @@ namespace fs = std::filesystem;
 using Args = std::vector<std::string>;
 
 [[noreturn]] void fail(const std::string& what) { throw std::runtime_error("media: " + what); }
+
+const char* tool_env_var(std::string_view name) noexcept {
+  if (name == "ffmpeg") return "TELA_FFMPEG";
+  if (name == "ffprobe") return "TELA_FFPROBE";
+  return nullptr;
+}
+
+std::optional<std::string> probe_tool_dir(const fs::path& dir, std::string_view name) {
+  if (dir.empty()) return std::nullopt;
+  if constexpr (os::k_is_windows) {
+    if (const fs::path exe = dir / parse::path_from_utf8(std::string(name) + ".exe"); os::is_executable(exe))
+      return parse::utf8_from_path(exe);
+  }
+  if (const fs::path p = dir / parse::path_from_utf8(name); os::is_executable(p))
+    return parse::utf8_from_path(p);
+  return std::nullopt;
+}
+
+std::optional<std::string> resolve_tool(std::string_view name, bool throw_on_bad_override) {
+  if (name.empty()) return std::nullopt;
+  if (const char* env_name = tool_env_var(name)) {
+    if (const std::string from_env = os::env_var(env_name); !from_env.empty()) {
+      const fs::path p = parse::path_from_utf8(from_env);
+      if (os::is_executable(p)) return parse::utf8_from_path(p);
+      if (throw_on_bad_override)
+        fail(std::string(env_name) + " points to '" + from_env + "', which is not an executable file");
+      return std::nullopt;
+    }
+  }
+  const std::string path_env = os::env_var("PATH");
+  constexpr char k_sep = os::k_is_windows ? ';' : ':';
+  for (std::size_t pos = 0; !path_env.empty() && pos <= path_env.size();) {
+    const std::size_t cut = path_env.find(k_sep, pos);
+    std::string_view entry = std::string_view(path_env).substr(pos, cut == std::string::npos ? std::string::npos : cut - pos);
+    if constexpr (os::k_is_windows) {
+      if (entry.size() >= 2 && entry.front() == '"' && entry.back() == '"') entry = entry.substr(1, entry.size() - 2);
+    }
+    if (!entry.empty()) {
+      if (auto hit = probe_tool_dir(parse::path_from_utf8(entry), name)) return hit;
+    }
+    if (cut == std::string::npos) break;
+    pos = cut + 1;
+  }
+  if (auto hit = probe_tool_dir(os::executable_dir(), name)) return hit;
+  if constexpr (!os::k_is_windows) {
+    if (const fs::path home = os::home_dir(); !home.empty()) {
+      if (auto hit = probe_tool_dir(home / ".local" / "bin", name)) return hit;
+    }
+  }
+  return std::nullopt;
+}
 
 std::vector<std::uint8_t> capture(const Args& args) {
   os::Process process(args, false, true);
@@ -39,7 +95,7 @@ std::vector<std::uint8_t> capture(const Args& args) {
 }
 
 Args ffmpeg(const fs::path& input, const Args& output_options) {
-  Args args = {"ffmpeg", "-v", "error", "-nostdin", "-i", input.string()};
+  Args args = {require_media_tool("ffmpeg", "reading " + parse::utf8_from_path(input)), "-v", "error", "-nostdin", "-i", input.string()};
   args.insert(args.end(), output_options.begin(), output_options.end());
   args.push_back("-");
   return args;
@@ -47,14 +103,14 @@ Args ffmpeg(const fs::path& input, const Args& output_options) {
 
 std::pair<int, int> probe_size(const fs::path& file) {
   if (!fs::exists(file)) fail("no such file " + file.string());
-  const auto text = capture({"ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", file.string()});
+  const auto text = capture({require_media_tool("ffprobe", "probing " + parse::utf8_from_path(file)), "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", file.string()});
   int w = 0, h = 0;
   if (std::sscanf(std::string(text.begin(), text.end()).c_str(), "%d,%d", &w, &h) != 2 || w <= 0 || h <= 0) fail(file.string() + " has no video or picture stream");
   return {w, h};
 }
 
 std::string probe(const fs::path& file, const char* stream, const char* entry) {
-  const auto text = capture({"ffprobe", "-v", "error", "-select_streams", stream, "-show_entries", std::string("stream=") + entry, "-of", "csv=p=0", file.string()});
+  const auto text = capture({require_media_tool("ffprobe", "probing " + parse::utf8_from_path(file)), "-v", "error", "-select_streams", stream, "-show_entries", std::string("stream=") + entry, "-of", "csv=p=0", file.string()});
   return std::string(text.begin(), text.end());
 }
 
@@ -103,16 +159,9 @@ std::vector<std::uint8_t> read_rgb(const fs::path& file, int width, int height, 
   return rgb;
 }
 
-struct ClipProbe {
-  int width = 0, height = 0;
-  double fps = 0;
-  bool has_audio = false;
-  int audio_rate = 0;
-};
-
-ClipProbe probe_clip(const fs::path& file) {
+ClipProbe probe_clip_stream(const fs::path& file) {
   if (!fs::exists(file)) fail("no such file " + file.string());
-  const auto raw = capture({"ffprobe", "-v", "error", "-show_entries",
+  const auto raw = capture({require_media_tool("ffprobe", "probing " + parse::utf8_from_path(file)), "-v", "error", "-show_entries",
                             "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,sample_rate", "-of",
                             "default=noprint_wrappers=1", file.string()});
   ClipProbe p;
@@ -457,7 +506,12 @@ void push_be32(std::vector<std::uint8_t>& out, std::uint32_t v) {
   out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
 }
 
-void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::path& path) {
+std::uint32_t read_be32(const std::uint8_t* p) noexcept {
+  return (std::uint32_t(p[0]) << 24) | (std::uint32_t(p[1]) << 16) | (std::uint32_t(p[2]) << 8) | std::uint32_t(p[3]);
+}
+
+void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::path& path,
+                    std::string_view png_text_json = {}) {
   const std::size_t raw_bytes = std::size_t(height) * (1 + std::size_t(width) * 3);
   const int hw = std::max(1, int(std::thread::hardware_concurrency()));
   const int stripes = raw_bytes >= (std::size_t(256) << 10) ? std::min({hw, 8, height}) : 1;
@@ -483,9 +537,12 @@ void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::pa
     adler = adler32_combine(adler, p.adler, p.raw_bytes);
   }
   if (idat_bytes > 0x7FFFFFFFu) fail("PNG exceeds 2 GiB IDAT chunk limit");
+  if (!png_text_json.empty() && 5 + png_text_json.size() > 0x7FFFFFFFu)
+    fail("PNG tEXt metadata exceeds 2 GiB chunk limit");
+  const std::size_t text_chunk_bytes = png_text_json.empty() ? 0 : (12 + 5 + png_text_json.size());
 
   std::vector<std::uint8_t> png;
-  png.reserve(8 + 25 + 12 + idat_bytes + 12);
+  png.reserve(8 + 25 + text_chunk_bytes + 12 + idat_bytes + 12);
   static constexpr std::uint8_t k_sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
   png.insert(png.end(), k_sig, k_sig + 8);
 
@@ -501,6 +558,14 @@ void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::pa
   push_be32(png, 13u);
   png.insert(png.end(), ihdr, ihdr + 17);
   push_be32(png, crc32_update(0, ihdr, 17));
+
+  if (!png_text_json.empty()) {
+    push_be32(png, static_cast<std::uint32_t>(5 + png_text_json.size()));
+    const std::size_t text_type_pos = png.size();
+    png.insert(png.end(), {'t', 'E', 'X', 't', 't', 'e', 'l', 'a', 0});
+    for (char ch : png_text_json) png.push_back(static_cast<std::uint8_t>(ch));
+    push_be32(png, crc32_update(0, png.data() + text_type_pos, png.size() - text_type_pos));
+  }
 
   push_be32(png, static_cast<std::uint32_t>(idat_bytes));
   const std::size_t idat_type_pos = png.size();
@@ -519,6 +584,88 @@ void write_png_fast(const std::uint8_t* rgb, int width, int height, const fs::pa
   if (!ok || !closed) fail("cannot write " + path.string());
 }
 
+constexpr std::array<std::string_view, 10> k_x264_presets = {
+    "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow", "placebo"};
+constexpr std::array<std::string_view, 7> k_nvenc_presets = {"p1", "p2", "p3", "p4", "p5", "p6", "p7"};
+
+template <std::size_t N>
+bool contains_sv(const std::array<std::string_view, N>& table, std::string_view value) noexcept {
+  return std::find(table.begin(), table.end(), value) != table.end();
+}
+
+std::string map_preset_for_codec(std::string_view preset, std::string_view resolved_codec) {
+  if (resolved_codec == "h264_nvenc") {
+    if (preset.empty()) return "p4";
+    if (contains_sv(k_nvenc_presets, preset)) return std::string(preset);
+    if (preset == "ultrafast" || preset == "superfast") return "p1";
+    if (preset == "veryfast") return "p2";
+    if (preset == "faster" || preset == "fast") return "p3";
+    if (preset == "medium") return "p4";
+    if (preset == "slow") return "p5";
+    if (preset == "slower") return "p6";
+    return "p7";
+  }
+  if (preset.empty()) return {};
+  if (contains_sv(k_x264_presets, preset)) return std::string(preset);
+  if (preset == "p1") return "ultrafast";
+  if (preset == "p2") return "veryfast";
+  if (preset == "p3") return "fast";
+  if (preset == "p4") return "medium";
+  if (preset == "p5") return "slow";
+  if (preset == "p6") return "slower";
+  return "veryslow";
+}
+
+bool ffmpeg_has_encoder(const std::string& ffmpeg_bin, std::string_view encoder) {
+  static std::mutex mu;
+  static std::unordered_map<std::string, bool> cache;
+  const std::string key = ffmpeg_bin + "|" + std::string(encoder);
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    if (auto it = cache.find(key); it != cache.end()) return it->second;
+  }
+  bool found = false;
+  try {
+    os::Process proc({ffmpeg_bin, "-hide_banner", "-v", "error", "-encoders"}, false, true);
+    const std::vector<std::uint8_t> raw = proc.read_all();
+    const int rc = proc.finish();
+    if (rc == 0) {
+      std::istringstream in(std::string(raw.begin(), raw.end()));
+      std::string line;
+      while (std::getline(in, line)) {
+        std::istringstream ls(line);
+        std::string flags, name;
+        if ((ls >> flags >> name) && name == encoder) { found = true; break; }
+      }
+    }
+  } catch (...) {
+    found = false;
+  }
+  std::lock_guard<std::mutex> lk(mu);
+  cache[key] = found;
+  return found;
+}
+
+void append_video_codec_args(Args& args, const VideoEncodeOptions& encode, std::string_view resolved_codec) {
+  const std::string color_vf =
+      "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=" + encode.pix_fmt +
+      ",setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv";
+  const std::string preset = map_preset_for_codec(encode.preset, resolved_codec);
+  args.insert(args.end(), {"-vf", color_vf});
+  if (resolved_codec == "h264_nvenc") {
+    args.insert(args.end(), {"-c:v", "h264_nvenc", "-preset", preset});
+    if (encode.crf == 0) args.insert(args.end(), {"-tune", "lossless", "-rc", "constqp", "-qp", "0"});
+    else args.insert(args.end(), {"-rc", "vbr", "-cq", std::to_string(encode.crf), "-b:v", "0"});
+    if (encode.pix_fmt == "yuv444p") args.insert(args.end(), {"-profile:v", "high444p"});
+  } else {
+    args.insert(args.end(), {"-c:v", "libx264"});
+    if (!preset.empty()) args.insert(args.end(), {"-preset", preset});
+    args.insert(args.end(), {"-crf", std::to_string(encode.crf)});
+  }
+  args.insert(args.end(), {"-pix_fmt", encode.pix_fmt, "-colorspace", "bt709", "-color_primaries", "bt709",
+                           "-color_trc", "bt709", "-color_range", "tv", "-movflags", "+faststart"});
+}
+
 }
 
 void check_file(const fs::path& file, const char* what) {
@@ -526,35 +673,43 @@ void check_file(const fs::path& file, const char* what) {
 }
 
 Clip read_clip(const fs::path& video, int max_frames, double target_fps) {
-  if (!std::isfinite(target_fps) || target_fps <= 0.0) fail("target_fps must be positive and finite");
-  const ClipProbe info = probe_clip(video);
+  if (!std::isfinite(target_fps) || target_fps < 0.0) fail("target_fps must be finite and non-negative");
+  const ClipProbe info = probe_clip_stream(video);
+  const bool keep_native_fps = (target_fps == 0.0);
+  const double eff_fps = keep_native_fps ? info.fps : target_fps;
   Clip clip;
   clip.width = info.width;
   clip.height = info.height;
-  clip.fps = target_fps;
+  clip.fps = eff_fps;
 
   std::future<std::vector<float>> audio_fut;
   if (info.has_audio) {
     audio_fut = std::async(std::launch::async, [&] { return read_stereo_pcm(video); });
   }
-  const int src_limit = max_frames > 0 ? int(std::ceil(max_frames * info.fps / target_fps)) + 2 : 0;
+  const int src_limit =
+      max_frames > 0 ? (keep_native_fps ? max_frames : int(std::ceil(max_frames * info.fps / eff_fps)) + 2) : 0;
   int source_frames = 0;
   std::vector<std::uint8_t> source = read_rgb(video, clip.width, clip.height, &source_frames, src_limit);
-  std::vector<int> picked = pick_frames(source_frames, info.fps, target_fps);
-  if (max_frames > 0 && int(picked.size()) > max_frames) picked.resize(static_cast<std::size_t>(max_frames));
-  bool is_identity = int(picked.size()) == source_frames;
-  for (int k = 0; is_identity && k < source_frames; ++k)
-    if (picked[k] != k) is_identity = false;
-  if (is_identity) {
+  if (keep_native_fps) {
     clip.frames = std::move(source);
     clip.count = source_frames;
   } else {
-    const std::size_t frame_bytes = std::size_t(clip.width) * clip.height * 3;
-    clip.frames.reserve(picked.size() * frame_bytes);
-    for (const int i : picked) {
-      clip.frames.insert(clip.frames.end(), source.begin() + std::size_t(i) * frame_bytes,
-                         source.begin() + std::size_t(i + 1) * frame_bytes);
-      ++clip.count;
+    std::vector<int> picked = pick_frames(source_frames, info.fps, eff_fps);
+    if (max_frames > 0 && int(picked.size()) > max_frames) picked.resize(static_cast<std::size_t>(max_frames));
+    bool is_identity = int(picked.size()) == source_frames;
+    for (int k = 0; is_identity && k < source_frames; ++k)
+      if (picked[k] != k) is_identity = false;
+    if (is_identity) {
+      clip.frames = std::move(source);
+      clip.count = source_frames;
+    } else {
+      const std::size_t frame_bytes = std::size_t(clip.width) * clip.height * 3;
+      clip.frames.reserve(picked.size() * frame_bytes);
+      for (const int i : picked) {
+        clip.frames.insert(clip.frames.end(), source.begin() + std::size_t(i) * frame_bytes,
+                           source.begin() + std::size_t(i + 1) * frame_bytes);
+        ++clip.count;
+      }
     }
   }
   if (info.has_audio) {
@@ -588,6 +743,16 @@ void validate_video_encode(const VideoEncodeOptions& opt) {
     fail("crf must be in 0..51 (0 = lossless), got " + std::to_string(opt.crf));
   if (opt.pix_fmt != "yuv420p" && opt.pix_fmt != "yuv444p")
     fail("pix-fmt must be yuv420p or yuv444p, got '" + opt.pix_fmt + "'");
+  if (opt.codec != "libx264" && opt.codec != "h264_nvenc" && opt.codec != "auto")
+    fail("video-codec must be libx264, h264_nvenc, or auto, got '" + opt.codec + "'");
+  if (!opt.preset.empty()) {
+    const bool valid =
+        opt.codec == "libx264" ? contains_sv(k_x264_presets, opt.preset)
+        : opt.codec == "h264_nvenc" ? contains_sv(k_nvenc_presets, opt.preset)
+                                    : (contains_sv(k_x264_presets, opt.preset) || contains_sv(k_nvenc_presets, opt.preset));
+    if (!valid)
+      fail("video-preset '" + opt.preset + "' is not valid for video-codec '" + opt.codec + "'");
+  }
 }
 
 int default_video_crf() {
@@ -600,7 +765,20 @@ int default_video_crf() {
   return crf;
 }
 
-void write_clip(const h3_outputs& out, const fs::path& mp4, const VideoEncodeOptions& encode, double fps) {
+std::string default_video_codec() {
+  const std::string env = parse::ascii_lower(os::env_var("TELA_VIDEO_CODEC"));
+  if (env.empty()) return std::string(k_default_video_codec);
+  if (env != "libx264" && env != "h264_nvenc" && env != "auto")
+    fail("TELA_VIDEO_CODEC must be libx264, h264_nvenc, or auto, got '" + env + "'");
+  return env;
+}
+
+std::string default_video_preset() {
+  return parse::ascii_lower(os::env_var("TELA_VIDEO_PRESET"));
+}
+
+void write_clip(const tela_outputs& out, const fs::path& mp4, const VideoEncodeOptions& encode, double fps,
+                std::string_view metadata_comment) {
   validate_video_encode(encode);
   if (!std::isfinite(fps) || fps <= 0.0) fail("fps must be positive and finite");
   if (out.frame_count <= 0 || out.width % 2 || out.height % 2) fail("the frames must be a positive, even size to encode as h264");
@@ -608,9 +786,12 @@ void write_clip(const h3_outputs& out, const fs::path& mp4, const VideoEncodeOpt
   const std::string fps_str = (std::abs(fps - std::round(fps)) < 1e-6)
                                   ? std::to_string(static_cast<long long>(std::llround(fps)))
                                   : std::format("{:.6g}", fps);
-  const fs::path sound = fs::path(mp4).concat(".f32");
+  fs::path sound = mp4;
+  sound.concat(".f32");
   const bool is_sound = out.audio_samples > 0;
-  Args args = {"ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", std::to_string(out.width) + "x" + std::to_string(out.height), "-r", fps_str, "-i", "-"};
+  const std::string ffmpeg_bin = require_media_tool("ffmpeg", "encoding " + parse::utf8_from_path(mp4));
+  Args base_args = {ffmpeg_bin, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
+                    std::to_string(out.width) + "x" + std::to_string(out.height), "-r", fps_str, "-i", "-"};
   if (is_sound) {
     const std::size_t audio_bytes = std::size_t(out.audio_samples) * 2 * sizeof(float);
     std::FILE* file = os::open_file_write(sound);
@@ -620,12 +801,37 @@ void write_clip(const h3_outputs& out, const fs::path& mp4, const VideoEncodeOpt
       fs::remove(sound);
       fail("cannot write " + sound.string());
     }
-    args.insert(args.end(), {"-f", "f32le", "-ar", std::to_string(out.audio_rate), "-ac", "2", "-i", sound.string(), "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k"});
+    base_args.insert(base_args.end(), {"-f", "f32le", "-ar", std::to_string(out.audio_rate), "-ac", "2", "-i",
+                                       sound.string(), "-map", "0:v", "-map", "1:a", "-c:a", "aac", "-b:a", "192k"});
   }
-  args.insert(args.end(), {"-c:v", "libx264", "-crf", std::to_string(encode.crf), "-pix_fmt", encode.pix_fmt, "-movflags", "+faststart", mp4.string()});
+  const std::size_t raw_bytes = std::size_t(out.frame_count) * out.width * out.height * 3;
+  auto run_with = [&](std::string_view resolved_codec) {
+    Args args = base_args;
+    append_video_codec_args(args, encode, resolved_codec);
+    if (!metadata_comment.empty()) args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata_comment)});
+    args.push_back(mp4.string());
+    return os::run_subprocess_stdin(args, out.frames, raw_bytes);
+  };
 
   try {
-    const int rc = os::run_subprocess_stdin(args, out.frames, std::size_t(out.frame_count) * out.width * out.height * 3);
+    int rc = 0;
+    if (encode.codec == "auto") {
+      if (ffmpeg_has_encoder(ffmpeg_bin, "h264_nvenc")) {
+        try {
+          rc = run_with("h264_nvenc");
+        } catch (const std::exception&) {
+          rc = -1;
+        }
+        if (rc != 0) {
+          perf::state().note("nvenc_fallback", "h264_nvenc_failed");
+          rc = run_with("libx264");
+        }
+      } else {
+        rc = run_with("libx264");
+      }
+    } else {
+      rc = run_with(encode.codec);
+    }
     if (rc != 0) fail("ffmpeg failed (status " + std::to_string(rc) + ")");
   } catch (...) {
     if (is_sound) fs::remove(sound);
@@ -634,35 +840,106 @@ void write_clip(const h3_outputs& out, const fs::path& mp4, const VideoEncodeOpt
   if (is_sound) fs::remove(sound);
 }
 
-void write_image(const h3_outputs& out, const fs::path& image) {
+void remux_video_with_audio(const fs::path& src_video, const float* pcm, int samples, int rate,
+                            const fs::path& out_path, std::string_view metadata_comment) {
+  if (!pcm || samples <= 0 || rate <= 0) fail("remux_video_with_audio: missing stereo audio PCM");
+  if (!out_path.parent_path().empty()) fs::create_directories(out_path.parent_path());
+
+  const std::string ext = parse::ascii_lower(parse::utf8_from_path(out_path.extension()));
+  const bool audio_only =
+      (ext == ".wav" || ext == ".flac" || ext == ".mp3" || ext == ".aac" || ext == ".m4a" || ext == ".ogg");
+  if (!audio_only) check_file(src_video, "dub source video");
+
+  const std::string tag = ".tmp." + std::to_string(os::process_id());
+  fs::path sound = out_path;
+  sound.concat(tag + ".f32");
+  fs::path tmp_out = out_path.parent_path() / (out_path.stem().native() + parse::path_from_utf8(tag).native() +
+                                               out_path.extension().native());
+
+  struct TempCleanup {
+    fs::path p;
+    bool active = true;
+    ~TempCleanup() {
+      if (!active) return;
+      std::error_code ec;
+      fs::remove(p, ec);
+    }
+  };
+  TempCleanup clean_sound{sound, true};
+  TempCleanup clean_out{tmp_out, true};
+
+  const std::size_t audio_bytes = std::size_t(samples) * 2 * sizeof(float);
+  std::FILE* file = os::open_file_write(sound);
+  const bool ok = file != nullptr && std::fwrite(pcm, 1, audio_bytes, file) == audio_bytes;
+  const bool closed = file == nullptr || std::fclose(file) == 0;
+  if (!ok || !closed) fail("cannot write " + parse::utf8_from_path(sound));
+
+  const std::string ffmpeg = require_media_tool("ffmpeg", "remuxing " + parse::utf8_from_path(out_path));
+  Args args;
+  if (audio_only) {
+    args = {ffmpeg, "-nostdin", "-v", "error", "-y", "-f", "f32le", "-ar", std::to_string(rate), "-ac", "2", "-i",
+            parse::utf8_from_path(sound), parse::utf8_from_path(tmp_out)};
+  } else {
+    const bool is_webm = (ext == ".webm");
+    args = {ffmpeg, "-nostdin", "-v", "error", "-y", "-i", parse::utf8_from_path(src_video), "-f", "f32le", "-ar",
+            std::to_string(rate), "-ac", "2", "-i", parse::utf8_from_path(sound), "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-c:a", is_webm ? "libopus" : "aac", "-b:a", "192k"};
+    if (ext == ".mp4" || ext == ".mov" || ext == ".m4v") args.insert(args.end(), {"-movflags", "+faststart"});
+    if (!metadata_comment.empty()) args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata_comment)});
+    else args.insert(args.end(), {"-metadata", "comment="});
+    args.push_back(parse::utf8_from_path(tmp_out));
+  }
+
+  os::Process proc(args, false, true, true);
+  const std::vector<std::uint8_t> raw = proc.read_all();
+  const int rc = proc.finish();
+  if (rc != 0) {
+    const std::string err = std::string(parse::trim(std::string_view(reinterpret_cast<const char*>(raw.data()),
+                                                                     raw.size())));
+    fail("ffmpeg remux failed (status " + std::to_string(rc) + ")" + (err.empty() ? "" : (": " + err)));
+  }
+  os::atomic_replace(tmp_out, out_path);
+  clean_out.active = false;
+}
+
+void write_image(const tela_outputs& out, const fs::path& image, std::string_view metadata_json, int compression) {
   if (!out.frames || out.frame_count < 1 || out.width <= 0 || out.height <= 0)
     fail("no image frame to write");
   const std::string ext = parse::ascii_lower(image.extension().string());
   if (ext == ".png") {
-    write_png_fast(out.frames, out.width, out.height, image);
+    write_png_fast(out.frames, out.width, out.height, image, metadata_json);
     return;
   }
-  Args args = {"ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+  if (ext != ".jpg" && ext != ".jpeg" && ext != ".webp")
+    fail("unsupported image extension '" + ext + "' (wanted .png, .jpg, .jpeg, or .webp)");
+  Args args = {require_media_tool("ffmpeg", "encoding " + parse::utf8_from_path(image)), "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
                "-s", std::to_string(out.width) + "x" + std::to_string(out.height),
                "-i", "-", "-frames:v", "1"};
   if (ext == ".jpg" || ext == ".jpeg") {
-    args.insert(args.end(), {"-q:v", "2"});
-  } else if (ext == ".webp") {
-    args.insert(args.end(), {"-c:v", "libwebp", "-quality", "95"});
+    const int qv = compression >= 0
+                       ? std::clamp(2 + static_cast<int>(std::lround(double(100 - std::clamp(compression, 0, 100)) * 29.0 / 100.0)),
+                                    2, 31)
+                       : 2;
+    args.insert(args.end(), {"-q:v", std::to_string(qv)});
   } else {
-    fail("unsupported image extension '" + ext + "' (wanted .png, .jpg, .jpeg, or .webp)");
+    const int webp_q = compression >= 0 ? std::clamp(compression, 0, 100) : 95;
+    args.insert(args.end(), {"-c:v", "libwebp", "-quality", std::to_string(webp_q)});
   }
+  if (!metadata_json.empty()) args.insert(args.end(), {"-metadata", "comment=" + std::string(metadata_json)});
   args.push_back(image.string());
 
   const int rc = os::run_subprocess_stdin(args, out.frames, std::size_t(out.width) * out.height * 3);
   if (rc != 0) fail("ffmpeg failed (status " + std::to_string(rc) + ")");
 }
 
-void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const VideoEncodeOptions& encode) {
+void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const VideoEncodeOptions& encode,
+                  std::string_view metadata_comment) {
   validate_video_encode(encode);
   if (inputs.empty()) fail("concat_clips: no input clips");
+  const std::string ffmpeg_bin = require_media_tool("ffmpeg", "concatenating " + parse::utf8_from_path(mp4));
   if (!mp4.parent_path().empty()) fs::create_directories(mp4.parent_path());
-  const fs::path list_file = fs::path(mp4).concat(".concat.txt");
+  fs::path list_file = mp4;
+  list_file.concat(".concat.txt");
   std::string body;
   for (const fs::path& p : inputs) {
     const std::string abs = fs::absolute(p).string();
@@ -678,8 +955,10 @@ void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const V
     fs::remove(list_file, ec);
     fail("cannot write " + list_file.string());
   }
-  const Args copy_args = {"ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", list_file.string(),
-                          "-c", "copy", "-movflags", "+faststart", mp4.string()};
+  Args copy_args = {ffmpeg_bin, "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", list_file.string(),
+                    "-c", "copy", "-movflags", "+faststart"};
+  if (!metadata_comment.empty()) copy_args.insert(copy_args.end(), {"-metadata", "comment=" + std::string(metadata_comment)});
+  copy_args.push_back(mp4.string());
   int rc = 1;
   try {
     os::Process proc(copy_args, false, true);
@@ -693,6 +972,51 @@ void concat_clips(std::span<const fs::path> inputs, const fs::path& mp4, const V
   std::error_code ec;
   fs::remove(list_file, ec);
   if (rc != 0) fail("ffmpeg concat failed (status " + std::to_string(rc) + ")");
+}
+
+std::optional<std::string> read_png_metadata(const fs::path& png) {
+  constexpr std::uint32_t k_max_text_bytes = 4u << 20;
+  std::ifstream in(png, std::ios::binary);
+  if (!in) fail("cannot read " + parse::utf8_from_path(png));
+  std::uint8_t sig[8]{};
+  in.read(reinterpret_cast<char*>(sig), sizeof(sig));
+  if (in.gcount() != 8 || std::memcmp(sig, "\x89PNG\r\n\x1A\n", 8) != 0)
+    fail(parse::utf8_from_path(png) + " is not a valid PNG");
+  while (true) {
+    std::uint8_t hdr[8]{};
+    in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (in.gcount() == 0 && in.eof()) break;
+    if (in.gcount() != 8) fail("truncated PNG chunk header in " + parse::utf8_from_path(png));
+    const std::uint32_t len = read_be32(hdr);
+    if (len > 0x7FFFFFFFu) fail("invalid PNG chunk length in " + parse::utf8_from_path(png));
+    if (std::memcmp(hdr + 4, "tEXt", 4) == 0) {
+      if (len > k_max_text_bytes) fail("PNG tEXt metadata exceeds 4 MiB limit in " + parse::utf8_from_path(png));
+      std::vector<std::uint8_t> body(std::size_t(len) + 4);
+      in.read(reinterpret_cast<char*>(body.data()), static_cast<std::streamsize>(body.size()));
+      if (static_cast<std::size_t>(in.gcount()) != body.size())
+        fail("truncated PNG tEXt chunk in " + parse::utf8_from_path(png));
+      const std::uint32_t want_crc = read_be32(body.data() + len);
+      const std::uint32_t got_crc = crc32_update(crc32_update(0, hdr + 4, 4), body.data(), len);
+      if (got_crc != want_crc) fail("corrupt PNG tEXt CRC32 in " + parse::utf8_from_path(png));
+      if (len >= 5 && std::memcmp(body.data(), "tela\0", 5) == 0)
+        return std::string(body.begin() + 5, body.begin() + len);
+      continue;
+    }
+    if (std::memcmp(hdr + 4, "IEND", 4) == 0) break;
+    in.seekg(static_cast<std::streamoff>(len) + 4, std::ios::cur);
+    if (!in) fail("truncated PNG chunk in " + parse::utf8_from_path(png));
+  }
+  return std::nullopt;
+}
+
+std::optional<std::string> read_media_comment(const fs::path& file) {
+  if (!fs::exists(file)) fail("no such file " + parse::utf8_from_path(file));
+  const std::vector<std::uint8_t> raw =
+      capture({require_media_tool("ffprobe", "reading metadata from " + parse::utf8_from_path(file)), "-v", "error",
+               "-show_entries", "format_tags=comment", "-of", "default=nw=1:nk=1", file.string()});
+  std::string text(raw.begin(), raw.end());
+  while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();
+  return text.empty() ? std::nullopt : std::optional<std::string>(std::move(text));
 }
 
 bool convert_openai_rgba_mask(const fs::path& src, const fs::path& dst) {
@@ -738,5 +1062,49 @@ bool convert_openai_rgba_mask(const fs::path& src, const fs::path& dst) {
   write_png_fast(rgb.data(), w, h, dst);
   return true;
 }
+
+ControlFrames fit_control_frames(const std::uint8_t* src_rgb, int src_frames, int src_w, int src_h,
+                                 int target_frames, int target_w, int target_h) {
+  if (!src_rgb || src_frames <= 0 || src_w <= 0 || src_h <= 0 || target_frames <= 0 || target_w <= 0 || target_h <= 0)
+    throw std::invalid_argument("controlnet: invalid control frame dimensions");
+  const int used = std::min(src_frames, target_frames);
+  std::vector<std::uint8_t> rgb = vae::fit_cover(src_rgb, used, src_w, src_h, target_w, target_h);
+  const int held_last = std::max(0, target_frames - src_frames);
+  if (held_last > 0) {
+    const std::size_t frame_bytes = std::size_t(target_w) * std::size_t(target_h) * 3;
+    rgb.resize(frame_bytes * std::size_t(target_frames));
+    const std::uint8_t* last = rgb.data() + frame_bytes * std::size_t(used - 1);
+    for (int f = used; f < target_frames; ++f)
+      std::memcpy(rgb.data() + frame_bytes * std::size_t(f), last, frame_bytes);
+  }
+  return {std::move(rgb), src_w, src_h, src_frames, target_w, target_h, target_frames, held_last};
+}
+
+ControlFrames load_control_frames(const std::filesystem::path& path, int target_frames, int target_w, int target_h,
+                                  double target_fps) {
+  check_file(path, "control");
+  if (inpaint::is_image_path(path)) {
+    const Picture pic = read_picture(path);
+    return fit_control_frames(pic.rgb.data(), 1, pic.width, pic.height, target_frames, target_w, target_h);
+  }
+  const Clip clip = read_clip(path, target_frames, target_fps);
+  if (clip.count <= 0) throw std::runtime_error("controlnet: " + parse::utf8_from_path(path) + " has no frames");
+  return fit_control_frames(clip.frames.data(), clip.count, clip.width, clip.height, target_frames, target_w, target_h);
+}
+
+std::optional<std::string> find_media_tool(std::string_view name) {
+  return resolve_tool(name, false);
+}
+
+std::string require_media_tool(std::string_view name, std::string_view purpose) {
+  if (auto resolved = resolve_tool(name, true)) return std::move(*resolved);
+  const char* const env_name = tool_env_var(name);
+  std::string hint = "install it on PATH, next to the tela binary";
+  if constexpr (!os::k_is_windows) hint += ", or in ~/.local/bin";
+  if (env_name != nullptr) hint += std::string(", or set ") + env_name;
+  fail(std::string(name) + " was not found (needed for " + std::string(purpose) + "): " + hint);
+}
+
+ClipProbe probe_clip(const fs::path& file) { return probe_clip_stream(file); }
 
 }

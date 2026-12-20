@@ -9,13 +9,13 @@
 #include <thread>
 #include <vector>
 
-using namespace h3;
-using namespace h3::cli::studio;
+using namespace tela;
+using namespace tela::cli::studio;
 
 namespace {
 
-h3_progress_event event_of(h3_stage stage) {
-  h3_progress_event ev;
+tela_progress_event event_of(tela_stage stage) {
+  tela_progress_event ev;
   std::memset(&ev, 0, sizeof(ev));
   ev.stage = stage;
   ev.encode_ms = ev.dit_ms = ev.decode_ms = -1.0;
@@ -29,8 +29,8 @@ std::vector<float> latent_of(int t, int h, int w) {
   return z;
 }
 
-h3_progress_event x0_of(const std::vector<float>& z, int t, int h, int w, int step) {
-  h3_progress_event ev = event_of(H3_STAGE_STEP_X0);
+tela_progress_event x0_of(const std::vector<float>& z, int t, int h, int w, int step) {
+  tela_progress_event ev = event_of(TELA_STAGE_STEP_X0);
   ev.denoised = z.data();
   ev.is_device = 0;
   ev.video_t = t, ev.video_h = h, ev.video_w = w;
@@ -92,7 +92,7 @@ void test_latest_only() {
 void test_decode_done_replaces_frame() {
   Hub hub;
   const std::vector<std::uint8_t> rgb(std::size_t(512) * 256 * 3, 90);
-  h3_progress_event ev = event_of(H3_STAGE_DECODE_DONE);
+  tela_progress_event ev = event_of(TELA_STAGE_DECODE_DONE);
   ev.decoded_rgb = rgb.data(), ev.decoded_w = 512, ev.decoded_h = 256;
   hub.observe(ev);
   const Frame f = hub.frame();
@@ -106,30 +106,30 @@ void test_phases() {
   hub.begin("clip.mp4");
   check::require(hub.state(0, 0, 0)["phase"] == "starting", "begin -> starting, not waiting: no agent holds the lock");
   check::require(hub.state(0, 0, 0)["output"] == "clip.mp4", "output name kept");
-  hub.observe(event_of(H3_STAGE_ENCODE_START));
+  hub.observe(event_of(TELA_STAGE_ENCODE_START));
   check::require(hub.state(0, 0, 0)["phase"] == "encoding", "ENCODE_START -> encoding");
-  hub.observe(event_of(H3_STAGE_SAMPLE_START));
+  hub.observe(event_of(TELA_STAGE_SAMPLE_START));
   check::require(hub.state(0, 0, 0)["phase"] == "sampling", "SAMPLE_START -> sampling");
-  hub.observe(event_of(H3_STAGE_DECODE_START));
+  hub.observe(event_of(TELA_STAGE_DECODE_START));
   check::require(hub.state(0, 0, 0)["phase"] == "decoding", "DECODE_START -> decoding");
   hub.finish("out/clip.mp4");
   check::require(hub.state(0, 0, 0)["phase"] == "done", "finish -> done");
 
   Hub agent;  // an agent render: no begin(), so only engine events move the phase
-  agent.observe(event_of(H3_STAGE_SAMPLE_START));
-  agent.observe(event_of(H3_STAGE_DECODE_START));
-  agent.observe(event_of(H3_STAGE_DONE));
+  agent.observe(event_of(TELA_STAGE_SAMPLE_START));
+  agent.observe(event_of(TELA_STAGE_DECODE_START));
+  agent.observe(event_of(TELA_STAGE_DONE));
   check::require(agent.state(0, 0, 0)["phase"] == "done", "agent render: DONE -> done");
 
   Hub studio;  // a studio render is done only once finish() has the file and sidecar on disk
   studio.begin("s.mp4");
-  studio.observe(event_of(H3_STAGE_DECODE_START));
-  studio.observe(event_of(H3_STAGE_DONE));
+  studio.observe(event_of(TELA_STAGE_DECODE_START));
+  studio.observe(event_of(TELA_STAGE_DONE));
   check::require(studio.state(0, 0, 0)["phase"] == "decoding", "studio render: DONE waits for finish()");
   studio.finish("out/s.mp4");
   check::require(studio.state(0, 0, 0)["phase"] == "done", "studio render: finish -> done");
-  studio.observe(event_of(H3_STAGE_SAMPLE_START));
-  studio.observe(event_of(H3_STAGE_DONE));
+  studio.observe(event_of(TELA_STAGE_SAMPLE_START));
+  studio.observe(event_of(TELA_STAGE_DONE));
   check::require(studio.state(0, 0, 0)["phase"] == "done", "a later agent render: DONE -> done");
 
   Hub bad;
@@ -148,7 +148,7 @@ void test_turns() {
       const Turn turn(engine, &hub, true);
       const auto s = hub.state(0, 0, 0);
       check::require(s["phase"] == "starting" && s["owner"] == "studio", "uncontended studio render: starting, owned by studio");
-      hub.observe(event_of(H3_STAGE_ENCODE_START));
+      hub.observe(event_of(TELA_STAGE_ENCODE_START));
       check::require(hub.state(0, 0, 0)["phase"] == "encoding", "uncontended studio render: its own encoding");
     }
     check::require(hub.state(0, 0, 0)["owner"] == "", "the lock is free after the turn");
@@ -161,17 +161,17 @@ void test_turns() {
       const Turn turn(engine, &hub, false);
       is_agent_in = true;
       while (!is_agent_go) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      h3_progress_event sample = event_of(H3_STAGE_SAMPLE_START);
+      tela_progress_event sample = event_of(TELA_STAGE_SAMPLE_START);
       sample.step = 2, sample.steps = 6;
-      hub.observe(event_of(H3_STAGE_ENCODE_START));
+      hub.observe(event_of(TELA_STAGE_ENCODE_START));
       hub.observe(sample);
-      hub.observe(event_of(H3_STAGE_DONE));
+      hub.observe(event_of(TELA_STAGE_DONE));
     });
     while (!is_agent_in) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     hub.begin("b.mp4");
     std::thread studio([&] {
       const Turn turn(engine, &hub, true);
-      hub.observe(event_of(H3_STAGE_ENCODE_START));
+      hub.observe(event_of(TELA_STAGE_ENCODE_START));
     });
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (hub.state(0, 0, 0)["phase"] != "waiting" && std::chrono::steady_clock::now() < deadline)
@@ -189,13 +189,13 @@ void test_turns() {
     hub.begin("c.mp4");
     hub.wait();
     hub.run(false);
-    h3_progress_event sample = event_of(H3_STAGE_SAMPLE_START);
+    tela_progress_event sample = event_of(TELA_STAGE_SAMPLE_START);
     sample.step = 3, sample.steps = 6;
     hub.observe(sample);
     auto s = hub.state(0, 0, 0);
     check::require(s["phase"] == "waiting" && s["agent_phase"] == "sampling" && s["step"] == 3,
                    "agent progress shows as agent_phase while the studio waits");
-    hub.observe(event_of(H3_STAGE_DONE));
+    hub.observe(event_of(TELA_STAGE_DONE));
     check::require(hub.state(0, 0, 0)["phase"] == "waiting", "the agent's DONE does not finish the studio render");
     hub.release();
     hub.run(true);
@@ -206,7 +206,7 @@ void test_turns() {
   {  // no studio render: an agent render moves the phase and is labelled as the agent's
     Hub hub;
     hub.run(false);
-    hub.observe(event_of(H3_STAGE_ENCODE_START));
+    hub.observe(event_of(TELA_STAGE_ENCODE_START));
     const auto s = hub.state(0, 0, 0);
     check::require(s["phase"] == "encoding" && s["owner"] == "agent" && s["agent_phase"] == "encoding", "lone agent render");
   }
@@ -232,7 +232,7 @@ void test_peak() {
 
 void test_run_clears_blocks() {  // the page's "this render" box shows nothing stale from the last render
   Hub hub;
-  h3_progress_event ev = event_of(H3_STAGE_SAMPLE_START);
+  tela_progress_event ev = event_of(TELA_STAGE_SAMPLE_START);
   ev.resident_blocks = 40, ev.total_blocks = 50;
   hub.observe(ev);
   check::require(hub.state(0, 0, 0)["total_blocks"] == 50, "blocks from the render's events");
@@ -245,7 +245,7 @@ void test_run_clears_blocks() {  // the page's "this render" box shows nothing s
 
 void test_event_fields() {
   Hub hub;
-  h3_progress_event ev = event_of(H3_STAGE_BLOCK);
+  tela_progress_event ev = event_of(TELA_STAGE_BLOCK);
   ev.step = 2, ev.steps = 6, ev.block = 7, ev.blocks = 50;
   ev.resident_blocks = 40, ev.total_blocks = 50, ev.is_spark = 1, ev.spark_topk = 0.2f, ev.cc = 120;
   ev.gpu_name = "RX 9070", ev.quant = "W4A8", ev.stage_ms = 12.5;
@@ -273,10 +273,10 @@ void test_vram_split() {
 
 void test_spark_sticky() {
   Hub hub;
-  h3_progress_event on = event_of(H3_STAGE_SAMPLE_START);
+  tela_progress_event on = event_of(TELA_STAGE_SAMPLE_START);
   on.is_spark = 1, on.spark_topk = 0.2f;
   hub.observe(on);
-  hub.observe(event_of(H3_STAGE_CALIBRATE));
+  hub.observe(event_of(TELA_STAGE_CALIBRATE));
   const auto s = hub.state(0, 0, 0);
   check::require(s["spark"] == true, "calibrate event keeps spark on");
   check::require(s["spark_topk"] == 0.2f, "calibrate event keeps spark_topk");

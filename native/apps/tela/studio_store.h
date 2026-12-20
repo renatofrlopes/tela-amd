@@ -1,6 +1,6 @@
 #pragma once
 
-// tela-amd: studio store
+// tela-rocm: studio store
 
 #include "output_name.h"
 #include "serve.h"
@@ -16,7 +16,7 @@
 #include <string_view>
 #include <utility>
 
-namespace h3::cli::studio {
+namespace tela::cli::studio {
 
 class Store {  // uploaded refs (deduplicated by content hash), render sidecars and the history built from them
  public:

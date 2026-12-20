@@ -1,10 +1,12 @@
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/common/convert.cuh"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/convrot.cuh"
 #include "kernels/linear/input.cuh"
+#include "kernels/linear/int8_sm75.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/find_mod.cuh"
 
@@ -16,13 +18,14 @@
 #include <cutlass/gemm/threadblock/threadblock_swizzle.h>
 #include <cutlass/epilogue/threadblock/fusion/visitors.hpp>
 #else
-#include "tela_hip/wmma.h"  // tela-amd: RDNA4 INT8 WMMA GEMM below
+#include "tela_hip/wmma.h"  // tela-rocm: RDNA4 INT8 WMMA GEMM below
 #endif
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
-namespace h3::linear {
+namespace tela::linear {
 
 namespace {
 
@@ -46,17 +49,23 @@ __device__ __forceinline__ void unpack_bf16_ptr(uint4 raw, float* dst) {
   }
 }
 
+template <Input In>
 struct Activations {
-  Input input;
   const __nv_bfloat16* x;
   template <bool Hint = true>
   __device__ void load_impl(int row, int col, int cols, float (&v)[16]) const {
     if constexpr (Hint) {
       const std::uint64_t pol = l2::policy<l2::Evict::first>();
-      if (input == Input::plain) {
+      if constexpr (In == Input::plain) {
         const __nv_bfloat16* base = x + std::size_t(row) * cols + col;
         unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(base, pol), v);
         unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(base + 8, pol), v + 8);
+      } else if constexpr (In == Input::gelu_tanh) {
+        const __nv_bfloat16* base = x + std::size_t(row) * cols + col;
+        unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(base, pol), v);
+        unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(base + 8, pol), v + 8);
+#pragma unroll
+        for (int k = 0; k < 16; ++k) v[k] = gelu_tanh_f32(v[k]);
       } else {
         const __nv_bfloat16* r = x + std::size_t(row) * 2 * cols;
         float up[8];
@@ -71,14 +80,19 @@ struct Activations {
       }
     } else {
       float a[8], b[8];
-      read_input8(input, x, row, col, cols, a);
-      read_input8(input, x, row, col + 8, cols, b);
+      read_input8(In, x, row, col, cols, a);
+      read_input8(In, x, row, col + 8, cols, b);
 #pragma unroll
       for (int i = 0; i < 8; ++i) v[i] = a[i], v[i + 8] = b[i];
     }
   }
   __device__ void operator()(int row, int col, int cols, float (&v)[16]) const { load_impl<true>(row, col, cols, v); }
 };
+template <class T>
+inline constexpr bool k_is_activations = false;
+template <Input In>
+inline constexpr bool k_is_activations<Activations<In>> = true;
+
 struct Weights {
   const float* w;
   __device__ void operator()(int row, int col, int cols, float (&v)[16]) const {
@@ -90,6 +104,33 @@ struct Weights {
     }
   }
 };
+struct WeightsF16 {
+  const __half* w;
+  __device__ void operator()(int row, int col, int cols, float (&v)[16]) const {
+    const std::uint64_t pol = l2::policy<l2::Evict::first>();
+    const __half* base = w + std::size_t(row) * cols + col;
+    auto unpack8 = [](uint4 raw, float* dst) {
+      const auto* p = reinterpret_cast<const __half2*>(&raw);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float2 pair = __half22float2(p[i]);
+        dst[2 * i] = pair.x;
+        dst[2 * i + 1] = pair.y;
+      }
+    };
+    unpack8(l2::ld_stream<l2::Evict::first>(base, pol), v);
+    unpack8(l2::ld_stream<l2::Evict::first>(base + 8, pol), v + 8);
+  }
+};
+struct WeightsBf16 {
+  const __nv_bfloat16* w;
+  __device__ void operator()(int row, int col, int cols, float (&v)[16]) const {
+    const std::uint64_t pol = l2::policy<l2::Evict::first>();
+    const __nv_bfloat16* base = w + std::size_t(row) * cols + col;
+    unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(base, pol), v);
+    unpack_bf16_ptr(l2::ld_stream<l2::Evict::first>(base + 8, pol), v + 8);
+  }
+};
 
 __device__ float noise(std::uint64_t i, std::uint64_t seed) {
   const std::uint64_t key = i + seed;
@@ -98,25 +139,15 @@ __device__ float noise(std::uint64_t i, std::uint64_t seed) {
   return float(((word >> 22u) ^ word) >> 8) * 0x1.0p-24f;
 }
 
-__device__ __forceinline__ std::uint32_t pack_s8x4_fast(float a, float b, float c, float d) {
-  const std::uint32_t lo = __byte_perm(static_cast<std::uint32_t>(__float2int_rn(a)),
-                                       static_cast<std::uint32_t>(__float2int_rn(b)), 0x0040);
-  const std::uint32_t hi = __byte_perm(static_cast<std::uint32_t>(__float2int_rn(c)),
-                                       static_cast<std::uint32_t>(__float2int_rn(d)), 0x0040);
-  return __byte_perm(lo, hi, 0x5410);
-}
+using tela::kernels::pack_s8x4;
 
 __device__ __forceinline__ void store_q16_cs(const float (&v)[16], float inv_scale, std::int8_t* dst) {
-  const uint4 packed = make_uint4(
-      pack_s8x4_fast(v[0] * inv_scale, v[1] * inv_scale, v[2] * inv_scale, v[3] * inv_scale),
-      pack_s8x4_fast(v[4] * inv_scale, v[5] * inv_scale, v[6] * inv_scale, v[7] * inv_scale),
-      pack_s8x4_fast(v[8] * inv_scale, v[9] * inv_scale, v[10] * inv_scale, v[11] * inv_scale),
-      pack_s8x4_fast(v[12] * inv_scale, v[13] * inv_scale, v[14] * inv_scale, v[15] * inv_scale));
+  const uint4 packed = tela::kernels::pack_s8x16(v, inv_scale);
   l2::store_f32x4_cs(reinterpret_cast<float*>(dst), *reinterpret_cast<const float4*>(&packed));
 }
 
 template <int Passes, int Warps = warps, bool Stochastic = false, class Load>
-__global__ void __launch_bounds__(Warps * 32, Passes <= 2 ? 4 : (Passes <= 6 ? 2 : 1))
+__global__ void __launch_bounds__(Warps * 32, (Passes <= 2 && Warps <= 8) ? 4 : (Passes <= 6 ? 2 : 1))
     quantize_rows(Load load, std::int8_t* codes, float* scale, int cols, std::uint64_t seed) {
   constexpr int k_hw = Warps * 2;
   __shared__ float warp_peak[Warps];
@@ -131,13 +162,13 @@ __global__ void __launch_bounds__(Warps * 32, Passes <= 2 ? 4 : (Passes <= 6 ? 2
   for (int p = 0; p < Passes; ++p) {
     const int g = hw + p * k_hw;
     if (g >= n_groups) continue;
-    if constexpr (std::is_same_v<Load, Activations> && Passes > 4) load.template load_impl<false>(row, g * group + 16 * t, cols, v[p]);
+    if constexpr (k_is_activations<Load> && Passes > 4) load.template load_impl<false>(row, g * group + 16 * t, cols, v[p]);
     else load(row, g * group + 16 * t, cols, v[p]);
     rotate_group16(v[p], sm, t, half_mask);
 #pragma unroll
     for (int j = 0; j < 16; ++j) peak = fmaxf(peak, fabsf(v[p][j]));
     // Prevents ptxas hoisting pass p+1 loads across rotate_group16 (0 spills on sm_120).
-    if constexpr (Passes > 1) TELA_SCHED_BARRIER1(peak);  // tela-amd: "+v" under HIP
+    if constexpr (Passes > 1) TELA_SCHED_BARRIER1(peak);  // tela-rocm: "+v" under HIP
   }
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) peak = fmaxf(peak, __shfl_xor_sync(all_lanes, peak, offset));
@@ -238,43 +269,115 @@ __global__ void __launch_bounds__(warps * 32, 4)
   }
 }
 
-template <int Passes = 1, class Load>
-void launch_quantize_rows(int passes, Load load, std::int8_t* codes, float* scale, int rows, int cols, bool is_stochastic,
-                          std::uint64_t seed, cudaStream_t stream) {
-  if (passes <= Passes) {
-    if (is_stochastic)
-      quantize_rows<Passes, warps, true><<<rows, warps * 32, 0, stream>>>(load, codes, scale, cols, seed);
-    else
-      quantize_rows<Passes, warps, false><<<rows, warps * 32, 0, stream>>>(load, codes, scale, cols, seed);
-    CUDA_CHECK(cudaGetLastError());
-  } else if constexpr (Passes < max_passes) {
-    launch_quantize_rows<Passes + 1>(passes, load, codes, scale, rows, cols, is_stochastic, seed, stream);
-  } else {
-    throw std::runtime_error("int8 rows: " + std::to_string(cols) + " columns exceed the quantizer's " + std::to_string(group * half_warps * max_passes));
+template <bool Stochastic = false, class Load>
+__global__ void __launch_bounds__(warps * 32, 2)
+    quantize_rows_wide(Load load, std::int8_t* codes, float* scale, int cols, std::uint64_t seed) {
+  __shared__ float warp_peak[warps];
+  __shared__ float scratch[half_warps * smem_group_stride];
+  const int row = int(blockIdx.x), warp = int(threadIdx.x) / 32, lane = int(threadIdx.x) % 32;
+  const int n_groups = cols / group;
+  const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub;
+  const unsigned half_mask = sub == 0 ? 0x0000ffffu : 0xffff0000u;
+  float* sm = scratch + hw * smem_group_stride;
+  float peak = 0.f;
+  for (int g = hw; g < n_groups; g += half_warps) {
+    float v[16];
+    load(row, g * group + 16 * t, cols, v);
+    rotate_group16(v, sm, t, half_mask);
+#pragma unroll
+    for (int j = 0; j < 16; ++j) peak = fmaxf(peak, fabsf(v[j]));
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) peak = fmaxf(peak, __shfl_xor_sync(all_lanes, peak, offset));
+  if (lane == 0) warp_peak[warp] = peak;
+  __syncthreads();
+#pragma unroll
+  for (int w = 0; w < warps; ++w) peak = fmaxf(peak, warp_peak[w]);
+  const float top = fmaxf(peak, 1e-30f), inverse = 127.f / top;
+  if (threadIdx.x == 0) scale[row] = top / 127.f;
+  for (int g = hw; g < n_groups; g += half_warps) {
+    float v[16];
+    load(row, g * group + 16 * t, cols, v);
+    rotate_group16(v, sm, t, half_mask);
+    const std::size_t at = std::size_t(row) * cols + std::size_t(g) * group + 16 * t;
+    if constexpr (!Stochastic) {
+      store_q16_cs(v, inverse, codes + at);
+    } else {
+      auto q1 = [&](int j) -> std::uint32_t {
+        const float r = floorf(v[j] * inverse + noise(at + j, seed));
+        return static_cast<std::uint32_t>(static_cast<int>(fminf(127.f, fmaxf(-127.f, r))));
+      };
+      auto pack4 = [&](int o) -> std::uint32_t {
+        const std::uint32_t lo = __byte_perm(q1(o), q1(o + 1), 0x0040);
+        const std::uint32_t hi = __byte_perm(q1(o + 2), q1(o + 3), 0x0040);
+        return __byte_perm(lo, hi, 0x5410);
+      };
+      const uint4 packed = make_uint4(pack4(0), pack4(4), pack4(8), pack4(12));
+      l2::store_f32x4_cs(reinterpret_cast<float*>(codes + at), *reinterpret_cast<const float4*>(&packed));
+    }
   }
 }
 
-template <class Load>
+template <int Passes = 1, bool AllowStochastic = true, class Load>
+void launch_quantize_rows(int passes, Load load, std::int8_t* codes, float* scale, int rows, int cols, bool is_stochastic,
+                          std::uint64_t seed, cudaStream_t stream) {
+  if (passes <= Passes) {
+    if constexpr (AllowStochastic) {
+      if (is_stochastic) {
+        quantize_rows<Passes, warps, true><<<rows, warps * 32, 0, stream>>>(load, codes, scale, cols, seed);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+      }
+    }
+    quantize_rows<Passes, warps, false><<<rows, warps * 32, 0, stream>>>(load, codes, scale, cols, seed);
+    CUDA_CHECK(cudaGetLastError());
+  } else if constexpr (Passes < max_passes) {
+    launch_quantize_rows<Passes + 1, AllowStochastic>(passes, load, codes, scale, rows, cols, is_stochastic, seed, stream);
+  } else {
+    if constexpr (AllowStochastic) {
+      if (is_stochastic) {
+        quantize_rows_wide<true><<<rows, warps * 32, 0, stream>>>(load, codes, scale, cols, seed);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+      }
+    }
+    quantize_rows_wide<false><<<rows, warps * 32, 0, stream>>>(load, codes, scale, cols, seed);
+    CUDA_CHECK(cudaGetLastError());
+  }
+}
+
+template <bool AllowStochastic = true, class Load>
 void quantize_to(Load load, std::int8_t* codes, float* scale, int rows, int cols, bool is_stochastic, std::uint64_t seed, cudaStream_t stream) {
   if (cols % group != 0) throw std::runtime_error("int8 rows: " + std::to_string(cols) + " columns are not a multiple of " + std::to_string(group));
   if (rows == 0) return;
   const int n_groups = cols / group;
-  if constexpr (std::is_same_v<Load, Activations>) {
-    if (n_groups == 21 && load.input == Input::plain && !is_stochastic) {
+  if constexpr (std::is_same_v<Load, Activations<Input::plain>>) {
+    if (n_groups == 21 && !is_stochastic) {
       quantize_rows_pair_g21<<<div_up(rows, 2), warps * 32, 0, stream>>>(load.x, rows, codes, scale, cols);
       CUDA_CHECK(cudaGetLastError());
       return;
     }
   }
   auto run_fixed = [&]<int P, int W>() {
-    if (is_stochastic) quantize_rows<P, W, true><<<rows, W * 32, 0, stream>>>(load, codes, scale, cols, seed);
-    else quantize_rows<P, W, false><<<rows, W * 32, 0, stream>>>(load, codes, scale, cols, seed);
+    if constexpr (AllowStochastic) {
+      if (is_stochastic) {
+        quantize_rows<P, W, true><<<rows, W * 32, 0, stream>>>(load, codes, scale, cols, seed);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+      }
+    }
+    quantize_rows<P, W, false><<<rows, W * 32, 0, stream>>>(load, codes, scale, cols, seed);
     CUDA_CHECK(cudaGetLastError());
   };
+  if (n_groups == 6) { run_fixed.template operator()<1, 3>(); return; }
   if (n_groups == 8) { run_fixed.template operator()<1, 4>(); return; }
+  if (n_groups == 10) { run_fixed.template operator()<1, 5>(); return; }
+  if (n_groups == 12) { run_fixed.template operator()<1, 6>(); return; }
   if (n_groups == 16) { run_fixed.template operator()<1, 8>(); return; }
-  if (n_groups == 32) { run_fixed.template operator()<2, 8>(); return; }
-  launch_quantize_rows(div_up(n_groups, half_warps), load, codes, scale, rows, cols, is_stochastic, seed, stream);
+  if (n_groups == 18) { run_fixed.template operator()<1, 9>(); return; }
+  if (n_groups == 30 || n_groups == 32) { run_fixed.template operator()<2, 8>(); return; }
+  if (n_groups == 48) { run_fixed.template operator()<3, 8>(); return; }
+  launch_quantize_rows<1, AllowStochastic>(div_up(n_groups, half_warps), load, codes, scale, rows, cols, is_stochastic, seed, stream);
 }
 
 __global__ void __launch_bounds__(warps * 32) dequantize_rows(const std::int8_t* codes, const float* scale, float* out, int cols) {
@@ -862,11 +965,8 @@ __global__ void __launch_bounds__(norm_warps * 32, (Passes <= 2 && !HasResidual)
   for (int p = 0; p < Passes; ++p) {
     const int g = hw + p * norm_half_warps;
     if (g >= n_groups) continue;
-    *reinterpret_cast<uint4*>(codes + std::size_t(index) * cols + g * group + 16 * t) = make_uint4(
-        pack_s8x4_fast(v[p][0] * inv_scale, v[p][1] * inv_scale, v[p][2] * inv_scale, v[p][3] * inv_scale),
-        pack_s8x4_fast(v[p][4] * inv_scale, v[p][5] * inv_scale, v[p][6] * inv_scale, v[p][7] * inv_scale),
-        pack_s8x4_fast(v[p][8] * inv_scale, v[p][9] * inv_scale, v[p][10] * inv_scale, v[p][11] * inv_scale),
-        pack_s8x4_fast(v[p][12] * inv_scale, v[p][13] * inv_scale, v[p][14] * inv_scale, v[p][15] * inv_scale));
+    *reinterpret_cast<uint4*>(codes + std::size_t(index) * cols + g * group + 16 * t) =
+        tela::kernels::pack_s8x16(v[p], inv_scale);
   }
 }
 
@@ -908,12 +1008,13 @@ void launch_quantize_norm(int n_groups, const NormArgs& a, bool has_residual, __
 }
 
 #if defined(TELA_HIP)
-// tela-amd: CUTLASS (NVIDIA-only) is replaced on HIP by an RDNA4 INT8 WMMA GEMM with the same three epilogues,
+// tela-rocm: CUTLASS (NVIDIA-only) is replaced on HIP by an RDNA4 INT8 WMMA GEMM with the same three epilogues,
 // rounded per element exactly as below; int32 sums are exact, so the layout of the tiles never changes a bit.
 //   plain : y[r,c]  = bf16(acc * xs[r] * ws[c] + bias[c])
 //   gate  : h[r,c]  = bf16(bf16(acc * xs[r] * ws[c] + bias[c]) * gate(r,c) + h[r,c])
 //   swiglu: y[r,j]  = bf16(silu(g) * u), g/u from weight rows j and j + h (no intermediate rounding)
-enum class Int8Epi : std::uint8_t { plain, gate, swiglu };
+//   qkv_rope: direct_gemm_qkv_rope_f16_kernel's epilogue, op for op (one 256-column tile is one head)
+enum class Int8Epi : std::uint8_t { plain, gate, swiglu, qkv_rope };
 
 struct Int8GemmArgs {
   int m, n, k;  // n = output columns (h for swiglu)
@@ -928,7 +1029,15 @@ struct Int8GemmArgs {
   const norm::Range* ranges;
   int count, begin;
   const std::int32_t* row_mod;
+  __half* y_f16;  // qkv_rope output
+  int8::QkvRopeD256 rope;
 };
+
+__device__ __forceinline__ uint2 pack_f16x4(float a, float b, float c, float d) {
+  const __half2 h0 = __floats2half2_rn(a, b);
+  const __half2 h1 = __floats2half2_rn(c, d);
+  return make_uint2(*reinterpret_cast<const std::uint32_t*>(&h0), *reinterpret_cast<const std::uint32_t*>(&h1));
+}
 
 // 128 x 256 tiles of B rows (plain/gate: 256 output columns; swiglu: 128, with the gate and up weight rows as two
 // 128-row B tiles), K step 64, 8 waves as 2 (m) x 4 (n). Each wave owns 64 rows x 64 B rows: 16 accumulators of
@@ -1091,6 +1200,74 @@ __global__ void __launch_bounds__(i8_threads) int8_gemm_kernel(Int8GemmArgs p) {
   for (int mi = 0; mi < mi_n; ++mi)
 #pragma unroll
     for (int v = 0; v < 8; ++v) xs[mi][v] = p.x_scale[min(row0 + wm * i8_wrows + mi * 16 + lk + v, p.m - 1)];
+  if constexpr (E == Int8Epi::qkv_rope) {
+    // Per 16-row slice of each wave: the 32 x 256 fp32 results go to smem, then each wave norms and rotates 4 whole
+    // rows (the head spans all four n waves), in the CUDA kernel's lane order so its fmaf chain and xor tree match.
+    constexpr int f_ld = i8_brows + 4;  // 16-byte aligned rows, spread banks
+    static_assert(2 * 16 * f_ld * int(sizeof(float)) <= int(sizeof(tiles)));
+    float* const f32 = reinterpret_cast<float*>(&tiles[0][0]);
+    const int8::QkvRopeD256& rope = p.rope;
+    const bool is_q = int(blockIdx.x) < rope.heads, is_qk = int(blockIdx.x) < 2 * rope.heads;
+    const int j = lane * 4;
+    float nw[8] = {};
+    if (is_qk) {
+      const __nv_bfloat16* const w = is_q ? rope.norm_q_w : rope.norm_k_w;
+#pragma unroll
+      for (int e = 0; e < 4; ++e) nw[e] = __bfloat162float(w[j + e]), nw[4 + e] = __bfloat162float(w[128 + j + e]);
+    }
+    const float q_mul = is_q ? rope.q_scale : 1.0f;
+    float ws[ns], bias[ns];
+#pragma unroll
+    for (int ni = 0; ni < ns; ++ni) {
+      const int c = col0 + wn * wcols + ni * 16 + lrow;
+      ws[ni] = p.w_scale[c];
+      bias[ni] = p.bias ? __bfloat162float(p.bias[c]) : 0.f;
+    }
+#pragma unroll
+    for (int mi = 0; mi < mi_n; ++mi) {
+#pragma unroll
+      for (int ni = 0; ni < ns; ++ni)
+#pragma unroll
+        for (int v = 0; v < 8; ++v)
+          f32[(wm * 16 + lk + v) * f_ld + wn * wcols + ni * 16 + lrow] =
+              __fadd_rn(__fmul_rn(__fmul_rn(float(acc[0][mi][ni][v]), xs[mi][v]), ws[ni]), bias[ni]);
+      lds_barrier();
+#pragma unroll
+      for (int step = 0; step < 4; ++step) {
+        const int r_loc = warp + step * 8;
+        const int r = row0 + (r_loc >> 4) * i8_wrows + mi * 16 + (r_loc & 15);
+        if (r >= p.m) continue;
+        const float4 a4 = *reinterpret_cast<const float4*>(f32 + r_loc * f_ld + j);
+        const float4 b4 = *reinterpret_cast<const float4*>(f32 + r_loc * f_ld + 128 + j);
+        __half* const dst = p.y_f16 + std::size_t(r) * p.n + col0;
+        if (!is_qk) {
+          *reinterpret_cast<uint2*>(dst + j) = pack_f16x4(a4.x, a4.y, a4.z, a4.w);
+          *reinterpret_cast<uint2*>(dst + 128 + j) = pack_f16x4(b4.x, b4.y, b4.z, b4.w);
+          continue;
+        }
+        float ss = fmaf(a4.x, a4.x, fmaf(a4.y, a4.y, fmaf(a4.z, a4.z, fmaf(a4.w, a4.w,
+                   fmaf(b4.x, b4.x, fmaf(b4.y, b4.y, fmaf(b4.z, b4.z, b4.w * b4.w)))))));
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(all_lanes, ss, off);
+        const float inv = rsqrtf(ss * (1.0f / 256.0f) + rope.eps) * q_mul;
+        const float x0 = a4.x * inv * nw[0], x1 = a4.y * inv * nw[1];
+        const float x2 = a4.z * inv * nw[2], x3 = a4.w * inv * nw[3];
+        const float y0 = b4.x * inv * nw[4], y1 = b4.y * inv * nw[5];
+        const float y2 = b4.z * inv * nw[6], y3 = b4.w * inv * nw[7];
+        const std::size_t roff = std::size_t(r) * 128 + j;
+        const float4 cs = __ldg(reinterpret_cast<const float4*>(rope.cos_tbl + roff));
+        const float4 sn = __ldg(reinterpret_cast<const float4*>(rope.sin_tbl + roff));
+        *reinterpret_cast<uint2*>(dst + j) =
+            pack_f16x4(fmaf(x0, cs.x, -y0 * sn.x), fmaf(x1, cs.y, -y1 * sn.y),
+                       fmaf(x2, cs.z, -y2 * sn.z), fmaf(x3, cs.w, -y3 * sn.w));
+        *reinterpret_cast<uint2*>(dst + 128 + j) =
+            pack_f16x4(fmaf(y0, cs.x, x0 * sn.x), fmaf(y1, cs.y, x1 * sn.y),
+                       fmaf(y2, cs.z, x2 * sn.z), fmaf(y3, cs.w, x3 * sn.w));
+      }
+      if (mi + 1 < mi_n) lds_barrier();  // the next slice overwrites the rows
+    }
+    return;
+  }
 #pragma unroll
   for (int ps = 0; ps < passes; ++ps) {
 #pragma unroll
@@ -1178,89 +1355,6 @@ void launch_int8_gemm(const Int8GemmArgs& args, cudaStream_t stream) {
 }
 
 #else
-template <class ThreadMap>
-struct VisitorGateGather {
-  struct Arguments {
-    const float* table = nullptr;
-    int stride = 0;
-    const norm::Range* ranges = nullptr;
-    int count = 0, begin = 0;
-    const std::int32_t* row_mod = nullptr;
-  };
-  using Params = Arguments;
-  struct SharedStorage {};
-
-  static constexpr int Stages = ThreadMap::Stages;
-  static constexpr int vec_bits = ThreadMap::kElementsPerAccess * cutlass::sizeof_bits<float>::value;
-  using VecType = cutlass::uint_bit_t<cute::min(128, vec_bits)>;
-  static constexpr int VecLength = sizeof(VecType) / sizeof(float);
-
-  template <class ProblemShape>
-  static constexpr Params to_underlying_arguments(ProblemShape const&, Arguments const& args, void*) {
-    return args;
-  }
-  template <class ProblemShape>
-  static size_t get_workspace_size(ProblemShape const&, Arguments const&) {
-    return 0;
-  }
-
-  CUTLASS_HOST_DEVICE VisitorGateGather() {}
-  CUTLASS_HOST_DEVICE VisitorGateGather(Params const& params, SharedStorage const&) : params_ptr(&params) {}
-
-  Params const* params_ptr = nullptr;
-
-  template <class RTensor, class CTensor, class ProblemShape>
-  struct Callbacks : cutlass::epilogue::threadblock::EmptyCallbacks {
-    CUTLASS_DEVICE Callbacks(RTensor&& r_gate, CTensor&& c_gate, ProblemShape problem_shape, Params const* params_ptr)
-        : r_gate(cute::forward<RTensor>(r_gate)), c_gate(cute::forward<CTensor>(c_gate)),
-          problem_shape(problem_shape), params_ptr(params_ptr) {}
-
-    RTensor r_gate;
-    CTensor c_gate;
-    ProblemShape problem_shape;
-    Params const* params_ptr;
-
-    CUTLASS_DEVICE void begin_step(int step_idx) {
-      using namespace cute;
-      clear(r_gate(_, _, _, step_idx % Stages));
-      auto coord_v = filter(c_gate(_, _, _, step_idx));
-      auto dst_v = filter(r_gate(_, _, _, step_idx % Stages));
-      CUTLASS_PRAGMA_UNROLL
-      for (int i = 0; i < size(dst_v); ++i) {
-        const auto c = coord_v(i);
-        const bool guard = elem_less(c, problem_shape);
-        int mod = 0;
-        if (guard) {
-          const int row = params_ptr->begin + int(get<0>(c));
-          mod = norm::find_mod(params_ptr->ranges, params_ptr->count, params_ptr->row_mod, row);
-        }
-        const void* src = params_ptr->table + std::size_t(mod) * params_ptr->stride + int(get<1>(c));
-        cutlass::arch::global_load<VecType, sizeof(VecType)>(dst_v(i), src, guard);
-      }
-    }
-
-    template <class ElementAccumulator, int FragmentSize>
-    CUTLASS_DEVICE auto visit(int iter_idx, int, int, int frg_idx, cutlass::Array<ElementAccumulator, FragmentSize> const&) {
-      using namespace cute;
-      auto r_frg = recast<cutlass::Array<float, FragmentSize>>(coalesce(r_gate(_, _, _, iter_idx % Stages)));
-      return r_frg(frg_idx);
-    }
-  };
-
-  template <class ProblemShape>
-  CUTLASS_DEVICE auto get_callbacks(cutlass::gemm::GemmCoord threadblock_tile_offset, int thread_idx, ProblemShape problem_shape) {
-    using namespace cute;
-    auto m_dummy = make_tensor(make_gmem_ptr(static_cast<float const*>(nullptr)), problem_shape,
-                               make_stride(int64_t(get<1>(problem_shape)), _1{}, int64_t(0)));
-    auto t_g_dummy = recast<VecType>(group_modes<3, 6>(ThreadMap::partition(m_dummy, thread_idx, threadblock_tile_offset)));
-    auto r_gate = make_tensor<VecType>(make_layout(flatten(make_shape(take<0, 3>(t_g_dummy.shape()), Int<Stages>{}))));
-    auto c_id = make_identity_tensor(problem_shape);
-    auto c_gate = outer_partition(group_modes<3, 6>(ThreadMap::partition(c_id, thread_idx, threadblock_tile_offset)),
-                                  Shape<Int<VecLength>>{}, (_0{}));
-    return Callbacks<decltype(r_gate), decltype(c_gate), ProblemShape>(cute::move(r_gate), cute::move(c_gate), problem_shape, params_ptr);
-  }
-};
-
 struct GemmBase {
   using Output = cutlass::bfloat16_t;
   using Layout = cutlass::layout::RowMajor;
@@ -1295,15 +1389,6 @@ template <int SwizzleN>
 struct Gemm : GemmBase {
   using Epilogue = cutlass::epilogue::threadblock::Sm80EVT<Store, WithBias>;
   using Adapter = AdapterFor<Epilogue, SwizzleN>;
-};
-
-struct GemmGate : GemmBase {
-  using AuxLoadH = cutlass::epilogue::threadblock::VisitorAuxLoad<ThreadMap, Output, cute::Stride<int64_t, cute::_1, int64_t>>;
-  using GateGather = VisitorGateGather<ThreadMap>;
-  using MulAdd = cutlass::epilogue::threadblock::VisitorCompute<cutlass::multiply_add, Output, float, cutlass::FloatRoundStyle::round_to_nearest>;
-  using Fused = cutlass::epilogue::threadblock::Sm80EVT<MulAdd, WithBias, GateGather, AuxLoadH>;
-  using Epilogue = cutlass::epilogue::threadblock::Sm80EVT<Store, Fused>;
-  using Adapter = AdapterFor<Epilogue, 8>;
 };
 
 struct DualSwiGLU {
@@ -1449,15 +1534,152 @@ struct DirectGemm {
   using Mma = typename DefaultMma::ThreadblockMma;
 
   static constexpr int epi_stride = 264;
+  static constexpr int epi_f32_stride = 260;
   struct EpiStorage {
     __nv_bfloat16 bf16[32][epi_stride];
+  };
+  struct EpiF32Storage {
+    float f32[32][epi_f32_stride];
   };
   union SharedStorage {
     typename Mma::SharedStorage main_loop;
     EpiStorage epi;
+    EpiF32Storage epi_f32;
   };
   static_assert(sizeof(EpiStorage) <= sizeof(typename Mma::SharedStorage));
+  static_assert(sizeof(EpiF32Storage) <= sizeof(typename Mma::SharedStorage));
 };
+
+__device__ __forceinline__ uint2 pack_f16x4(float a, float b, float c, float d) {
+  const __half2 h0 = __floats2half2_rn(a, b);
+  const __half2 h1 = __floats2half2_rn(c, d);
+  return make_uint2(*reinterpret_cast<const std::uint32_t*>(&h0), *reinterpret_cast<const std::uint32_t*>(&h1));
+}
+
+template <int SwizzleN>
+__global__ void __launch_bounds__(256, 1)
+direct_gemm_qkv_rope_f16_kernel(int m, int n, int k,
+                                const std::int8_t* __restrict__ a, const float* __restrict__ x_scale,
+                                const std::int8_t* __restrict__ w, const float* __restrict__ w_scale,
+                                const __nv_bfloat16* __restrict__ bias, int8::QkvRopeD256 rope,
+                                __half* __restrict__ y_f16, int swizzle_log_tile) {
+  extern __shared__ std::byte smem_raw[];
+  auto& smem = *reinterpret_cast<DirectGemm::SharedStorage*>(smem_raw);
+
+  cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<SwizzleN> swizzle;
+  const cutlass::gemm::GemmCoord tile = swizzle.get_tile_offset(swizzle_log_tile);
+  const int bm = tile.m(), bn = tile.n();
+  if (bm * 128 >= m || bn * 256 >= n) return;
+
+  const int tid = threadIdx.x;
+  const int warp = __shfl_sync(all_lanes, tid / 32, 0);
+  const int lane = tid & 31;
+
+  DirectGemm::IteratorA::Params params_a{cutlass::layout::RowMajor(k)};
+  DirectGemm::IteratorB::Params params_b{cutlass::layout::ColumnMajor(k)};
+  DirectGemm::IteratorA iter_a(params_a, const_cast<std::int8_t*>(a), cutlass::MatrixCoord(m, k), tid,
+                               cutlass::MatrixCoord(bm * 128, 0));
+  DirectGemm::IteratorB iter_b(params_b, const_cast<std::int8_t*>(w), cutlass::MatrixCoord(k, n), tid,
+                               cutlass::MatrixCoord(0, bn * 256));
+
+  DirectGemm::Mma mma(smem.main_loop, tid, warp, lane);
+  DirectGemm::Mma::FragmentC accum;
+  accum.clear();
+  mma((k + 63) / 64, accum, iter_a, iter_b, accum);
+  __syncthreads();
+
+  const int wm = warp & 1, wn = warp >> 1;
+  const int g = lane >> 2, t = lane & 3;
+  const int m_base = bm * 128 + wm * 64;
+  const int n_base = bn * 256 + wn * 64;
+
+  float ws0[8], ws1[8], b0[8], b1[8];
+#pragma unroll
+  for (int ni = 0; ni < 8; ++ni) {
+    const int col = n_base + ni * 8 + 2 * t;
+    const float2 ws = __ldg(reinterpret_cast<const float2*>(w_scale + col));
+    ws0[ni] = ws.x, ws1[ni] = ws.y;
+    if (bias) {
+      const float2 bp = __bfloat1622float2(__ldg(reinterpret_cast<const __nv_bfloat162*>(bias + col)));
+      b0[ni] = bp.x, b1[ni] = bp.y;
+    } else {
+      b0[ni] = 0.f, b1[ni] = 0.f;
+    }
+  }
+
+  const bool is_q = (bn < rope.heads);
+  const bool is_qk = (bn < 2 * rope.heads);
+  const int j = lane * 4;
+  float2 nw0{}, nw1{}, nw2{}, nw3{};
+  if (is_qk) {
+    const __nv_bfloat16* const nw = is_q ? rope.norm_q_w : rope.norm_k_w;
+    const uint2 wn0 = __ldg(reinterpret_cast<const uint2*>(nw + j));
+    const uint2 wn1 = __ldg(reinterpret_cast<const uint2*>(nw + 128 + j));
+    const auto* wp0 = reinterpret_cast<const __nv_bfloat162*>(&wn0);
+    const auto* wp1 = reinterpret_cast<const __nv_bfloat162*>(&wn1);
+    nw0 = __bfloat1622float2(wp0[0]);
+    nw1 = __bfloat1622float2(wp0[1]);
+    nw2 = __bfloat1622float2(wp1[0]);
+    nw3 = __bfloat1622float2(wp1[1]);
+  }
+  const float q_mul = is_q ? rope.q_scale : 1.0f;
+
+  const std::int32_t* acc = reinterpret_cast<const std::int32_t*>(accum.data());
+#pragma unroll
+  for (int mi = 0; mi < 4; ++mi) {
+    const int r0 = m_base + mi * 16 + g, r1 = r0 + 8;
+    const float xs0 = r0 < m ? x_scale[r0] : 0.f;
+    const float xs1 = r1 < m ? x_scale[r1] : 0.f;
+    const int r0_loc = wm * 16 + g, r1_loc = r0_loc + 8;
+#pragma unroll
+    for (int ni = 0; ni < 8; ++ni) {
+      const int c_loc = wn * 64 + ni * 8 + 2 * t;
+      const std::int32_t* d = acc + (mi + ni * 4) * 4;
+      *reinterpret_cast<float2*>(&smem.epi_f32.f32[r0_loc][c_loc]) = {
+          __fadd_rn(__fmul_rn(__fmul_rn(float(d[0]), xs0), ws0[ni]), b0[ni]),
+          __fadd_rn(__fmul_rn(__fmul_rn(float(d[1]), xs0), ws1[ni]), b1[ni])};
+      *reinterpret_cast<float2*>(&smem.epi_f32.f32[r1_loc][c_loc]) = {
+          __fadd_rn(__fmul_rn(__fmul_rn(float(d[2]), xs1), ws0[ni]), b0[ni]),
+          __fadd_rn(__fmul_rn(__fmul_rn(float(d[3]), xs1), ws1[ni]), b1[ni])};
+    }
+    __syncthreads();
+#pragma unroll
+    for (int step = 0; step < 4; ++step) {
+      const int r_loc = warp + step * 8;
+      const int w_m = r_loc >> 4, r_in_16 = r_loc & 15;
+      const int r_glob = bm * 128 + w_m * 64 + mi * 16 + r_in_16;
+      if (r_glob < m) {
+        const float4 a4 = *reinterpret_cast<const float4*>(&smem.epi_f32.f32[r_loc][j]);
+        const float4 b4 = *reinterpret_cast<const float4*>(&smem.epi_f32.f32[r_loc][128 + j]);
+        __half* const dst = y_f16 + std::size_t(r_glob) * n + bn * 256;
+        if (!is_qk) {
+          *reinterpret_cast<uint2*>(dst + j) = pack_f16x4(a4.x, a4.y, a4.z, a4.w);
+          *reinterpret_cast<uint2*>(dst + 128 + j) = pack_f16x4(b4.x, b4.y, b4.z, b4.w);
+        } else {
+          float ss = fmaf(a4.x, a4.x, fmaf(a4.y, a4.y, fmaf(a4.z, a4.z, fmaf(a4.w, a4.w,
+                     fmaf(b4.x, b4.x, fmaf(b4.y, b4.y, fmaf(b4.z, b4.z, b4.w * b4.w)))))));
+#pragma unroll
+          for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(all_lanes, ss, off);
+          const float inv = rsqrtf(ss * (1.0f / 256.0f) + rope.eps) * q_mul;
+          const float x0 = a4.x * inv * nw0.x, x1 = a4.y * inv * nw0.y;
+          const float x2 = a4.z * inv * nw1.x, x3 = a4.w * inv * nw1.y;
+          const float y0 = b4.x * inv * nw2.x, y1 = b4.y * inv * nw2.y;
+          const float y2 = b4.z * inv * nw3.x, y3 = b4.w * inv * nw3.y;
+          const std::size_t roff = std::size_t(r_glob) * 128 + j;
+          const float4 cs = __ldg(reinterpret_cast<const float4*>(rope.cos_tbl + roff));
+          const float4 sn = __ldg(reinterpret_cast<const float4*>(rope.sin_tbl + roff));
+          *reinterpret_cast<uint2*>(dst + j) =
+              pack_f16x4(fmaf(x0, cs.x, -y0 * sn.x), fmaf(x1, cs.y, -y1 * sn.y),
+                         fmaf(x2, cs.z, -y2 * sn.z), fmaf(x3, cs.w, -y3 * sn.w));
+          *reinterpret_cast<uint2*>(dst + 128 + j) =
+              pack_f16x4(fmaf(y0, cs.x, x0 * sn.x), fmaf(y1, cs.y, x1 * sn.y),
+                         fmaf(y2, cs.z, x2 * sn.z), fmaf(y3, cs.w, x3 * sn.w));
+        }
+      }
+    }
+    if (mi < 3) __syncthreads();
+  }
+}
 
 template <bool IsGate, int SwizzleN>
 __global__ void __launch_bounds__(256, 1)
@@ -1765,11 +1987,7 @@ dual_swiglu_quant_kernel(int m, int h, int k,
         }
         const float inv_g = 127.f / fmaxf(g_peak, 1e-30f);
         std::int8_t* dst = fc2_codes + std::size_t(r_glob) * h + tg * 256 + t16 * 16;
-        const uint4 packed = make_uint4(
-            pack_s8x4_fast(v[0] * inv_g, v[1] * inv_g, v[2] * inv_g, v[3] * inv_g),
-            pack_s8x4_fast(v[4] * inv_g, v[5] * inv_g, v[6] * inv_g, v[7] * inv_g),
-            pack_s8x4_fast(v[8] * inv_g, v[9] * inv_g, v[10] * inv_g, v[11] * inv_g),
-            pack_s8x4_fast(v[12] * inv_g, v[13] * inv_g, v[14] * inv_g, v[15] * inv_g));
+        const uint4 packed = tela::kernels::pack_s8x16(v, inv_g);
         if constexpr (StreamStore) {
           l2::store_f32x4_cs(reinterpret_cast<float*>(dst), *reinterpret_cast<const float4*>(&packed));
         } else {
@@ -1803,10 +2021,10 @@ finalize_swiglu_quant_kernel(int rows, int h, std::int8_t* __restrict__ codes, f
     const uint4 raw = row_u4[ch];
     const auto* b = reinterpret_cast<const std::int8_t*>(&raw);
     const uint4 out = make_uint4(
-        pack_s8x4_fast(float(b[0]) * ratio, float(b[1]) * ratio, float(b[2]) * ratio, float(b[3]) * ratio),
-        pack_s8x4_fast(float(b[4]) * ratio, float(b[5]) * ratio, float(b[6]) * ratio, float(b[7]) * ratio),
-        pack_s8x4_fast(float(b[8]) * ratio, float(b[9]) * ratio, float(b[10]) * ratio, float(b[11]) * ratio),
-        pack_s8x4_fast(float(b[12]) * ratio, float(b[13]) * ratio, float(b[14]) * ratio, float(b[15]) * ratio));
+        pack_s8x4(float(b[0]) * ratio, float(b[1]) * ratio, float(b[2]) * ratio, float(b[3]) * ratio),
+        pack_s8x4(float(b[4]) * ratio, float(b[5]) * ratio, float(b[6]) * ratio, float(b[7]) * ratio),
+        pack_s8x4(float(b[8]) * ratio, float(b[9]) * ratio, float(b[10]) * ratio, float(b[11]) * ratio),
+        pack_s8x4(float(b[12]) * ratio, float(b[13]) * ratio, float(b[14]) * ratio, float(b[15]) * ratio));
     row_u4[ch] = out;
   }
 }
@@ -1839,7 +2057,13 @@ CodedBuf coded_at(void* memory, int rows, int cols) {
 
 Coded quantize(Input input, const __nv_bfloat16* x, int rows, int cols, void* memory, cudaStream_t stream) {
   const CodedBuf out = coded_at(memory, rows, cols);
-  quantize_to(Activations{input, x}, out.codes, out.scale, rows, cols, false, 0, stream);
+  if (input == Input::plain) {
+    quantize_to<false>(Activations<Input::plain>{x}, out.codes, out.scale, rows, cols, false, 0, stream);
+  } else if (input == Input::gelu_tanh) {
+    quantize_to<false>(Activations<Input::gelu_tanh>{x}, out.codes, out.scale, rows, cols, false, 0, stream);
+  } else {
+    quantize_to<false>(Activations<Input::swiglu>{x}, out.codes, out.scale, rows, cols, false, 0, stream);
+  }
   return out.view();
 }
 
@@ -1901,6 +2125,26 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
                                     stream);
 }
 
+void multiply_qkv_rope_d256_f16(const Coded& x, const Weight& w, const QkvRopeD256& rope, __half* y_f16,
+                                cudaStream_t stream) {
+  TELA_CHECK(x.codes && x.scale && w.codes && w.scale, "int8 multiply_qkv_rope_d256_f16: null matrix/scale pointer");
+  TELA_CHECK(x.cols == w.cols, "int8 multiply_qkv_rope_d256_f16: cols mismatch");
+  TELA_CHECK(rope.heads > 0 && w.rows == 3 * rope.heads * 256 && (w.cols % 16 == 0),
+             "int8 multiply_qkv_rope_d256_f16: invalid qkv shape");
+  TELA_CHECK(rope.norm_q_w && rope.norm_k_w && rope.cos_tbl && rope.sin_tbl && y_f16,
+             "int8 multiply_qkv_rope_d256_f16: null pointer");
+  TELA_CHECK(kernels::is_aligned16(y_f16) && kernels::is_aligned16(rope.norm_q_w) &&
+                 kernels::is_aligned16(rope.norm_k_w) && kernels::is_aligned16(rope.cos_tbl) &&
+                 kernels::is_aligned16(rope.sin_tbl),
+             "int8 multiply_qkv_rope_d256_f16: 16-byte alignment required");
+  if (x.rows == 0) return;
+  launch_int8_gemm<Int8Epi::qkv_rope>({.m = x.rows, .n = w.rows, .k = w.cols,
+                                       .a = static_cast<const std::int8_t*>(x.codes), .x_scale = x.scale,
+                                       .w = static_cast<const std::int8_t*>(w.codes), .w_scale = w.scale,
+                                       .bias = w.bias, .y_f16 = y_f16, .rope = rope},
+                                      stream);
+}
+
 #else
 template <int SwizzleN>
 void launch_multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
@@ -1938,6 +2182,10 @@ void launch_direct_gemm(const Coded& x, const Weight& w, __nv_bfloat16* y, const
 void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (x.rows == 0) return;
+  if (kernels::device_cc() < 80) {
+    int8_sm75::multiply(x, w, y, stream);
+    return;
+  }
   const bool small_l2 = device_l2_bytes() < (32ull << 20);
   if (w.rows >= 16384 && (w.rows % 8 == 0) && (w.cols % 16 == 0) &&
       (reinterpret_cast<std::uintptr_t>(y) % 16 == 0)) {
@@ -1949,31 +2197,48 @@ void multiply(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t st
   else launch_multiply<8>(x, w, y, stream);
 }
 
+void multiply_qkv_rope_d256_f16(const Coded& x, const Weight& w, const QkvRopeD256& rope, __half* y_f16,
+                                cudaStream_t stream) {
+  TELA_CHECK(kernels::device_cc() >= 80, "int8 multiply_qkv_rope_d256_f16: requires SM80+");
+  TELA_CHECK(x.codes && x.scale && w.codes && w.scale, "int8 multiply_qkv_rope_d256_f16: null matrix/scale pointer");
+  TELA_CHECK(x.cols == w.cols, "int8 multiply_qkv_rope_d256_f16: cols mismatch");
+  TELA_CHECK(rope.heads > 0 && w.rows == 3 * rope.heads * 256 && (w.cols % 16 == 0),
+             "int8 multiply_qkv_rope_d256_f16: invalid qkv shape");
+  TELA_CHECK(rope.norm_q_w && rope.norm_k_w && rope.cos_tbl && rope.sin_tbl && y_f16,
+             "int8 multiply_qkv_rope_d256_f16: null pointer");
+  TELA_CHECK(kernels::is_aligned16(y_f16) && kernels::is_aligned16(rope.norm_q_w) &&
+                 kernels::is_aligned16(rope.norm_k_w) && kernels::is_aligned16(rope.cos_tbl) &&
+                 kernels::is_aligned16(rope.sin_tbl),
+             "int8 multiply_qkv_rope_d256_f16: 16-byte alignment required");
+  if (x.rows == 0) return;
+  const int m = x.rows, n = w.rows, k = w.cols;
+  constexpr std::size_t smem_bytes = sizeof(DirectGemm::SharedStorage);
+  auto run = [&]<int Swz>() {
+    kernels::configure_smem<direct_gemm_qkv_rope_f16_kernel<Swz>>(int(smem_bytes));
+    cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<Swz> swizzle;
+    const cutlass::gemm::GemmCoord grid_shape = swizzle.get_tiled_shape({m, n, k}, {128, 256, 64}, 1);
+    direct_gemm_qkv_rope_f16_kernel<Swz><<<swizzle.get_grid_shape(grid_shape), 256, smem_bytes, stream>>>(
+        m, n, k, static_cast<const std::int8_t*>(x.codes), x.scale, static_cast<const std::int8_t*>(w.codes), w.scale,
+        w.bias, rope, y_f16, swizzle.get_log_tile(grid_shape));
+    CUDA_CHECK(cudaGetLastError());
+  };
+  const bool small_l2 = device_l2_bytes() < (32ull << 20);
+  if (small_l2 && m >= 8192) run.template operator()<4>();
+  else run.template operator()<8>();
+}
+
 void multiply_gate(const Coded& x, const Weight& w, const Gate& gate, cudaStream_t stream) {
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply_gate: activations have " + std::to_string(x.cols) + " columns, the weight " + std::to_string(w.cols));
   if (w.rows % 8 != 0 || gate.stride % 8 != 0) throw std::invalid_argument("int8 multiply_gate: width and table stride must be multiples of 8");
   for (const void* p : {static_cast<const void*>(gate.h), static_cast<const void*>(gate.table)})
     if (reinterpret_cast<std::uintptr_t>(p) % 16 != 0) throw std::invalid_argument("int8 multiply_gate: h and table must be 16-byte aligned");
   if (x.rows == 0) return;
-  const int m = x.rows, n = w.rows, k = w.cols;
-  if (k % 16 == 0) {
-    launch_direct_gemm<true>(x, w, nullptr, gate, device_l2_bytes() < (32ull << 20), stream);
+  if (kernels::device_cc() < 80) {
+    int8_sm75::multiply_gate(x, w, gate, stream);
     return;
   }
-  using Epilogue = GemmGate::Epilogue;
-  auto* h_at = reinterpret_cast<GemmGate::Output*>(gate.h + std::size_t(gate.begin) * n);
-  const cute::Stride<int64_t, cute::_1, int64_t> h_stride{int64_t(n), cute::_1{}, int64_t(m) * n};
-  Epilogue::Arguments epilogue{
-      {{{{{}, {const_cast<float*>(x.scale), 0.f, {cute::_1{}, cute::_0{}, m}}, {}}, {w.scale, 0.f, {cute::_0{}, cute::_1{}, n}}, {}},
-        {const_cast<GemmGate::Output*>(reinterpret_cast<const GemmGate::Output*>(w.bias)), GemmGate::Output(0), {cute::_0{}, cute::_1{}, n}},
-        {}},
-       {gate.table, gate.stride, gate.ranges, gate.count, gate.begin, gate.row_mod},
-       {h_at, GemmGate::Output(0), h_stride},
-       {}},
-      {h_at, h_stride}};
-  const GemmGate::Adapter::Arguments args(cutlass::gemm::GemmUniversalMode::kGemm, {m, n, k}, 1, epilogue, x.codes, w.codes,
-                                          nullptr, nullptr, int64_t(m) * k, int64_t(n) * k, 0, 0, k, k, 0, 0);
-  run_gemm<GemmGate::Adapter>(args, stream, "int8 multiply_gate");
+  if (w.cols % 16 != 0) throw std::invalid_argument("int8 multiply_gate: weight cols must be a multiple of 16");
+  launch_direct_gemm<true>(x, w, nullptr, gate, device_l2_bytes() < (32ull << 20), stream);
 }
 
 void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t stream) {
@@ -1982,6 +2247,10 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
   if (w.cols % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu: weight cols must be a multiple of 16");
   if (reinterpret_cast<std::uintptr_t>(y) % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu: output must be 16-byte aligned");
   if (x.rows == 0) return;
+  if (kernels::device_cc() < 80) {
+    int8_sm75::multiply_swiglu(x, w, y, stream);
+    return;
+  }
   const int m = x.rows, h = w.rows / 2, k = w.cols;
   constexpr std::size_t smem_bytes = sizeof(DualSwiGLU::SharedStorage);
   kernels::configure_smem<dual_swiglu_kernel>(int(smem_bytes));
@@ -1997,8 +2266,59 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
 #endif  // TELA_HIP
 
 #if defined(TELA_HIP)
-// tela-amd: the fused CUDA kernel is CUTLASS-only. HIP runs the WMMA SwiGLU GEMM into bf16 (act_out when the caller
-// wants it, otherwise the scratch) and quantizes that: bit-exact with the unfused path.
+// tela-rocm: the fused CUDA kernel is CUTLASS-only. HIP runs the WMMA SwiGLU GEMM into bf16 (act_out when the caller
+// wants it, otherwise the scratch), then quantizes it as dual_swiglu_quant_kernel + finalize_swiglu_quant_kernel do:
+// each rotated 256-column group at its own peak, then rescaled by group peak / row peak. The split path rounds once at
+// the row peak instead, so the two differ in their low bits, as on CUDA.
+namespace {
+
+constexpr int k_swiglu_quant_max_groups = 256;
+
+__global__ void __launch_bounds__(warps * 32)
+    quantize_rows_group_then_row(const __nv_bfloat16* __restrict__ act, std::int8_t* __restrict__ codes,
+                                 float* __restrict__ scale, int cols) {
+  __shared__ float scratch[half_warps * smem_group_stride];
+  __shared__ float group_peak[k_swiglu_quant_max_groups];
+  const int row = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32, n_groups = cols / group;
+  const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub;
+  const unsigned half_mask = sub == 0 ? 0x0000ffffu : 0xffff0000u;
+  float* sm = scratch + hw * smem_group_stride;
+  const Activations<Input::plain> load{act};
+  for (int g = hw; g < n_groups; g += half_warps) {
+    float v[16];
+    load(row, g * group + 16 * t, cols, v);
+    rotate_group16(v, sm, t, half_mask);
+    float g_peak = 0.f;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) g_peak = fmaxf(g_peak, fabsf(v[j]));
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) g_peak = fmaxf(g_peak, __shfl_xor_sync(half_mask, g_peak, off));
+    if (t == 0) group_peak[g] = g_peak;
+    const float inv_g = 127.f / fmaxf(g_peak, 1e-30f);
+    *reinterpret_cast<uint4*>(codes + std::size_t(row) * cols + g * group + 16 * t) = tela::kernels::pack_s8x16(v, inv_g);
+  }
+  __syncthreads();
+  float r_peak = 0.f;
+  for (int g = 0; g < n_groups; ++g) r_peak = fmaxf(r_peak, group_peak[g]);
+  if (threadIdx.x == 0) scale[row] = fmaxf(r_peak, 1e-30f) / 127.f;
+  if (!(r_peak > 0.f)) return;
+  const float inv_r = 1.f / r_peak;
+  for (int g = hw; g < n_groups; g += half_warps) {
+    const float g_peak = group_peak[g];
+    if (g_peak <= 0.f || g_peak == r_peak) continue;
+    const float ratio = g_peak * inv_r;
+    auto* dst = reinterpret_cast<uint4*>(codes + std::size_t(row) * cols + g * group + 16 * t);
+    const uint4 raw = *dst;
+    const auto* b = reinterpret_cast<const std::int8_t*>(&raw);
+    *dst = make_uint4(pack_s8x4(float(b[0]) * ratio, float(b[1]) * ratio, float(b[2]) * ratio, float(b[3]) * ratio),
+                      pack_s8x4(float(b[4]) * ratio, float(b[5]) * ratio, float(b[6]) * ratio, float(b[7]) * ratio),
+                      pack_s8x4(float(b[8]) * ratio, float(b[9]) * ratio, float(b[10]) * ratio, float(b[11]) * ratio),
+                      pack_s8x4(float(b[12]) * ratio, float(b[13]) * ratio, float(b[14]) * ratio, float(b[15]) * ratio));
+  }
+}
+
+}  // namespace
+
 std::size_t swiglu_quant_scratch_bytes(int rows, int h) {
   if (rows <= 0 || h <= 0) return 0;
   return round_up(std::size_t(rows) * std::size_t(h) * sizeof(__nv_bfloat16), std::size_t(256));
@@ -2006,11 +2326,18 @@ std::size_t swiglu_quant_scratch_bytes(int rows, int h) {
 
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_mem, void* scratch_f32,
                                cudaStream_t stream, __nv_bfloat16* act_out) {
+  if (x.cols != w.cols) throw std::runtime_error("int8 multiply_swiglu_quantize: x.cols != w.cols");
+  if (w.rows % 512 != 0) throw std::invalid_argument("int8 multiply_swiglu_quantize: weight rows must be a multiple of 512");
+  if (w.cols % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu_quantize: weight cols must be a multiple of 16");
   const int m = x.rows, h = w.rows / 2;
-  if (m == 0) return coded_at(fc2_codes_mem, m, h).view();
+  if (h / group > k_swiglu_quant_max_groups) throw std::invalid_argument("int8 multiply_swiglu_quantize: h is above 65536");
+  const CodedBuf out = coded_at(fc2_codes_mem, m, h);
+  if (m == 0) return out.view();
   __nv_bfloat16* act = act_out ? act_out : static_cast<__nv_bfloat16*>(scratch_f32);
   multiply_swiglu(x, w, act, stream);
-  return quantize(Input::plain, act, m, h, fc2_codes_mem, stream);
+  quantize_rows_group_then_row<<<m, warps * 32, 0, stream>>>(act, out.codes, out.scale, h);
+  CUDA_CHECK(cudaGetLastError());
+  return out.view();
 }
 #else
 std::size_t swiglu_quant_scratch_bytes(int rows, int h) {
@@ -2061,7 +2388,15 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_
 #endif  // TELA_HIP
 
 void quantize_weight(const float* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream) {
-  quantize_to(Weights{w}, static_cast<std::int8_t*>(out.codes), out.scale, out.rows, out.cols, seed.has_value(), seed.value_or(0), stream);
+  quantize_to<true>(Weights{w}, static_cast<std::int8_t*>(out.codes), out.scale, out.rows, out.cols, seed.has_value(), seed.value_or(0), stream);
+}
+
+void quantize_weight_f16(const __half* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream) {
+  quantize_to<true>(WeightsF16{w}, static_cast<std::int8_t*>(out.codes), out.scale, out.rows, out.cols, seed.has_value(), seed.value_or(0), stream);
+}
+
+void quantize_weight_bf16(const __nv_bfloat16* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream) {
+  quantize_to<true>(WeightsBf16{w}, static_cast<std::int8_t*>(out.codes), out.scale, out.rows, out.cols, seed.has_value(), seed.value_or(0), stream);
 }
 
 void dequantize_weight(const Weight& w, float* out, cudaStream_t stream) {

@@ -9,7 +9,7 @@
 #include <cstring>
 #include <utility>
 
-namespace h3::cli::studio {
+namespace tela::cli::studio {
 namespace {
 
 const char* phase_name(Phase p) {
@@ -128,7 +128,7 @@ void Hub::store_tiles(int tile_w, int tile_h, int count, std::vector<std::uint8_
   frame_.rgb = std::move(rgb);
 }
 
-void Hub::preview_latent(const h3_progress_event& ev) {
+void Hub::preview_latent(const tela_progress_event& ev) {
   const std::vector<int> keys = select_keyframe_indices(ev.video_t);
   const int count = int(keys.size());
   const std::size_t hw = std::size_t(ev.video_h) * std::size_t(ev.video_w), slice = 24u * hw;
@@ -166,16 +166,16 @@ void Hub::preview_latent(const h3_progress_event& ev) {
   store_tiles(tile_w, tile_h, count, std::move(strip));
 }
 
-void Hub::observe(const h3_progress_event& ev) {
+void Hub::observe(const tela_progress_event& ev) {
   {
     std::lock_guard<std::mutex> lock(mu_);
     const bool is_agent = owner_ == Owner::agent;
     Phase next = Phase::idle;
     switch (ev.stage) {
-      case H3_STAGE_ENCODE_START: next = Phase::encoding; break;
-      case H3_STAGE_SAMPLE_START: next = Phase::sampling; break;
-      case H3_STAGE_DECODE_START: next = Phase::decoding; break;
-      case H3_STAGE_DONE: if (is_agent || !is_studio_) next = Phase::done; break;  // studio: finish() once on disk
+      case TELA_STAGE_ENCODE_START: next = Phase::encoding; break;
+      case TELA_STAGE_SAMPLE_START: next = Phase::sampling; break;
+      case TELA_STAGE_DECODE_START: next = Phase::decoding; break;
+      case TELA_STAGE_DONE: if (is_agent || !is_studio_) next = Phase::done; break;  // studio: finish() once on disk
       default: break;
     }
     if (next != Phase::idle) {
@@ -188,16 +188,16 @@ void Hub::observe(const h3_progress_event& ev) {
     if (ev.gpu_name) gpu_name_ = ev.gpu_name;
     if (ev.quant) quant_ = ev.quant;
     cc_ = ev.cc ? ev.cc : cc_;
-    if (ev.stage == H3_STAGE_SAMPLE_START || ev.stage == H3_STAGE_BLOCK || ev.stage == H3_STAGE_STEP_X0)
+    if (ev.stage == TELA_STAGE_SAMPLE_START || ev.stage == TELA_STAGE_BLOCK || ev.stage == TELA_STAGE_STEP_X0)
       is_spark_ = ev.is_spark != 0, spark_topk_ = ev.spark_topk;
     stage_ms_ = ev.stage_ms;
     if (ev.encode_ms >= 0.0) encode_ms_ = ev.encode_ms;
     if (ev.dit_ms >= 0.0) dit_ms_ = ev.dit_ms;
     if (ev.decode_ms >= 0.0) decode_ms_ = ev.decode_ms;
   }
-  if (ev.stage == H3_STAGE_STEP_X0 && ev.denoised && ev.video_t > 0 && ev.video_h > 0 && ev.video_w > 0) {
+  if (ev.stage == TELA_STAGE_STEP_X0 && ev.denoised && ev.video_t > 0 && ev.video_h > 0 && ev.video_w > 0) {
     preview_latent(ev);
-  } else if (ev.stage == H3_STAGE_DECODE_DONE && ev.decoded_rgb && ev.decoded_w > 0 && ev.decoded_h > 0) {
+  } else if (ev.stage == TELA_STAGE_DECODE_DONE && ev.decoded_rgb && ev.decoded_w > 0 && ev.decoded_h > 0) {
     const auto [tile_w, tile_h] = kitty_preview_size(ev.decoded_w, ev.decoded_h);
     std::vector<std::uint8_t> strip(std::size_t(tile_w) * tile_h * 3);
     place_tile(ev.decoded_rgb, ev.decoded_w, ev.decoded_h, tile_w, tile_h, 0, 1, strip);

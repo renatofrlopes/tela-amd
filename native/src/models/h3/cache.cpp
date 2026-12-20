@@ -17,7 +17,7 @@
 #include <string>
 #include <thread>
 
-namespace h3::engine {
+namespace tela::engine {
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -69,30 +69,36 @@ void hash_picture(Sha256& out, const text_encoder::Picture& pic) {
 }
 
 std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
-    const h3_inputs& in, const Geometry& g, const std::vector<h3_picture>& pics,
-    const std::vector<h3_video>& guides_in, const std::vector<h3_audio_ref>& audios_in,
+    const tela_inputs& in, const Geometry& g, const std::vector<tela_picture>& pics,
+    const std::vector<tela_video>& guides_in, const std::vector<tela_audio_ref>& audios_in,
     const KeyframeInputs* kf, PromptCacheKey pk) const {
   std::array<Digest, piece_count> wanted{};
-  Sha256 sh, gd, sd, kh;
-  sh.update_len_str(identity_).update_val(pics.size());
+  Sha256 sh, shc, gd, gdc, sd, kh;
+  shc.update_len_str(identity_).update_val(pics.size());
   for (std::size_t i = 0; i < pics.size(); ++i) {
-    sh.update_val(g.sheets[i].width).update_val(g.sheets[i].height).update_val(g.sheets[i].vision_width)
+    shc.update_val(g.sheets[i].width).update_val(g.sheets[i].height).update_val(g.sheets[i].vision_width)
       .update_val(g.sheets[i].vision_height).update_val(pics[i].width).update_val(pics[i].height);
-    hash_bulk(sh, pics[i].rgb, picture_bytes(pics[i].width, pics[i].height));
+    hash_bulk(shc, pics[i].rgb, picture_bytes(pics[i].width, pics[i].height));
   }
+  const Digest sheet_content = shc.digest();
+  sh.update_val(sheet_content);
+  for (const SheetGeometry& sg : g.sheets) sh.update_val(sg.is_prompt_only);
   wanted[sheet] = sh.digest();
 
   const std::uint8_t is_remake = g.is_remake ? 1 : 0;
-  gd.update_len_str(identity_).update_val(is_remake).update_val(g.guides.size());
+  gdc.update_len_str(identity_).update_val(is_remake).update_val(g.guides.size());
   for (std::size_t i = 0; i < g.guides.size(); ++i) {
     const GuideGeometry& gg = g.guides[i];
-    const h3_video& v = guides_in[i];
-    gd.update_val(gg.frames).update_val(gg.feed_width).update_val(gg.feed_height)
+    const tela_video& v = guides_in[i];
+    gdc.update_val(gg.frames).update_val(gg.feed_width).update_val(gg.feed_height)
       .update_val(gg.width).update_val(gg.height).update_val(v.width).update_val(v.height);
     const std::size_t rgb_bytes =
         (gg.frames > 0 && v.rgb) ? std::size_t(gg.frames) * picture_bytes(v.width, v.height) : 0;
-    if (rgb_bytes > 0) hash_bulk(gd, v.rgb, rgb_bytes);
+    if (rgb_bytes > 0) hash_bulk(gdc, v.rgb, rgb_bytes);
   }
+  const Digest guide_content = gdc.digest();
+  gd.update_val(guide_content);
+  for (const GuideGeometry& gg : g.guides) gd.update_val(gg.is_prompt_only);
   wanted[guide] = gd.digest();
 
   auto hash_audio = [&](const AudioGeometry& ag, const float* pcm, int rate, int channels) {
@@ -103,8 +109,10 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
   };
   sd.update_len_str(identity_).update_val(is_remake).update_val(g.audio_t).update_val(g.target_audio_samples)
     .update_val(g.guides.size());
-  for (std::size_t i = 0; i < g.guides.size(); ++i)
+  for (std::size_t i = 0; i < g.guides.size(); ++i) {
+    sd.update_val(g.guides[i].is_prompt_only);
     hash_audio(g.guides[i].audio, guides_in[i].audio, guides_in[i].audio_rate, guides_in[i].audio_channels);
+  }
   sd.update_val(g.standalone_audios.size());
   for (std::size_t i = 0; i < g.standalone_audios.size(); ++i)
     hash_audio(g.standalone_audios[i], audios_in[i].pcm, audios_in[i].rate, audios_in[i].channels);
@@ -116,7 +124,7 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
     .update_val(has_first).update_val(has_last).update_val(g.pins.size());
   for (int pin : g.pins) kh.update_val(pin);
   for (int pinned : g.pinned_sheets) kh.update_val(pinned);
-  if (!g.pins.empty()) kh.update_val(wanted[sheet]);
+  if (!g.pins.empty()) kh.update_val(sheet_content);
   if (g.has_first_frame && kf && kf->first.rgb) {
     kh.update_val(kf->first.width).update_val(kf->first.height);
     hash_bulk(kh, kf->first.rgb, picture_bytes(kf->first.width, kf->first.height));
@@ -142,13 +150,15 @@ std::array<Cache::Digest, Cache::piece_count> Cache::compute_piece_digests(
   const std::uint8_t capture_sal = pk.capture_saliency ? 1 : 0;
   pr.update_val(sa_count).update_val(pk.prompt_frames).update_val(use_gazes).update_val(capture_sal);
   if (g.is_remake) pr.update_val(pics.size() + std::size_t(g.visual_refmod_count));
-  else pr.update_val(wanted[sheet]).update_val(wanted[guide]).update_val(wanted[keyframes]);
+  else pr.update_val(pk.use_gazes ? wanted[sheet] : sheet_content)
+         .update_val(pk.use_gazes ? wanted[guide] : guide_content)
+         .update_val(wanted[keyframes]);
   wanted[prompt] = pr.digest();
   return wanted;
 }
 
 std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
-    const h3_inputs& in, const Geometry& g, const KeyframeInputs* kf, const std::array<bool, piece_count>& need_piece,
+    const tela_inputs& in, const Geometry& g, const KeyframeInputs* kf, const std::array<bool, piece_count>& need_piece,
     const std::array<bool, piece_count>& cached, const std::array<Digest, piece_count>& wanted,
     bool is_bypass, bool run_overlap, const Encoders& enc) {
   auto commit_piece = [&](int piece) {
@@ -199,12 +209,12 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
   };
 
   if (!run_overlap) {
-    for (int piece = 0; piece < piece_count; ++piece)
+    for (int piece : {prompt, sheet, keyframes, guide, sound})
       if (!cached[piece]) encode_piece(piece);
     return piece_ms;
   }
 
-  perf::state().overlap_encode = true;
+  perf::state().set_field("overlap_encode", "ON");
   if (!enc.prompt) throw std::runtime_error("cache: prompt encoder is not bound");
   int dev = 0;
   const bool has_dev = (cudaGetDevice(&dev) == cudaSuccess);
@@ -229,7 +239,7 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
 
   std::exception_ptr vae_err;
   try {
-    for (int piece : {sheet, guide, sound, keyframes}) if (!cached[piece]) encode_piece(piece);
+    for (int piece : {sheet, keyframes, guide, sound}) if (!cached[piece]) encode_piece(piece);
   } catch (...) {
     vae_err = std::current_exception();
   }
@@ -246,13 +256,15 @@ std::array<double, Cache::piece_count> Cache::load_or_encode_pieces(
   return piece_ms;
 }
 
-Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_bypass, const KeyframeInputs* kf,
+Cache::Result Cache::refresh(const tela_inputs& in, const Geometry& g, bool is_bypass, const KeyframeInputs* kf,
                              PromptCacheKey pk, const Encoders* encoders) {
   const Encoders& enc = encoders ? *encoders : encoders_;
-  const std::vector<h3_picture> pics = input_sheets(in);
-  const std::vector<h3_video> guides_in = g.guides.empty() ? std::vector<h3_video>{} : input_guides(in, g.audio_mode);
-  const std::vector<h3_audio_ref> audios_in =
-      g.standalone_audios.empty() ? std::vector<h3_audio_ref>{} : standalone_audios(in, g.audio_mode);
+  const std::vector<tela_picture> pics = input_sheets(in);
+  const std::vector<tela_video> guides_in =
+      g.guides.empty() ? std::vector<tela_video>{} : input_guides(in, g.audio_mode, g.is_guide0_prompt_only());
+  const std::vector<tela_audio_ref> audios_in =
+      g.standalone_audios.empty() ? std::vector<tela_audio_ref>{}
+                                  : standalone_audios(in, g.audio_mode, g.is_guide0_prompt_only());
   if (!in.prompt) throw std::runtime_error("cache: the prompt is required");
   if (guides_in.size() != g.guides.size()) throw std::runtime_error("cache: guide count does not match geometry");
   if (audios_in.size() != g.standalone_audios.size())
@@ -276,9 +288,20 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
     for (int p = 0; p < piece_count; ++p) cached[p] = keys_[p] && *keys_[p] == wanted[p];
   }
 
+  double prompt_cache_ms = 0.0;
+  if (!cached[prompt] && !is_bypass && enc.try_prompt_cache) {
+    const auto t0 = Clock::now();
+    if (std::optional<Prompt> hit = enc.try_prompt_cache(in, g)) {
+      encoded_.prompt = std::move(*hit);
+      keys_[prompt] = wanted[prompt];
+      cached[prompt] = true;
+      prompt_cache_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+    }
+  }
+
   const bool has_sheets = !pics.empty();
   const bool has_guide = !g.guides.empty();
-  const bool has_sound = g.is_remake ? (g.audio_t > 0 && g.target_audio_samples > 0) : g.has_any_audio();
+  const bool has_sound = g.is_remake ? (g.audio_t > 0 && g.target_audio_samples > 0) : g.has_any_vae_audio();
   const bool has_keyframes = g.has_keyframes();
   const std::array<bool, piece_count> need_piece = {true, has_sheets, has_guide, has_sound, has_keyframes};
   const bool miss_prompt = !cached[prompt];
@@ -291,7 +314,8 @@ Cache::Result Cache::refresh(const h3_inputs& in, const Geometry& g, bool is_byp
 
   const bool run_overlap = enc.prepare && enc.should_overlap && miss_prompt &&
                            (miss_sheet || miss_guide || miss_sound || miss_keyframes) && enc.should_overlap();
-  const auto piece_ms = load_or_encode_pieces(in, g, kf, need_piece, cached, wanted, is_bypass, run_overlap, enc);
+  auto piece_ms = load_or_encode_pieces(in, g, kf, need_piece, cached, wanted, is_bypass, run_overlap, enc);
+  piece_ms[prompt] += prompt_cache_ms;
 
   const std::array<const char*, piece_count> names = {"prompt", "sheet", "guide", "sound", "keyframes"};
   std::string line;

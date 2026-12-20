@@ -10,7 +10,7 @@
 #include "core/check.h"
 #include "core/math.h"
 
-namespace h3 {
+namespace tela {
 namespace {
 
 bool is_overlapping(const Slot& a, const Slot& b) { return a.first <= b.last && b.first <= a.last; }
@@ -73,7 +73,7 @@ void Arena::resize(std::size_t bytes) {
 }
 
 #if defined(TELA_HIP)
-// tela-amd: under WDDM, one hipMalloc of a few GB lands in system memory once VRAM fragments, and kernels then
+// tela-rocm: under WDDM, one hipMalloc of a few GB lands in system memory once VRAM fragments, and kernels then
 // read it at PCIe speed. The arena reserves one virtual range and backs it with 64 MiB pieces that fit VRAM holes.
 namespace {
 constexpr std::size_t k_piece_bytes = std::size_t(64) << 20;

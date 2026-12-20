@@ -1,5 +1,6 @@
 #include "cli.h"
-#include "h3/engine.h"
+#include "core/fetch.h"
+#include "tela/engine.h"
 #include "preview.h"
 
 #include <filesystem>
@@ -8,7 +9,7 @@
 #include <string>
 #include <vector>
 
-namespace h3::cli {
+namespace tela::cli {
 namespace {
 
 struct QuantizeCli {
@@ -25,6 +26,7 @@ QuantizeCli parse_args(const std::vector<std::string>& args) {
       q.options.push_back("checkpoint=" + q.input.string());
     } else if (key == "output") q.output = cur.need(key, eq);
     else if (key == "format") q.options.push_back("format=" + cur.need(key, eq));
+    else if (key == "offline") fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
     else push_engine_opt(q.options, key, cur.opt(eq));
   }
   if (q.input.empty()) usage("quantize: --in <checkpoint> is missing");
@@ -45,10 +47,10 @@ int run(const std::vector<std::string>& args) {
   if (is_preview_enabled(requested_preview_mode(q.options), 2))
     hud = std::make_unique<PreviewHud>(q.output.filename().string());
   const std::string out_str = q.output.string();
-  const int rc = h3_quantize_checkpoint(ptrs.data(), int(ptrs.size()), out_str.c_str(),
+  const int rc = tela_quantize_checkpoint(ptrs.data(), int(ptrs.size()), out_str.c_str(),
                                         hud ? PreviewHud::callback : nullptr, hud.get());
   if (hud) hud->finish();
-  if (rc != 0) throw std::runtime_error(h3_error(nullptr));
+  if (rc != 0) throw std::runtime_error(tela_error(nullptr));
   return 0;
 }
 

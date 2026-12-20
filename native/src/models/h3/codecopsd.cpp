@@ -16,7 +16,7 @@
 #include <utility>
 #include <vector>
 
-#ifdef H3_HAVE_CODEC_GAZER
+#ifdef TELA_HAVE_CODEC_GAZER
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
@@ -26,7 +26,7 @@ extern "C" {
 }
 #endif
 
-namespace h3::engine {
+namespace tela::engine {
 namespace {
 
 namespace fs = std::filesystem;
@@ -58,12 +58,13 @@ std::string find_codec_ffmpeg(const fs::path& override_path) {
     return override_path.string();
   }
   if (const std::string env = os::env_var("H3_CODEC_FFMPEG"); !env.empty()) {
-    if (!usable(env)) throw std::runtime_error("codecopsd: H3_CODEC_FFMPEG not executable: " + env);
+    if (!usable(parse::path_from_utf8(env)))
+      throw std::runtime_error("codecopsd: H3_CODEC_FFMPEG not executable: " + env);
     return env;
   }
   if (const std::string data = os::env_var("H3_DATA"); !data.empty()) {
-    const fs::path cand = fs::path(data) / "tools/ffmpeg-7.0.2";
-    if (usable(cand)) return cand.string();
+    const fs::path cand = parse::path_from_utf8(data) / "tools/ffmpeg-7.0.2";
+    if (usable(cand)) return parse::utf8_from_path(cand);
   }
   if (const fs::path dir = os::executable_dir(); !dir.empty()) {
     for (const char* rel : {"tools/ffmpeg-7.0.2", "../tools/ffmpeg-7.0.2", "../../tools/ffmpeg-7.0.2"}) {
@@ -90,7 +91,7 @@ fs::path make_temp_mp4() {
   static std::atomic<std::uint64_t> counter{0};
   std::error_code ec;
   const std::string tmp = os::env_var("TMPDIR");
-  const fs::path dir = !tmp.empty() ? fs::path(tmp) : fs::temp_directory_path(ec);
+  const fs::path dir = !tmp.empty() ? parse::path_from_utf8(tmp) : fs::temp_directory_path(ec);
   fs::create_directories(dir, ec);
   return dir / ("h3_codecopsd_" + std::to_string(os::process_id()) + "_" + std::to_string(++counter) + ".mp4");
 }
@@ -143,7 +144,7 @@ struct Signals {
   std::vector<std::uint8_t> skip;
 };
 
-#ifdef H3_HAVE_CODEC_GAZER
+#ifdef TELA_HAVE_CODEC_GAZER
 struct AvSession {
   AVFormatContext* fmt = nullptr;
   AVCodecContext* ctx = nullptr;
@@ -247,7 +248,7 @@ void extract_motion_vectors(const AVFrame* frame, int mb_h, int mb_w, int grid_h
 #endif
 
 Signals decode_signals(const fs::path& mp4_path, int t, int h, int w) {
-#ifndef H3_HAVE_CODEC_GAZER
+#ifndef TELA_HAVE_CODEC_GAZER
   (void)mp4_path; (void)t; (void)h; (void)w;
   throw std::runtime_error("codecopsd: built without patched FFmpeg 5.1 codec_gazer static libraries");
 #else
@@ -401,7 +402,7 @@ std::vector<int> sampled_frames(int num_frames, double fps, double sample_fps) {
 }
 
 bool has_codec_gazer() {
-#ifdef H3_HAVE_CODEC_GAZER
+#ifdef TELA_HAVE_CODEC_GAZER
   return true;
 #else
   return false;

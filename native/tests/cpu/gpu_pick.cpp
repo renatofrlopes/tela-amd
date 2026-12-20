@@ -12,7 +12,7 @@
 #include <tuple>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 
 namespace {
@@ -65,6 +65,7 @@ void test_dram_peak() {
 int main() {
   return check::run("gpu_pick", [] {
     test_dram_peak();
+    const gpu::Facts t4 = facts(75, 40, 4, 16);
     const gpu::Facts rtx3090 = facts(86, 82, 6, 24);
     const gpu::Facts rtx4090 = facts(89, 128, 72, 24);
     const gpu::Facts h100 = facts(90, 132, 50, 80);
@@ -80,11 +81,19 @@ int main() {
       const char* int4_precision;
     };
     const std::vector<Row> rows = {
+        {"t4", t4, gpu::Support::tested, "int8.base.mma_int8.mma_int8", "int4.w4a8.mma_int8.mma_int8"},
         {"3090", rtx3090, gpu::Support::tested, "int8.base.mma_int8.mma_int8", "int4.w4a8.mma_int8.mma_int8"},
         {"4090", rtx4090, gpu::Support::tested, "int8.base.mma_fp8.mma_fp8", "int4.w4a8.mma_fp8.mma_fp8"},
         {"5090", rtx5090, gpu::Support::tested, "int8.base.mma_fp8.mma_fp8", "int4.w4a8.mma_fp8.mma_fp8"},
         {"gb10", gb10, gpu::Support::tested, "int8.base.mma_fp8.mma_fp8", "int4.w4a8.mma_fp8.mma_fp8"},
     };
+    check::require(gpu::pick(h100, {}).support == gpu::Support::untested &&
+                       gpu::pick(b200, {}).support == gpu::Support::untested,
+                   "sm_90 / sm_100 stay untested");
+    check::require(gpu::pick(facts(80, 108, 40, 40), {}).support == gpu::Support::unsupported &&
+                       gpu::pick(facts(70, 80, 6, 16), {}).support == gpu::Support::unsupported &&
+                       gpu::pick(facts(61, 28, 3, 11), {}).support == gpu::Support::unsupported,
+                   "sm_80 and < sm_75 report Support::unsupported");
     for (const Row& row : rows) {
       const gpu::Profile profile = gpu::pick(row.facts, {});
       check::require(profile.support == row.support, std::string(row.gpu) + " support");
@@ -104,6 +113,7 @@ int main() {
 
     for (const auto& [name, cc, sms, l2, vram_gb, want_prec] :
          std::vector<std::tuple<const char*, int, int, std::size_t, std::size_t, const char*>>{
+             {"rtx2060-6gb", 75, 30, 3, 6, "int8.base.mma_int8.mma_int8"},
              {"rtx3070-8gb", 86, 46, 4, 8, "int8.base.mma_int8.mma_int8"},
              {"rtx4070-12gb", 89, 46, 36, 12, "int8.base.mma_fp8.mma_fp8"},
              {"rtx4080-16gb", 89, 76, 64, 16, "int8.base.mma_fp8.mma_fp8"},
@@ -111,6 +121,7 @@ int main() {
          }) {
       const gpu::Facts consumer = facts(cc, sms, l2, vram_gb);
       const gpu::Profile p = gpu::pick(consumer, {});
+      check::require(p.support == gpu::Support::tested, std::string(name) + " support");
       check::require(gpu::name(p.precision) == want_prec && p.facts.vram == (vram_gb << 30),
                      std::string(name) + " precision and VRAM facts");
       const std::size_t inflated_cuda_free = (vram_gb + 16) << 30;

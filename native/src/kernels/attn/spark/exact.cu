@@ -15,7 +15,7 @@
 #include "tela_hip/wmma.h"
 #endif
 
-namespace h3::attn::spark {
+namespace tela::attn::spark {
 namespace {
 
 constexpr int warps = tile / 16, threads = warps * 32;
@@ -24,7 +24,7 @@ constexpr int pv_chunks = tile / 32;
 constexpr int tile_bytes = tile * head_dim;
 constexpr int fp8_flush_tiles = 4;
 
-namespace ptx = h3::attn::ptx;
+namespace ptx = tela::attn::ptx;
 using ptx::k_i2f_bias;
 using ptx::s32_to_f32_biased;
 
@@ -431,7 +431,7 @@ __device__ __forceinline__ void store_split_part_f32(const ExactParams& pm, int 
 }
 
 #if defined(TELA_HIP)
-// tela-amd: RDNA4 WMMA form of the int8 exact kernels, the layout attend_dense_wmma uses. Each wave computes S^T = K Q^T
+// tela-rocm: RDNA4 WMMA form of the int8 exact kernels, the layout attend_dense_wmma uses. Each wave computes S^T = K Q^T
 // and O^T = V^T P^T for its 16 queries, so a lane owns query lane % 16 and the u8 P bytes it quantizes are already the B
 // operand of the PV product. V stores byte 4 t4 + j of each 16-key chunk at key 8 (j / 2) + 2 t4 + j % 2, so wave row r of
 // a score block is key chunk_key(r). Integer sums are exact and every float op matches tile_softmax_pv_int8 element
@@ -555,7 +555,7 @@ __global__ void __launch_bounds__(d_warps * 32) exact_dense_wmma(const ExactPara
   constexpr int d_threads = d_warps * 32;
   const int tid = int(threadIdx.x), lane = tid & 31, h = int(blockIdx.y);
   const int block_row0 = pm.sink_first * tile + int(blockIdx.x) * (d_warps * 16);
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
   if (pm.queries < pm.rows) {
     bool any_active = false;
     for (int t = tid; t < d_warps * 16; t += d_threads) {
@@ -594,14 +594,14 @@ __global__ void __launch_bounds__(d_warps * 32) exact_dense_wmma(const ExactPara
     if (pm.tiles - 2 - step >= 0) stage_tile(pm.tiles - 2 - step, cur ^ 1);
     wave_tile<false>(base + cur * stage_kv, reinterpret_cast<const float2*>(smem + ss_off + cur * tile * 8), lane, pm.pv_tau, w);
   }
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
   store_wave(pm, h, q_row0, lane, w);
 }
 
 __global__ void __launch_bounds__(threads) exact_sparse_wmma(const ExactParams pm) {
   const int tid = threadIdx.x, lane = tid & 31;
   const int q_block = int(blockIdx.x), h = blockIdx.y;
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
   if (pm.queries < pm.rows) {
     bool any_active = false;
     for (int t = tid; t < tile; t += threads) {
@@ -671,7 +671,7 @@ __global__ void __launch_bounds__(threads) exact_sparse_wmma(const ExactParams p
     group = n_group;
     cur ^= 1;
   }
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
   store_wave(pm, h, q_row0, lane, w);
 }
 #endif  // TELA_HIP
@@ -726,7 +726,7 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
   const int tid = int(threadIdx.x), lane = tid & 31, h = int(blockIdx.y);
   const int local_block_row0 = int(blockIdx.x) * (d_warps * 16);
   const int block_row0 = pm.sink_first * tile + local_block_row0;
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
 
   if (pm.queries < pm.rows) {
     bool any_active = false;
@@ -848,10 +848,10 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
   }
 
   if (acc_n > 0) ptx::flush_f16(o16, o_acc);
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
   // Fresh %ctaid.x/%tid.x reads prevent ptxas spilling prologue row0 across the KV loop on sm_120 (0 spills).
   int t_ep, bx_ep;
-  #if defined(TELA_HIP)  // tela-amd
+  #if defined(TELA_HIP)  // tela-rocm
     t_ep = int(threadIdx.x), bx_ep = int(blockIdx.x);
 #else
     asm volatile("mov.u32 %0, %%tid.x; mov.u32 %1, %%ctaid.x;" : "=r"(t_ep), "=r"(bx_ep));
@@ -870,7 +870,7 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_int8_kernel(const
   const int tid = int(threadIdx.x), lane = tid & 31, h = int(blockIdx.y);
   const int local_block_row0 = int(blockIdx.x) * (d_warps * 16);
   const int block_row0 = pm.sink_first * tile + local_block_row0;
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
 
   if (pm.queries < pm.rows) {
     bool any_active = false;
@@ -938,7 +938,7 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_int8_kernel(const
     tile_softmax_pv_int8<false>(p, bmax, has, sbase + tile_bytes, lane, pm.pv_tau, m_r, l_r, c_r, o_acc);
   }
   wait_copies<0>();
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
   if constexpr (IsSplit)
     store_split_part_f32(pm, int(blockIdx.z), h, q_row0 - pm.sink_first * tile, lane, c_r, l_r, o_acc);
   else
@@ -948,7 +948,7 @@ __global__ void __launch_bounds__(d_warps * 32, 1) exact_dense_int8_kernel(const
 __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const ExactParams pm) {
   const int tid = int(threadIdx.x), lane = tid & 31;
   const int q_block = int(blockIdx.x), h = int(blockIdx.y);
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
 
   if (pm.queries < pm.rows) {
     bool any_active = false;
@@ -1064,11 +1064,11 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const Exac
     wait_copies<0>();
   }
   if (acc_n > 0) ptx::flush_f16(o16, o_acc);
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
   {
     // Fresh %ctaid.x/%tid.x reads prevent ptxas spilling prologue q_block*tile across both loops on sm_120 (0 spills).
     int t_ep, qb_ep;
-    #if defined(TELA_HIP)  // tela-amd
+    #if defined(TELA_HIP)  // tela-rocm
     t_ep = int(threadIdx.x), qb_ep = int(blockIdx.x);
 #else
     asm volatile("mov.u32 %0, %%tid.x; mov.u32 %1, %%ctaid.x;" : "=r"(t_ep), "=r"(qb_ep));
@@ -1081,7 +1081,7 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const Exac
 __global__ void __launch_bounds__(threads, 2) exact_sparse_int8_kernel(const ExactParams pm) {
   const int tid = int(threadIdx.x), lane = tid & 31;
   const int q_block = int(blockIdx.x), h = int(blockIdx.y);
-  h3::kernels::pdl_wait();
+  tela::kernels::pdl_wait();
 
   if (pm.queries < pm.rows) {
     bool any_active = false;
@@ -1189,7 +1189,7 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_int8_kernel(const Exa
     cur ^= 1;
   }
   wait_copies<0>();
-  h3::kernels::pdl_launch_dependents();
+  tela::kernels::pdl_launch_dependents();
   store_epilogue<false>(pm, h, q_row0, lane, l_r, o_acc);
 }
 
@@ -1213,7 +1213,7 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
   }
   const int dense_rows = dims.rows - dims.sink_first * tile;
 #if defined(TELA_HIP)
-  if constexpr (!use_fp8) {  // tela-amd
+  if constexpr (!use_fp8) {  // tela-rocm
     if (dense_rows > 0) {
       constexpr int d_warps = 8, dense_smem = 2 * (2 * tile_bytes + tile * 8);
       ptx::configure_smem<exact_dense_wmma<d_warps>>(dense_smem);
@@ -1303,7 +1303,7 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
 
 }
 
-#if !defined(H3_HAVE_SM120_ARCH)
+#if !defined(TELA_HAVE_SM120_ARCH)
 void run_spark_fp4_120a(const Source&, const Dims&, const std::int32_t*, const std::int32_t*, const std::int32_t*,
                         const Buffers&, __nv_bfloat16*, Fp4PvMode, cudaStream_t, int) {
   throw std::runtime_error("mma_fp4 Spark requires a build with Blackwell sm_120/sm_121 support");

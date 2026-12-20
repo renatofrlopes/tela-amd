@@ -3,11 +3,14 @@
 #include "models/h3/codecopsd.h"
 #include "models/h3/pipeline.h"
 #include "models/h3/refmod.h"
+#include "models/ideogram4/pipeline.h"
 #include "models/qwen3vl/qwen3vl.h"
+#include "models/relayvsr/pipeline.h"
+#include "models/seedvr2/pipeline.h"
 
 #include <stdexcept>
 
-namespace h3::engine {
+namespace tela::engine {
 
 bool codec_gazer_available() {
   return has_codec_gazer();
@@ -26,12 +29,15 @@ namespace detail {
 std::span<const Family> builtin_families() {
   static const Family k_families[] = {
       models::h3::family(),
+      models::seedvr2::family(),
+      models::relayvsr::family(),
+      models::ideogram4::family(),
   };
   return k_families;
 }
 
 bool try_quantize_encoder(const Options& opts, const std::filesystem::path& out_path,
-                          cudaStream_t stream, h3_progress_fn, void*) {
+                          cudaStream_t stream, tela_progress_fn, void*) {
   const Safetensors probe(opts.checkpoint);
   if (!text_encoder::is_qwen3vl_checkpoint(probe)) return false;
   if (opts.quantize_format != linear::Format::int4 && opts.quantize_format != linear::Format::nvfp4)

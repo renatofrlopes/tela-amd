@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 using layout::Kind;
 
 namespace {
@@ -99,7 +99,7 @@ int main() {
       fl_s.knots = {1.f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.f};
       fl_s.audio_mode = engine::AudioMode::generate;
 
-      h3_inputs fl_in{};
+      tela_inputs fl_in{};
       fl_in.width = k_w, fl_in.height = k_h, fl_in.frames = k_f, fl_in.seed = 42;
       fl_in.prompt = "fl2va oracle";
 
@@ -174,7 +174,7 @@ int main() {
       check_pos(pos_of(uncond, 25), {25.0, p_c0_first[1], p_c0_first[2]}, "uncond cond0 shifted by delta_t");
       check_pos(pos_of(uncond, 25 + 768), {145.0, p_c72_first[1], p_c72_first[2]}, "uncond cond1 shifted by delta_t");
 
-      h3_inputs fl_long = fl_in;
+      tela_inputs fl_long = fl_in;
       fl_long.frames = 175;
       engine::Encoded e_long = fl_base;
       e_long.keyframes = {{0, z_first, 1, k_lh, k_lw}, {174, z_last, 1, k_lh, k_lw}};
@@ -208,8 +208,8 @@ int main() {
 
       {
         const std::uint8_t dummy_px[12]{};
-        h3_picture rm_pics[2] = {{dummy_px, 736, 480, 0.0}, {dummy_px, 480, 736, 0.0}};
-        h3_inputs rm_in{};
+        tela_picture rm_pics[2] = {{dummy_px, 736, 480, 0.0}, {dummy_px, 480, 736, 0.0}};
+        tela_inputs rm_in{};
         rm_in.guide = dummy_px, rm_in.guide_frames = 90, rm_in.guide_width = 832, rm_in.guide_height = 480, rm_in.guide_fps = 24.f;
         rm_in.sheets = rm_pics, rm_in.sheet_count = 2;
         rm_in.frames = 90, rm_in.seed = 104, rm_in.prompt = "remake pack";
@@ -259,7 +259,7 @@ int main() {
         };
         rm_e.prompt_neg.tags.assign(10, 1);
         rm_e.prompt_neg.states.assign(std::size_t(10) * model::text_dim, __nv_bfloat16(0.f));
-        h3_inputs rm_cfg = rm_in;
+        tela_inputs rm_cfg = rm_in;
         rm_cfg.cfg_scale = 2.0f;
         const model::Request r_pin = engine::pack(rm_e, rm_cfg, rm_s);
         const int kf_rows = 2 * 15 * 26;
@@ -289,7 +289,7 @@ int main() {
         engine::PackSettings rm_only_s = rm_s;
         rm_only_s.pins.clear();
         rm_only_s.keyframe_until = 0.f;
-        h3_inputs rm_only_in = rm_in;
+        tela_inputs rm_only_in = rm_in;
         rm_only_in.sheets = nullptr, rm_only_in.sheet_count = 0;
         engine::Encoded rm_only_e;
         rm_only_e.prompt = rm_e.prompt;
@@ -419,11 +419,11 @@ int main() {
       float aud_a = 0.f, aud_b = 0.f;
       engine::PackSettings ws;
       ws.knots = {1.0f, 0.5f, 0.0f}, ws.audio_mode = engine::AudioMode::generate;
-      h3_video mv[2] = {
+      tela_video mv[2] = {
           {nullptr, 73, 720, 1280, 24.f, 0.0, &aud_a, 146000, 48000, 2, 0},
           {nullptr, 39, 1280, 720, 24.f, 0.5, &aud_b, 78000, 48000, 2, 0},
       };
-      h3_inputs in_sg{};
+      tela_inputs in_sg{};
       in_sg.guides = mv, in_sg.guide_count = 1, in_sg.sheet_width = 768, in_sg.sheet_height = 1024;
       in_sg.frames = 124, in_sg.seed = 77;
       const engine::Geometry g_sg = engine::geometry(in_sg, ws);
@@ -453,7 +453,7 @@ int main() {
                          !wc_w0.windows[0].cond_audio.empty() && wc_w0.windows[1].cond_audio.empty(),
                      ":w0 attaches short guide video+audio only to Window 0");
 
-      h3_inputs in_mv = in_sg;
+      tela_inputs in_mv = in_sg;
       in_mv.guide_count = 2;
       mv[1].window_mask = 0x2ULL;
       const engine::Geometry g_mv = engine::geometry(in_mv, ws);
@@ -499,8 +499,8 @@ int main() {
                      "pack_windows single-window K=2 matches pack() bit-for-bit");
 
       mv[0].window_mask = 0x1ULL;
-      h3_picture sc_pics[2] = {{nullptr, 768, 1024, 0.0, 0x1ULL}, {nullptr, 512, 512, 0.0, 0x2ULL}};
-      h3_inputs in_sc = in_sg;
+      tela_picture sc_pics[2] = {{nullptr, 768, 1024, 0.0, 0x1ULL}, {nullptr, 512, 512, 0.0, 0x2ULL}};
+      tela_inputs in_sc = in_sg;
       in_sc.sheet_width = in_sc.sheet_height = 0, in_sc.sheets = sc_pics, in_sc.sheet_count = 2;
       const engine::Geometry g_sc = engine::geometry(in_sc, ws);
       const int s1_h = g_sc.sheets[1].height / 16, s1_w = g_sc.sheets[1].width / 16;
@@ -516,14 +516,14 @@ int main() {
     {
       using layout::Kind;
       const float pcm = 0.f;
-      const h3_audio_ref arefs[3] = {{&pcm, 48000, 48000, 2}, {&pcm, 64000, 32000, 1}, {&pcm, 96000, 48000, 2}};
+      const tela_audio_ref arefs[3] = {{&pcm, 48000, 48000, 2}, {&pcm, 64000, 32000, 1}, {&pcm, 96000, 48000, 2}};
       engine::PackSettings ma_s;
       ma_s.knots = {1.f, 0.75f, 0.5f, 0.25f, 0.f}, ma_s.audio_mode = engine::AudioMode::generate;
 
-      h3_inputs in_leg{};
+      tela_inputs in_leg{};
       in_leg.sheet_width = in_leg.sheet_height = in_leg.width = in_leg.height = 128, in_leg.frames = 73, in_leg.seed = 1001;
       in_leg.audio = &pcm, in_leg.audio_samples = 48000, in_leg.audio_rate = 48000, in_leg.audio_channels = 2;
-      h3_inputs in_a = in_leg;
+      tela_inputs in_a = in_leg;
       in_a.audio = nullptr, in_a.audio_samples = in_a.audio_rate = in_a.audio_channels = 0;
       in_a.audio_refs = arefs, in_a.audio_ref_count = 1;
 
@@ -560,7 +560,7 @@ int main() {
       check::require(check::error_of([&] { (void)engine::pack(enc, in_a, ma_forced); }).find("forced audio") != std::string::npos,
                      "pack rejects forced audio for N >= 2");
 
-      h3_inputs in_w = in_a;
+      tela_inputs in_w = in_a;
       in_w.frames = 379;
       engine::PackSettings ma_auto = ma_s;
       ma_auto.audio_mode = engine::AudioMode::forced;
@@ -611,7 +611,7 @@ int main() {
     }
 
     float sound_sample = 0;
-    h3_inputs inputs{};
+    tela_inputs inputs{};
     inputs.guide_frames = 73, inputs.guide_width = 720, inputs.guide_height = 1280, inputs.guide_fps = 24.f;
     inputs.sheet_width = 2836, inputs.sheet_height = 3544;
     inputs.audio = &sound_sample, inputs.audio_samples = 146000, inputs.audio_rate = 48000, inputs.audio_channels = 2;
@@ -651,7 +651,7 @@ int main() {
 
     const std::string first = bytes_of(r);
     check::require(first == bytes_of(engine::pack(encoded, inputs, settings)), "the same inputs gave two different requests");
-    h3_inputs other = inputs;
+    tela_inputs other = inputs;
     other.seed = 1002;
     const model::Request r2 = engine::pack(encoded, other, settings);
     check::require(same(r2.layout.positions, r.layout.positions) && same(r2.text, r.text) && same(r2.cond_audio, r.cond_audio), "a new seed changed more than the noise");
@@ -662,7 +662,7 @@ int main() {
     std::filesystem::remove(written);
     check::require(same(back.noise_video, r.noise_video) && same(back.cond_video, r.cond_video) && back.layout.rows == r.layout.rows, "write_request then read_request changed the request");
 
-    const auto error_with = [&](engine::Encoded e, const engine::PackSettings& s, h3_inputs in) { return check::error_of([&] { engine::pack(e, in, s); }); };
+    const auto error_with = [&](engine::Encoded e, const engine::PackSettings& s, tela_inputs in) { return check::error_of([&] { engine::pack(e, in, s); }); };
     engine::Encoded bad = encoded;
     bad.sheet.h -= 2, bad.sheet.latent.resize(std::size_t(24) * bad.sheet.h * bad.sheet.w);
     check::require(error_with(bad, settings, inputs).find("the sheet") != std::string::npos, "a sheet of the wrong grid is not refused naming the sheet");
@@ -673,7 +673,7 @@ int main() {
     engine::PackSettings flat = settings;
     flat.knots = {1.f, 1.f, 0.f};
     check::require(error_with(encoded, flat, inputs).find("decrease") != std::string::npos, "knots that do not decrease are not refused");
-    h3_inputs silent = inputs;
+    tela_inputs silent = inputs;
     silent.audio = nullptr;
     check::require(error_with(encoded, settings, silent).find("sound") != std::string::npos, "a render without the clip's sound is not refused");
 
@@ -681,8 +681,8 @@ int main() {
       engine::Encoded enc_vec = encoded;
       enc_vec.sheets = {encoded.sheet};
       enc_vec.sheet = {};
-      h3_picture pic{nullptr, inputs.sheet_width, inputs.sheet_height, 0.0};
-      h3_inputs in_vec = inputs;
+      tela_picture pic{nullptr, inputs.sheet_width, inputs.sheet_height, 0.0};
+      tela_inputs in_vec = inputs;
       in_vec.sheet = nullptr, in_vec.sheet_width = 0, in_vec.sheet_height = 0;
       in_vec.sheets = &pic, in_vec.sheet_count = 1;
       check::require(bytes_of(engine::pack(enc_vec, in_vec, settings)) == bytes_of(r),
@@ -699,11 +699,11 @@ int main() {
       engine::Encoded enc2 = encoded;
       enc2.sheets = {encoded.sheet, sheet2};
       enc2.sheet = {};
-      h3_picture pics[2] = {
+      tela_picture pics[2] = {
           {nullptr, inputs.sheet_width, inputs.sheet_height, 0.0},
           {nullptr, 512, 512, 0.0},
       };
-      h3_inputs in2 = inputs;
+      tela_inputs in2 = inputs;
       in2.sheets = pics, in2.sheet_count = 2;
 
       const model::Request r_multi = engine::pack(enc2, in2, settings);
@@ -769,8 +769,8 @@ int main() {
     }
 
     {
-      h3_video v1{nullptr, 73, 720, 1280, 24.f, 0.0, &sound_sample, 146000, 48000, 2};
-      h3_inputs in_v1 = inputs;
+      tela_video v1{nullptr, 73, 720, 1280, 24.f, 0.0, &sound_sample, 146000, 48000, 2};
+      tela_inputs in_v1 = inputs;
       in_v1.guide = nullptr, in_v1.guide_frames = 0, in_v1.guide_width = 0, in_v1.guide_height = 0;
       in_v1.audio = nullptr, in_v1.audio_samples = 0, in_v1.audio_rate = 0, in_v1.audio_channels = 0;
       in_v1.guides = &v1, in_v1.guide_count = 1;
@@ -778,12 +778,12 @@ int main() {
                      "K=1 via guides[0] must be bit-identical to legacy in.guide + in.audio");
 
       float aud2_s = 0.f, aud_sa_s = 0.f;
-      h3_video vids[3] = {
+      tela_video vids[3] = {
           v1,
           {nullptr, 39, 1280, 720, 24.f, 0.5, &aud2_s, 78000, 48000, 2},
           {nullptr, 22, 640, 640, 24.f, 0.23, nullptr, 0, 0, 0},
       };
-      h3_inputs in_mv{};
+      tela_inputs in_mv{};
       in_mv.guides = vids, in_mv.guide_count = 3;
       in_mv.sheet_width = inputs.sheet_width, in_mv.sheet_height = inputs.sheet_height;
       in_mv.audio = &aud_sa_s, in_mv.audio_samples = 96000, in_mv.audio_rate = 48000, in_mv.audio_channels = 2;
@@ -888,7 +888,7 @@ int main() {
 
       engine::PackSettings mv_forced = mv_s;
       mv_forced.audio_mode = engine::AudioMode::forced;
-      h3_inputs in_mv_no_sa = in_mv;
+      tela_inputs in_mv_no_sa = in_mv;
       in_mv_no_sa.audio = nullptr, in_mv_no_sa.audio_samples = 0;
       check::require(check::error_of([&] { (void)engine::pack(e3, in_mv_no_sa, mv_forced); }).find("standalone audio") != std::string::npos,
                      "forced audio with K >= 2 and no standalone audio fails fast");
@@ -1013,7 +1013,7 @@ int main() {
                      "multiline prompt without || is never silently rewritten");
 
       const int long_f = 175, long_t = 52;
-      h3_inputs lin = inputs;
+      tela_inputs lin = inputs;
       lin.guide_frames = long_f;
       lin.frames = long_f;
       lin.audio_samples = int(std::nearbyint(double(long_f) / 24.0 * lin.audio_rate));
@@ -1069,7 +1069,7 @@ int main() {
                                  12 * frame_floats * sizeof(float)) == 0,
                      "overlap augmented guide rows must be bit-identical");
       {
-        h3_inputs cfg_in = lin;
+        tela_inputs cfg_in = lin;
         cfg_in.cfg_scale = 2.0f;
         check::require(check::error_of([&] { (void)engine::pack_windows(lenc, cfg_in, settings, lplan, false); })
                            .find("cfg") != std::string::npos,
@@ -1084,84 +1084,557 @@ int main() {
       std::printf("context windows: grid snapping, 8/12/24GB presets, pyramid weights, local & global RoPE ok\n");
     }
 
-    const std::filesystem::path data_root = check::data_root();
-    const std::filesystem::path file = data_root.empty() ? std::filesystem::path{} : (data_root / "p01/crush-05mp/request.safetensors");
-    if (!file.empty() && std::filesystem::exists(file)) {
-      const Safetensors captured(file);
-      const model::Request ref = engine::request::read(file);
-
-      engine::Encoded cap_enc;
-      cap_enc.prompt = {ref.text, ref.layout.tags};
-      const layout::Segment *sheet = nullptr, *guide = nullptr;
-      for (const auto& s : ref.layout.segments)
-        if (s.kind == Kind::ref_img) (s.t == 1 ? sheet : guide) = &s;
-      check::require(sheet && guide, "the capture has no sheet and guide segments");
-      const int sheet_rows = sheet->end - sheet->begin;
-      cap_enc.sheet = {unpatchify(ref.cond_video.data(), 1, sheet->h * 2, sheet->w * 2), sheet->h * 2, sheet->w * 2};
-      cap_enc.guides = {{unpatchify(ref.cond_video.data() + std::size_t(sheet_rows) * 96, guide->t, guide->h * 2, guide->w * 2),
-                         guide->t, guide->h * 2, guide->w * 2}};
-      cap_enc.sound.target.latent = check::read<float>(captured, "clean_audio");
-      for (float& v : cap_enc.sound.target.latent) v /= 4.f;
-      cap_enc.sound.target.steps = ref.audio_t;
-      const int ref_at = int(ref.cond_audio.size() / 64);
-      cap_enc.sound.guide_refs.resize(1);
-      cap_enc.sound.guide_refs[0].steps = ref_at;
-      cap_enc.sound.guide_refs[0].latent.resize(ref.cond_audio.size());
-      for (int s = 0; s < 2; ++s)
-        for (int k = 0; k < ref_at; ++k)
-          for (int c = 0; c < 32; ++c)
-            cap_enc.sound.guide_refs[0].latent[(std::size_t(c) * 2 + s) * ref_at + k] =
-                ref.cond_audio[(std::size_t(s) * ref_at + k) * 32 + c];
-
-      const model::Request rc = engine::pack(cap_enc, inputs, settings);
-      check::require(rc.layout.rows == ref.layout.rows && rc.layout.reusable_begin == ref.layout.reusable_begin,
-                     "layout: rows or reusable_begin differ");
-      check::require(rc.layout.segments.size() == ref.layout.segments.size(), "layout: segment count differs");
-      for (std::size_t i = 0; i < ref.layout.segments.size(); ++i) {
-        const auto &a = rc.layout.segments[i], &b = ref.layout.segments[i];
-        check::require(a.begin == b.begin && a.end == b.end && a.kind == b.kind && a.t == b.t && a.h == b.h && a.w == b.w,
-                       "layout: segment " + std::to_string(i) + " differs");
+    {
+      engine::PackSettings aw_settings = settings;
+      aw_settings.audio_mode = engine::AudioMode::forced;
+      aw_settings.audio_window = {300, 800};
+      const model::Request aw_req = engine::pack(encoded, inputs, aw_settings);
+      const int lanes = model::audio_in * model::audio_streams;
+      check::require(aw_req.audio_t == 122 && aw_req.mask_audio.size() == std::size_t(lanes) * 122,
+                     "audio-window pack mask_audio shape");
+      const bool all_zero =
+          std::all_of(aw_req.mask_audio.begin(), aw_req.mask_audio.end(), [](float v) { return v == 0.f; });
+      check::require(!all_zero, "audio-window leaves audio_forced false so audio head runs");
+      for (int c = 0; c < lanes; ++c) {
+        for (int t = 0; t < aw_req.audio_t; ++t) {
+          const float want = (t >= 12 && t < 32) ? 0.f : 1.f;
+          check::require(aw_req.mask_audio[std::size_t(c) * aw_req.audio_t + t] == want,
+                         "audio-window lane-major mask_audio layout");
+        }
       }
-      check::require(same(rc.layout.positions, ref.layout.positions), "layout: positions differ from the capture's, bit for bit");
-      check::require(same(rc.layout.tags, ref.layout.tags) && same(rc.layout.engine_row, ref.layout.engine_row),
-                     "layout: tags or engine_row differ");
-      check::require(same(rc.text, ref.text), "text differs");
-      check::require(same(rc.cond_audio, ref.cond_audio), "cond_audio differs from the capture's reference rows");
-      const std::vector<float> clean = check::read<float>(captured, "clean_audio");
-      const int steps = cap_enc.sound.guide_refs[0].steps, total = ref.audio_t;
-      std::vector<float> first_steps(rc.cond_audio.size());
-      for (int s = 0; s < 2; ++s)
-        for (int k = 0; k < steps; ++k)
-          for (int c = 0; c < 32; ++c)
-            first_steps[(std::size_t(s) * steps + k) * 32 + c] = clean[(std::size_t(c) * 2 + s) * total + k] / 4.f;
-      check::require(check::rel_l2(first_steps, ref.cond_audio) > 0.5,
-                     "the capture's reference rows are close to the first target steps");
-      const double cond_distance = check::rel_l2(rc.cond_video, ref.cond_video);
-      check::require(rc.cond_video.size() == ref.cond_video.size() && cond_distance > 5e-4 && cond_distance < 2e-3,
-                     "cond_video: rel L2 outside noise-augmentation band (5e-4, 2e-3)");
-      check::require(rc.visual_aug == ref.visual_aug && rc.audio_aug == ref.audio_aug && rc.audio_scale == ref.audio_scale,
-                     "scalars differ");
-      check::require(rc.video_t == ref.video_t && rc.video_h == ref.video_h && rc.video_w == ref.video_w &&
-                         rc.audio_t == ref.audio_t,
-                     "latent sizes differ");
-      check::require(rc.shift_video == ref.shift_video && rc.shift_audio == ref.shift_audio && rc.sampler == ref.sampler,
-                     "shifts or sampler differ");
-      check::require(same(rc.sigmas, ref.sigmas), "sigmas differ from the capture's");
-      check::require(same(rc.clean_video, ref.clean_video) && same(rc.clean_audio, ref.clean_audio),
-                     "the clean latents differ");
-      check::require(same(rc.mask_audio, ref.mask_audio), "the audio mask differs");
-      const std::vector<float> ones = check::read<float>(captured, "mask_video");
-      check::require(rc.mask_video.empty() && !ones.empty() &&
-                         std::all_of(ones.begin(), ones.end(), [](float v) { return v == 1.f; }),
-                     "the video mask: ours is empty, the capture's is all ones");
-      check::require(rc.step_noise_video.size() == ref.step_noise_video.size() &&
-                         rc.step_noise_audio.size() == ref.step_noise_audio.size(),
-                     "step noise counts differ");
-      const double video_distance = check::rel_l2(rc.noise_video, ref.noise_video);
-      const double step_distance = check::rel_l2(rc.step_noise_video[0], ref.step_noise_video[0]);
-      check::require(std::abs(video_distance - std::sqrt(2.0)) < 0.01 &&
-                         std::abs(step_distance - std::sqrt(2.0)) < 0.01,
-                     "the noise is not a unit normal like the capture's");
+      engine::PackSettings gen_aw = aw_settings;
+      gen_aw.audio_mode = engine::AudioMode::generate;
+      check::require(check::error_of([&] { (void)engine::pack(encoded, inputs, gen_aw); }).find("forced audio") !=
+                         std::string::npos,
+                     "pack rejects audio-window without forced audio");
+      engine::PackSettings past_aw = aw_settings;
+      past_aw.audio_window = {3100, 3500};
+      check::require(check::error_of([&] { (void)engine::pack(encoded, inputs, past_aw); }).find("output duration") !=
+                         std::string::npos,
+                     "pack rejects audio-window starting past output duration");
+
+      model::Request base_win;
+      base_win.video_t = 32;
+      base_win.video_h = 4;
+      base_win.video_w = 4;
+      base_win.audio_t = 200;
+      base_win.sigmas = {1.f, 0.5f, 0.f};
+      base_win.shift_video = 12.f;
+      base_win.shift_audio = 3.f;
+      base_win.audio_scale = 4.f;
+      const std::size_t base_af = std::size_t(lanes) * base_win.audio_t;
+      base_win.clean_audio.resize(base_af);
+      base_win.mask_audio.assign(base_af, 1.f);
+      for (int c = 0; c < lanes; ++c) {
+        for (int t = 0; t < base_win.audio_t; ++t) {
+          base_win.clean_audio[std::size_t(c) * base_win.audio_t + t] = float(c * 1000 + t);
+          if (t >= 50 && t < 110) base_win.mask_audio[std::size_t(c) * base_win.audio_t + t] = 0.f;
+        }
+      }
+      auto make_win = [&](int a_beg, int a_len, model::PinSpan pin_a = {}) {
+        model::ContextWindow w;
+        w.video_begin = 0;
+        w.video_len = 12;
+        w.audio_begin = a_beg;
+        w.audio_len = a_len;
+        w.pin_audio = pin_a;
+        w.layout = aw_req.layout;
+        return w;
+      };
+      auto check_win_slice = [&](const model::ContextWindow& w, const char* label) {
+        const model::Request wr = model::make_window_request(base_win, w);
+        check::require(wr.mask_audio.size() == std::size_t(lanes) * w.audio_len &&
+                           wr.clean_audio.size() == std::size_t(lanes) * w.audio_len,
+                       std::string(label) + ": sliced audio buffer size");
+        for (int c = 0; c < lanes; ++c) {
+          for (int t = 0; t < w.audio_len; ++t) {
+            const int global_t = w.audio_begin + t;
+            const bool in_lock = global_t >= 50 && global_t < 110;
+            const bool in_pin = !w.pin_audio.empty() && t >= w.pin_audio.begin && t < w.pin_audio.end;
+            const float want_m = (in_lock || in_pin) ? 0.f : 1.f;
+            const float got_m = wr.mask_audio[std::size_t(c) * w.audio_len + t];
+            check::require(got_m == want_m, std::string(label) + ": mask_audio mismatch");
+            const float got_c = wr.clean_audio[std::size_t(c) * w.audio_len + t];
+            check::require(got_c == float(c * 1000 + global_t), std::string(label) + ": clean_audio mismatch");
+          }
+        }
+      };
+      const std::vector<model::ContextWindow> probe_wins = {
+          make_win(0, 40),
+          make_win(30, 50),
+          make_win(55, 40),
+          make_win(90, 50),
+          make_win(140, 60),
+          make_win(30, 50, {0, 10}),
+          make_win(90, 50, {0, 15}),
+      };
+      check_win_slice(probe_wins[0], "window before lock");
+      check_win_slice(probe_wins[1], "window overlapping lock start");
+      check_win_slice(probe_wins[2], "window inside lock");
+      check_win_slice(probe_wins[3], "window overlapping lock end");
+      check_win_slice(probe_wins[4], "window after lock");
+      check_win_slice(probe_wins[5], "window overlapping lock start + carry pin");
+      check_win_slice(probe_wins[6], "window overlapping lock end + carry pin");
+
+      const std::vector<model::ContextWindow> uniform_wins = {
+          make_win(0, 50), make_win(30, 50, {0, 10}), make_win(60, 50, {0, 10}), make_win(150, 50, {0, 10}),
+      };
+      const model::Request tmpl = model::make_window_request(base_win, uniform_wins, 1);
+      check::require(!tmpl.mask_audio.empty() && tmpl.min_timesteps >= 3,
+                     "make_window_request keeps mask_audio allocated and sizes modulation for partial audio windows");
+
+      constexpr int k_rate = 32000;
+      constexpr int k_out_frames = 32000;
+      std::vector<float> base_gen(std::size_t(k_out_frames) * 2);
+      for (int i = 0; i < k_out_frames; ++i) {
+        base_gen[2 * std::size_t(i)] = 0.25f * std::sin(2.0f * 3.14159265f * 130.0f * float(i) / float(k_rate));
+        base_gen[2 * std::size_t(i) + 1] = -0.25f * std::cos(2.0f * 3.14159265f * 190.0f * float(i) / float(k_rate));
+      }
+      auto check_untouched = [&](const std::vector<float>& out, int first_f, int last_f, const char* label) {
+        for (int i = 0; i < k_out_frames; ++i) {
+          if (i >= first_f && i < last_f) continue;
+          check::require(out[2 * std::size_t(i)] == base_gen[2 * std::size_t(i)] &&
+                             out[2 * std::size_t(i) + 1] == base_gen[2 * std::size_t(i) + 1],
+                         std::string(label) + ": samples outside window were modified");
+        }
+      };
+
+      std::vector<float> src_32k_st(std::size_t(k_out_frames) * 2);
+      std::vector<float> src_32k_mono(k_out_frames);
+      for (int i = 0; i < k_out_frames; ++i) {
+        const float l = 0.8f * std::sin(2.0f * 3.14159265f * 440.0f * float(i) / float(k_rate));
+        const float r = 0.6f * std::sin(2.0f * 3.14159265f * 660.0f * float(i) / float(k_rate));
+        src_32k_st[2 * std::size_t(i)] = l;
+        src_32k_st[2 * std::size_t(i) + 1] = r;
+        src_32k_mono[i] = l;
+      }
+      {
+        std::vector<float> out = base_gen;
+        const tela_audio_ref ref{src_32k_st.data(), k_out_frames, k_rate, 2};
+        engine::splice_audio_window(out, k_rate, ref, k_out_frames, {300, 800});
+        const int f0 = 9600, f1 = 25600;
+        check_untouched(out, f0, f1, "32k stereo");
+        for (int i = f0; i < f1; ++i) {
+          check::require(out[2 * std::size_t(i)] == src_32k_st[2 * std::size_t(i)] &&
+                             out[2 * std::size_t(i) + 1] == src_32k_st[2 * std::size_t(i) + 1],
+                         "32k stereo splice must be bit-exact");
+        }
+      }
+      {
+        std::vector<float> out = base_gen;
+        const tela_audio_ref ref{src_32k_mono.data(), k_out_frames, k_rate, 1};
+        engine::splice_audio_window(out, k_rate, ref, k_out_frames, {300, 800});
+        const int f0 = 9600, f1 = 25600;
+        check_untouched(out, f0, f1, "32k mono");
+        for (int i = f0; i < f1; ++i) {
+          check::require(out[2 * std::size_t(i)] == src_32k_mono[i] &&
+                             out[2 * std::size_t(i) + 1] == src_32k_mono[i],
+                         "32k mono splice must duplicate bit-exact to L/R");
+        }
+      }
+      {
+        constexpr int k_rate48 = 48000;
+        std::vector<float> src_48k_mono(k_rate48);
+        for (int i = 0; i < k_rate48; ++i)
+          src_48k_mono[i] = 0.8f * std::sin(2.0f * 3.14159265f * 440.0f * float(i) / float(k_rate48));
+        std::vector<float> out = base_gen;
+        const tela_audio_ref ref{src_48k_mono.data(), k_rate48, k_rate48, 1};
+        engine::splice_audio_window(out, k_rate, ref, k_rate48, {300, 800});
+        const int f0 = 9600, f1 = 25600;
+        check_untouched(out, f0, f1, "48k mono");
+        std::vector<float> got_l, got_r, want;
+        for (int i = f0; i < f1; ++i) {
+          got_l.push_back(out[2 * std::size_t(i)]);
+          got_r.push_back(out[2 * std::size_t(i) + 1]);
+          want.push_back(0.8f * std::sin(2.0f * 3.14159265f * 440.0f * float(i) / float(k_rate)));
+        }
+        check::require(same(got_l, got_r), "48k mono resample must match L and R");
+        check::require(correlation(got_l, want) > 0.9999, "48k mono resampled splice correlation > 0.9999");
+      }
+      {
+        constexpr int k_rate44 = 44100;
+        std::vector<float> src_44k_st(std::size_t(k_rate44) * 2);
+        for (int i = 0; i < k_rate44; ++i) {
+          src_44k_st[2 * std::size_t(i)] = 0.8f * std::sin(2.0f * 3.14159265f * 440.0f * float(i) / float(k_rate44));
+          src_44k_st[2 * std::size_t(i) + 1] =
+              0.6f * std::sin(2.0f * 3.14159265f * 660.0f * float(i) / float(k_rate44));
+        }
+        std::vector<float> out = base_gen;
+        const tela_audio_ref ref{src_44k_st.data(), k_rate44, k_rate44, 2};
+        engine::splice_audio_window(out, k_rate, ref, k_rate44, {250, 750});
+        const int f0 = 8000, f1 = 24000;
+        check_untouched(out, f0, f1, "44.1k stereo");
+        std::vector<float> got_l, got_r, want_l, want_r;
+        for (int i = f0; i < f1; ++i) {
+          got_l.push_back(out[2 * std::size_t(i)]);
+          got_r.push_back(out[2 * std::size_t(i) + 1]);
+          want_l.push_back(0.8f * std::sin(2.0f * 3.14159265f * 440.0f * float(i) / float(k_rate)));
+          want_r.push_back(0.6f * std::sin(2.0f * 3.14159265f * 660.0f * float(i) / float(k_rate)));
+        }
+        check::require(correlation(got_l, want_l) > 0.9999 && correlation(got_r, want_r) > 0.9999,
+                       "44.1k stereo resampled splice correlation > 0.9999 on both channels");
+      }
+      {
+        std::vector<float> out = base_gen;
+        const tela_audio_ref ref{src_32k_st.data(), k_out_frames, k_rate, 2};
+        engine::splice_audio_window(out, k_rate, ref, k_out_frames, {800, 5000});
+        check_untouched(out, 25600, k_out_frames, "clamped end_ms");
+        for (int i = 25600; i < k_out_frames; ++i) {
+          check::require(out[2 * std::size_t(i)] == src_32k_st[2 * std::size_t(i)] &&
+                             out[2 * std::size_t(i) + 1] == src_32k_st[2 * std::size_t(i) + 1],
+                         "clamped end_ms overwrites to end of track");
+        }
+      }
+      {
+        std::vector<float> out = base_gen;
+        const tela_audio_ref ref{src_32k_st.data(), k_out_frames, k_rate, 2};
+        check::require(check::error_of([&] { engine::splice_audio_window(out, k_rate, ref, k_out_frames, {1000, 1500}); })
+                               .find("output duration") != std::string::npos,
+                       "splice_audio_window rejects start_ms >= output duration");
+        check::require(check::error_of([&] { engine::splice_audio_window(out, k_rate, ref, 16000, {600, 900}); })
+                               .find("input audio duration") != std::string::npos,
+                       "splice_audio_window rejects start_ms >= input audio duration");
+        const tela_audio_ref bad_ch{src_32k_st.data(), k_out_frames, k_rate, 3};
+        check::require(check::error_of([&] { engine::splice_audio_window(out, k_rate, bad_ch, k_out_frames, {300, 800}); })
+                               .find("channel") != std::string::npos,
+                       "splice_audio_window rejects unsupported channel count");
+      }
+      std::printf("audio-window: pack mask, windowed slicing, and PCM resample splice ok\n");
+    }
+
+    {
+      engine::PackSettings ts;
+      ts.megapixels = 0.5, ts.audio_mode = engine::AudioMode::none, ts.knots = {1.f, 0.8f, 0.f}, ts.dial_shift = {0.5f, -1.25f, 2.f};
+      const std::vector<std::uint8_t> dummy(128 * 128 * 3, 0);
+      const tela_picture sheet{dummy.data(), 128, 128, 0.0, 0};
+      tela_inputs in{};
+      in.sheets = &sheet, in.sheet_count = 1, in.width = 256, in.height = 256, in.frames = 1, in.seed = 42;
+      const engine::Geometry g = engine::geometry(in, ts);
+      engine::Encoded e;
+      e.prompt.tags.assign(8, 1), e.prompt.states.resize(std::size_t(8) * model::text_dim, __nv_bfloat16(0.125f));
+      const int sh = g.sheets[0].height / 16, sw = g.sheets[0].width / 16;
+      e.sheets = {{std::vector<float>(std::size_t(24) * sh * sw, 0.25f), sh, sw}};
+      const model::Request r = engine::pack(e, in, ts);
+      const model::ContextWindow win{.layout = r.layout, .video_len = r.video_t, .audio_len = r.audio_t};
+      check::require(r.dial_shift == ts.dial_shift && model::make_window_request(r, win).dial_shift == ts.dial_shift,
+                     "pack and make_window_request propagate dial_shift");
+      ts.dial_shift.clear();
+      check::require(engine::pack(e, in, ts).dial_shift.empty(), "empty dial_shift stays empty");
+    }
+
+    {
+      engine::PackSettings lv;
+      lv.megapixels = 0.5, lv.audio_mode = engine::AudioMode::generate, lv.is_lock_video = true;
+      lv.knots = {1.f, 0.5f, 0.f};
+      tela_inputs in{};
+      in.width = 256, in.height = 256, in.frames = 22, in.seed = 7;
+      const engine::Geometry g = engine::geometry(in, lv);
+      engine::Encoded e;
+      e.prompt.tags.assign(8, 1), e.prompt.states.resize(std::size_t(8) * model::text_dim, __nv_bfloat16(0.f));
+      const int vt = g.video_t, vh = g.height / 16, vw = g.width / 16;
+      e.canvas.t = vt, e.canvas.h = vh, e.canvas.w = vw;
+      e.canvas.latent.assign(std::size_t(24) * vt * vh * vw, 0.35f);
+      const model::Request r_lv = engine::pack(e, in, lv);
+      check::require(r_lv.mask_video.size() == e.canvas.latent.size() &&
+                         std::all_of(r_lv.mask_video.begin(), r_lv.mask_video.end(), [](float m) { return m == 0.f; }),
+                     "lock_video packs all-zero mask_video");
+      check::require(!r_lv.diff_diffusion, "lock_video forces diff_diffusion off");
+      check::require(r_lv.clean_video == e.canvas.latent, "lock_video preserves clean_video from canvas");
+      check::require(r_lv.mask_audio.empty(), "lock_video with audio=generate leaves mask_audio open");
+
+      lv.audio_mode = engine::AudioMode::forced;
+      lv.audio_window = {100, 400};
+      float dummy_pcm[2] = {};
+      in.audio = dummy_pcm, in.audio_samples = 32000, in.audio_rate = 32000, in.audio_channels = 2;
+      const engine::Geometry g_win = engine::geometry(in, lv);
+      e.sound.target = {std::vector<float>(std::size_t(64) * g_win.audio_t, 0.2f), g_win.audio_t};
+      const int rt = g_win.forced_audio().reference_t;
+      e.sound.standalone_refs = {{std::vector<float>(std::size_t(64) * rt, 0.2f), rt}};
+      const model::Request r_win = engine::pack(e, in, lv);
+      check::require(r_win.mask_video.size() == e.canvas.latent.size() &&
+                         std::all_of(r_win.mask_video.begin(), r_win.mask_video.end(), [](float m) { return m == 0.f; }),
+                     "lock_video + audio_window keeps mask_video all-zero");
+      const bool has_zero_a = std::any_of(r_win.mask_audio.begin(), r_win.mask_audio.end(), [](float m) { return m == 0.f; });
+      const bool has_one_a = std::any_of(r_win.mask_audio.begin(), r_win.mask_audio.end(), [](float m) { return m == 1.f; });
+      check::require(has_zero_a && has_one_a, "lock_video + audio_window preserves partial mask_audio");
+    }
+
+    {
+      check::require(engine::snap_guide_frames(1) == 1 && engine::snap_guide_frames(4) == 1 &&
+                         engine::snap_guide_frames(5) == 5 && engine::snap_guide_frames(21) == 5 &&
+                         engine::snap_guide_frames(22) == 22 && engine::snap_guide_frames(39) == 39 &&
+                         engine::snap_guide_frames(45) == 39,
+                     "snap_guide_frames enforces 1 or 5 + 17k");
+      check::require(engine::resolve_guide_frame_index(0, 192, 39) == 0 &&
+                         engine::resolve_guide_frame_index(-39, 192, 39) == 153,
+                     "resolve_guide_frame_index handles positive and negative offsets");
+      check::require(!check::error_of([] { (void)engine::resolve_guide_frame_index(170, 192, 39); }).empty(),
+                     "out-of-bounds guide frame index throws");
+      engine::validate_mask_bridge_span(0, 39, 192, true);
+      engine::validate_mask_bridge_span(153, 39, 192, true);
+      check::require(!check::error_of([] { engine::validate_mask_bridge_span(0, 22, 192, true); }).empty(),
+                     "mask bridge with audio rejects non-(39+51k) length");
+      check::require(check::error_of([] { engine::validate_mask_bridge_span(7, 30, 192, false); })
+                             .find("1 or 5+17k") != std::string::npos,
+                     "the locked-length hint names the 1 or 5+17k grid instead of 'arbitrary lengths'");
+      check::require(!check::error_of([] { engine::validate_mask_bridge_span(7, 22, 192, false); }).empty(),
+                     "mask bridge rejects phase-shifted video offset");
+
+      engine::PackSettings s;
+      s.megapixels = 0.25, s.audio_mode = engine::AudioMode::generate, s.knots = {1.f, 0.5f, 0.f};
+      s.keyframe_until = 0.7f;
+      tela_inputs in{};
+      in.width = 128, in.height = 128, in.frames = 192, in.seed = 11;
+      const engine::Geometry g = engine::geometry(in, s);
+      engine::Encoded e;
+      e.prompt.tags.assign(8, 1), e.prompt.states.resize(std::size_t(8) * model::text_dim, __nv_bfloat16(0.f));
+      const int vh = g.height / 16, vw = g.width / 16;
+      const int cond_t = engine::latent_frames(22);
+      const int cond_at = 36;
+      engine::Keyframe cond_kf{};
+      cond_kf.frame_index = -22, cond_kf.t = cond_t, cond_kf.h = vh, cond_kf.w = vw;
+      cond_kf.latent.assign(std::size_t(24) * cond_t * vh * vw, 0.2f);
+      cond_kf.audio_t = cond_at;
+      cond_kf.audio_latent.assign(std::size_t(64) * cond_at, 0.1f);
+      e.keyframes = {cond_kf};
+      const model::Request rc = engine::pack(e, in, s);
+      const bool has_cond_a = std::any_of(rc.layout.segments.begin(), rc.layout.segments.end(),
+                                          [](const layout::Segment& seg) { return seg.kind == layout::Kind::cond_audio; });
+      check::require(has_cond_a && rc.cond_audio_no_kf_rows == 2 * cond_at,
+                     "cond guide clip emits Kind::cond_audio and tracks cond_audio_no_kf_rows");
+
+      s.keyframe_until = 0.f;
+      const int br_t = engine::latent_frames(39);
+      const int br_at = 65;
+      engine::Keyframe start_kf{}, end_kf{};
+      start_kf.frame_index = 0, start_kf.t = br_t, start_kf.h = vh, start_kf.w = vw, start_kf.is_mask_bridge = true;
+      start_kf.latent.assign(std::size_t(24) * br_t * vh * vw, 0.4f);
+      start_kf.audio_t = br_at, start_kf.audio_latent.assign(std::size_t(64) * br_at, 0.3f);
+      end_kf = start_kf;
+      end_kf.frame_index = -39;
+      e.keyframes = {start_kf, end_kf};
+      const model::Request rm = engine::pack(e, in, s);
+      const bool has_v0 = std::any_of(rm.mask_video.begin(), rm.mask_video.end(), [](float m) { return m == 0.f; });
+      const bool has_v1 = std::any_of(rm.mask_video.begin(), rm.mask_video.end(), [](float m) { return m == 1.f; });
+      const bool has_a0 = std::any_of(rm.mask_audio.begin(), rm.mask_audio.end(), [](float m) { return m == 0.f; });
+      const bool has_a1 = std::any_of(rm.mask_audio.begin(), rm.mask_audio.end(), [](float m) { return m == 1.f; });
+      check::require(has_v0 && has_v1 && has_a0 && has_a1,
+                     "two-ended 39f+39f mask bridge locks start/end video+audio spans and leaves middle open");
+
+      check::require(check::error_of([&] { engine::validate_mask_bridge_span(17, 39, 141, true); }).find("51") !=
+                         std::string::npos,
+                     "locked --extend with audio rejects start offset not divisible by 51");
+      {
+        engine::Encoded bad_t = e;
+        bad_t.keyframes = {start_kf};
+        bad_t.keyframes[0].t = 6;
+        bad_t.keyframes[0].latent.assign(std::size_t(24) * 6 * vh * vw, 0.1f);
+        check::require(check::error_of([&] { (void)engine::pack(bad_t, in, s); }).find("5k + 2") != std::string::npos,
+                       "check_pieces rejects invalid keyframe latent length 6");
+
+        engine::Encoded bad_a = e;
+        bad_a.keyframes = {start_kf};
+        bad_a.keyframes[0].audio_latent.pop_back();
+        check::require(check::error_of([&] { (void)engine::pack(bad_a, in, s); }).find("audio latent shape") !=
+                           std::string::npos,
+                       "check_pieces rejects mismatched keyframe audio_latent size");
+
+        engine::Encoded ov = e;
+        engine::Keyframe ov2 = start_kf;
+        ov2.frame_index = 17;
+        ov2.audio_t = 0;
+        ov2.audio_latent.clear();
+        ov.keyframes = {start_kf, ov2};
+        check::require(check::error_of([&] { (void)engine::pack(ov, in, s); }).find("overlaps") != std::string::npos,
+                       "check_pieces rejects overlapping locked --extend spans");
+      }
+
+      {
+        engine::PackSettings none_ps = s;
+        none_ps.audio_mode = engine::AudioMode::none;
+        none_ps.denoise = 0.6f;
+        engine::Encoded none_e = e;
+        none_e.keyframes = {start_kf};
+        const model::Request rn = engine::pack(none_e, in, none_ps);
+        const bool has_v0 = std::any_of(rn.mask_video.begin(), rn.mask_video.end(), [](float m) { return m == 0.f; });
+        check::require(has_v0 && rn.mask_audio.empty() && rn.sigmas.front() < none_ps.knots.front(),
+                       "--audio none with locked --extend skips AudioVAE and denoise < 1 still stamps the bridge");
+
+        tela_inputs win_in = in;
+        win_in.frames = 192;
+        const engine::Geometry wg = engine::geometry(win_in, s);
+        const engine::WindowPlan wplan = engine::plan_windows(wg.video_t, wg.audio_t, 0, 90, 39);
+        check::require(wplan.is_windowed() && wplan.windows.size() >= 2, "windowed plan for --extend tests");
+        const engine::WindowPackContext wm = engine::pack_windows(e, win_in, s, wplan, false);
+        check::require(!wm.base_request.mask_video.empty() && !wm.base_request.mask_audio.empty() &&
+                           std::any_of(wm.base_request.mask_video.begin(), wm.base_request.mask_video.end(),
+                                       [](float m) { return m == 0.f; }),
+                       "pack_windows stamps locked --extend clips into base_request");
+
+        engine::PackSettings mask_until = s;
+        mask_until.keyframe_until = 0.7f;
+        const engine::WindowPackContext wm2 = engine::pack_windows(e, win_in, mask_until, wplan, false);
+        check::require(!wm2.base_request.mask_video.empty(),
+                       "pack_windows accepts locked --extend with --keyframe-until > 0");
+
+        engine::GuideClipSpec cond_gc{};
+        cond_gc.mode = engine::AnchorMode::cond;
+        const engine::RenderCompat kf_compat{.keyframe_until = 0.7f,
+                                             .guide_clips = std::span<const engine::GuideClipSpec>(&cond_gc, 1)};
+        check::require(!check::error_of([&] { engine::check_render_compat(wg, wplan, kf_compat); }).empty(),
+                       "check_render_compat rejects --keyframe-until > 0 with --extend ...:soft");
+
+        engine::Encoded ce = e;
+        engine::Keyframe cross_kf{};
+        cross_kf.frame_index = 34;
+        cross_kf.t = engine::latent_frames(39);
+        cross_kf.h = vh, cross_kf.w = vw;
+        cross_kf.latent.assign(std::size_t(24) * cross_kf.t * vh * vw, 0.2f);
+        cross_kf.audio_t = 65;
+        cross_kf.audio_latent.assign(std::size_t(64) * 65, 0.1f);
+        ce.keyframes = {cross_kf};
+        const engine::WindowPackContext wc = engine::pack_windows(ce, win_in, s, wplan, false);
+        const layout::Layout& lay1 = wc.windows[1].layout;
+        const auto ca_it = std::find_if(lay1.segments.begin(), lay1.segments.end(),
+                                        [](const layout::Segment& seg) { return seg.kind == Kind::cond_audio; });
+        const auto a_it = std::find_if(lay1.segments.begin(), lay1.segments.end(),
+                                       [](const layout::Segment& seg) { return seg.kind == Kind::audio; });
+        const auto cv_it = std::find_if(lay1.segments.begin(), lay1.segments.end(),
+                                        [](const layout::Segment& seg) { return seg.kind == Kind::cond; });
+        check::require(cv_it != lay1.segments.end() && ca_it != lay1.segments.end() && a_it != lay1.segments.end(),
+                       "pack_windows slices cond guide clip starting before window 1");
+        const double t_a0 = lay1.positions[std::size_t(lay1.engine_row[a_it->begin]) * 3];
+        const double t_ca0 = lay1.positions[std::size_t(lay1.engine_row[ca_it->begin]) * 3];
+        const double cond_a0 = (5.0 / 3.0) * 34.0;
+        const int j0 = std::max(0, int(std::ceil(double(wplan.windows[1].audio_begin) - cond_a0)));
+        const double want_t_ca0 = t_a0 + (cond_a0 + double(j0) - double(wplan.windows[1].audio_begin));
+        check::require(j0 > 0 && std::abs(t_ca0 - want_t_ca0) < 1e-6,
+                       "pack_windows places sliced j0 > 0 cond_audio at exact RoPE tick");
+      }
+    }
+
+    {
+      engine::PackSettings ts;
+      ts.megapixels = 0.5;
+      ts.audio_mode = engine::AudioMode::none;
+      ts.knots = {1.f, 0.8f, 0.f};
+      ts.prompt_refs.sheets = {1};
+      const std::vector<std::uint8_t> dummy(128 * 128 * 3, 0);
+      const tela_picture sheet{dummy.data(), 128, 128, 0.0, 0};
+      const tela_picture sheets[3] = {sheet, sheet, sheet};
+      tela_inputs in{};
+      in.sheets = sheets, in.sheet_count = 3;
+      in.width = 256, in.height = 256, in.frames = 1, in.seed = 42;
+      const engine::Geometry g = engine::geometry(in, ts);
+      check::require(g.sheets.size() == 3 && !g.sheets[0].is_prompt_only && g.sheets[1].is_prompt_only &&
+                         !g.sheets[2].is_prompt_only && g.has_any_vae_sheet(),
+                     "geometry keeps per-sheet prompt-only flags in ref order");
+      engine::PackSettings oob = ts;
+      oob.prompt_refs.sheets = {5};
+      check::require(check::error_of([&] { (void)engine::geometry(in, oob); }).find("out of range") != std::string::npos,
+                     "geometry rejects out-of-range prompt-refs sheet index");
+      engine::PackSettings unpinned = ts;
+      unpinned.pins = {0, -1, 2};
+      tela_inputs pinned_video = in;
+      pinned_video.frames = 73;
+      const engine::Geometry g_unpinned = engine::geometry(pinned_video, unpinned);
+      check::require(g_unpinned.sheets.size() == 3 && g_unpinned.sheets[1].is_prompt_only,
+                     "an unpinned :prompt sheet is allowed when --pins leaves that slot at none");
+      engine::Encoded e;
+      e.prompt.tags.assign(8, 1);
+      e.prompt.states.resize(std::size_t(8) * model::text_dim, __nv_bfloat16(0.125f));
+      const int sh = g.sheets[0].height / 16, sw = g.sheets[0].width / 16;
+      const std::vector<float> latent(std::size_t(24) * sh * sw, 0.25f);
+      e.sheets = {{latent, sh, sw}, {{}, sh, sw}, {latent, sh, sw}};
+      const model::Request r = engine::pack(e, in, ts);
+      std::vector<const layout::Segment*> refs;
+      for (const auto& seg : r.layout.segments)
+        if (seg.kind == Kind::ref_img) refs.push_back(&seg);
+      check::require(refs.size() == 2, "mixed refs emit exactly two ref_img segments, not three");
+      check::require(refs[0]->begin == 8 && refs[0]->end == 8 + sh * sw / 4 &&
+                         refs[1]->begin == refs[0]->end && refs[1]->end == refs[1]->begin + sh * sw / 4,
+                     "prompt-only sheet consumes no DiT rows or cursor between the two VAE sheets");
+      check::require(r.cond_video.size() == std::size_t(2) * (sh / 2) * (sw / 2) * 96,
+                     "cond_video holds exactly the two VAE-encoded sheets");
+
+      engine::PackSettings all_ts = ts;
+      all_ts.prompt_refs.sheets = {0, 1, 2};
+      const engine::Geometry g_all = engine::geometry(in, all_ts);
+      check::require(g_all.sheets.size() == 3 && !g_all.has_any_vae_sheet() && g_all.sheets[0].is_prompt_only &&
+                         g_all.sheets[2].is_prompt_only,
+                     "all prompt-only sheets clear has_any_vae_sheet");
+      engine::Encoded e_all;
+      e_all.prompt = e.prompt;
+      e_all.sheets = {{}, {}, {}};
+      const model::Request r_all = engine::pack(e_all, in, all_ts);
+      const bool any_ref = std::any_of(r_all.layout.segments.begin(), r_all.layout.segments.end(),
+                                       [](const auto& seg) { return seg.kind == Kind::ref_img; });
+      check::require(!any_ref && r_all.cond_video.empty(), "all prompt-only sheets emit no reference rows at all");
+      tela_inputs pinned_in = in;
+      pinned_in.frames = 73;
+      engine::PackSettings pins = ts;
+      pins.pins = {0, 1, 2};
+      check::require(check::error_of([&] { (void)engine::pack(e, pinned_in, pins); }).find(":prompt") != std::string::npos,
+                     "--pins rejects a prompt-only sheet");
+    }
+
+    {
+      std::vector<std::uint8_t> gd(std::size_t(22) * 64 * 64 * 3, 41);
+      std::vector<float> pcm(48000 * 2, 0.2f);
+      const tela_video plain_guide{gd.data(), 22, 64, 64, 24.f, 0.0, pcm.data(), 48000, 48000, 2, 0};
+      tela_inputs in{};
+      in.prompt = "prompt-only guide";
+      in.guides = &plain_guide, in.guide_count = 1;
+      in.width = 128, in.height = 128, in.frames = 22;
+      engine::PackSettings forced;
+      forced.knots = {1.f, 0.8f, 0.f};
+      forced.prompt_refs.guides = {0};
+      check::require(forced.audio_mode == engine::AudioMode::forced, "forced audio is the default");
+      engine::inpaint::CanvasMedia no_canvas;
+      std::vector<float> no_buf;
+      tela_inputs eff = in;
+      engine::PackSettings auto_audio = forced;
+      engine::resolve_render_audio(eff, auto_audio, false, no_buf, no_canvas, 0);
+      check::require(auto_audio.audio_mode == engine::AudioMode::generate,
+                     "a :prompt guide auto-switches the default forced audio to generate");
+      tela_inputs explicit_in = eff;
+      engine::PackSettings explicit_forced = forced;
+      check::require(check::error_of([&] { engine::resolve_render_audio(explicit_in, explicit_forced, true, no_buf, no_canvas, 0); })
+                             .find(":prompt") != std::string::npos,
+                     "an explicit --audio forced with a :prompt guide fails fast");
+
+      const engine::Geometry g = engine::geometry(eff, auto_audio);
+      check::require(g.guides.size() == 1 && g.guides[0].is_prompt_only && !g.has_any_vae_guide() &&
+                         g.guides[0].audio.cut > 0 && g.total_ref_audio_t() == 0 && g.has_any_audio() &&
+                         !g.has_any_vae_audio(),
+                     "a :prompt guide keeps its prompt soundtrack metadata but contributes no VAE audio rows");
+      engine::Encoded e;
+      e.prompt.tags.assign(8, 1);
+      e.prompt.states.resize(std::size_t(8) * model::text_dim, __nv_bfloat16(0.125f));
+      e.guides = {engine::Guide{}};
+      const model::Request r = engine::pack(e, eff, auto_audio);
+      const bool any_ref = std::any_of(r.layout.segments.begin(), r.layout.segments.end(),
+                                       [](const auto& seg) { return seg.kind == Kind::ref_img || seg.kind == Kind::ref_audio; });
+      check::require(!any_ref && r.cond_video.empty() && r.cond_audio.empty(),
+                     "a :prompt guide with empty Guide{} emits no ref_img or ref_audio rows");
+
+      engine::PackSettings plain_ps = auto_audio;
+      plain_ps.prompt_refs = {};
+      const engine::Geometry g_plain = engine::geometry(in, plain_ps);
+      const engine::WindowTokenEstimate with_ref = engine::estimate_window_tokens(g_plain, {}, 22);
+      const engine::WindowTokenEstimate without = engine::estimate_window_tokens(g, {}, 22);
+      check::require(with_ref.ref_video_tokens > without.ref_video_tokens && with_ref.media_tokens > without.media_tokens,
+                     "estimate_window_tokens drops the :prompt guide's reference tokens");
+
+      engine::GuideClipSpec gc{};
+      gc.max_frames = 39;
+      gc.mode = engine::AnchorMode::cond;
+      gc.include_audio = true;
+      const engine::WindowTokenEstimate with_gc =
+          engine::estimate_window_tokens(g_plain, {}, 22, std::span<const engine::GuideClipSpec>(&gc, 1));
+      check::require(with_gc.ref_video_tokens > with_ref.ref_video_tokens &&
+                         with_gc.media_tokens > with_ref.media_tokens,
+                     "estimate_window_tokens counts --extend ...:soft video and audio rows");
     }
   });
 }

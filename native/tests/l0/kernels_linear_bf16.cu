@@ -16,9 +16,9 @@
 namespace {
 
 using check::require;
-using h3::linear::Coded;
-using h3::linear::Input;
-using h3::linear::Weight;
+using tela::linear::Coded;
+using tela::linear::Input;
+using tela::linear::Weight;
 using test_gpu::DeviceBuf;
 using test_gpu::Fnv1a64;
 using test_gpu::sz;
@@ -65,8 +65,8 @@ struct Case {
     weight = {w.ptr, nullptr, s.has_bias ? bias.ptr : nullptr, s.n, s.k};
   }
   void multiply() const {
-    const Coded coded = h3::linear::bf16::quantize(Input::plain, x.ptr, rows, weight.cols, nullptr, nullptr);
-    h3::linear::bf16::multiply(coded, weight, y.ptr, nullptr);
+    const Coded coded = tela::linear::bf16::quantize(Input::plain, x.ptr, rows, weight.cols, nullptr, nullptr);
+    tela::linear::bf16::multiply(coded, weight, y.ptr, nullptr);
     CUDA_CHECK(cudaDeviceSynchronize());
   }
 };
@@ -80,16 +80,37 @@ void check_gemm(const Shape& s, int rows) {
   require(e.a.rel <= e.b.rel + e.b.spread, std::string(s.name) + " rows=" + std::to_string(rows) + ": error above the floor of a BF16 result");
 }
 
+void check_gelu_tanh() {
+  constexpr double k_c = 0.7978845608028654;
+  for (const auto [rows, cols] : {std::pair{37, 256}, std::pair{13, 19}}) {
+    const std::size_t n = sz(rows, cols);
+    DeviceBuf<__nv_bfloat16> x(n), memory(n);
+    fill(x.ptr, n, 29u, 4.f);
+    require(tela::linear::bf16::coded_bytes(Input::gelu_tanh, rows, cols) == n * 2u, "gelu_tanh coded bytes");
+    const Coded coded = tela::linear::bf16::quantize(Input::gelu_tanh, x.ptr, rows, cols, memory.ptr, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto in = x.download(), out = test_gpu::download_vec<__nv_bfloat16>(coded.codes, n);
+    double worst = 0.0;
+    for (std::size_t i = 0; i < n; ++i) {
+      const double v = test_gpu::scalar_f64(in[i]);
+      const double want = 0.5 * v * (1.0 + std::tanh(k_c * (v + 0.044715 * v * v * v)));
+      worst = std::max(worst, std::fabs(test_gpu::scalar_f64(out[i]) - want) / std::max(std::fabs(want), 1e-3));
+    }
+    std::printf("  gelu_tanh      rows=%-2d cols=%-3d worst rel err %.3e\n", rows, cols, worst);
+    require(worst < 1.5e-2, "bf16 gelu_tanh diverged from FP64 oracle");
+  }
+}
+
 void check_swiglu() {
   const int rows = 37, cols = 14336;
   const std::size_t n = sz(rows, cols);
   DeviceBuf<__nv_bfloat16> x(2u * n), memory(n);
   fill(x.ptr, 2u * n, 11u, 6.f);
-  require(h3::linear::bf16::coded_bytes(Input::plain, rows, cols) == 0, "a plain view needs no memory");
-  require(h3::linear::bf16::coded_bytes(Input::swiglu, rows, cols) == n * 2u, "swiglu coded bytes");
-  require(h3::linear::bf16::quantize(Input::plain, x.ptr, rows, cols, nullptr, nullptr).codes == x.ptr, "plain must be a view of x");
+  require(tela::linear::bf16::coded_bytes(Input::plain, rows, cols) == 0, "a plain view needs no memory");
+  require(tela::linear::bf16::coded_bytes(Input::swiglu, rows, cols) == n * 2u, "swiglu coded bytes");
+  require(tela::linear::bf16::quantize(Input::plain, x.ptr, rows, cols, nullptr, nullptr).codes == x.ptr, "plain must be a view of x");
 
-  const Coded coded = h3::linear::bf16::quantize(Input::swiglu, x.ptr, rows, cols, memory.ptr, nullptr);
+  const Coded coded = tela::linear::bf16::quantize(Input::swiglu, x.ptr, rows, cols, memory.ptr, nullptr);
   CUDA_CHECK(cudaDeviceSynchronize());
   const auto in = x.download(), out = test_gpu::download_vec<__nv_bfloat16>(coded.codes, n);
   const auto want = test_gpu::swiglu_host(in.data(), rows, cols);
@@ -121,12 +142,12 @@ void check_weight_conversion() {
   DeviceBuf<float> back(n);
   DeviceBuf<__nv_bfloat16> codes(n);
   const Weight weight{codes.ptr, nullptr, nullptr, rows, cols};
-  h3::linear::bf16::quantize_weight(w.ptr, weight, nullptr);
+  tela::linear::bf16::quantize_weight(w.ptr, weight, nullptr);
   const auto first = test_gpu::download_vec<std::uint16_t>(codes.ptr, n);
   for (std::size_t i = 0; i < n; ++i)
     require(first[i] == round_bits(values[i]), "weight " + std::to_string(i) + " is not rounded to nearest even");
 
-  h3::linear::bf16::dequantize_weight(weight, back.ptr, nullptr);
+  tela::linear::bf16::dequantize_weight(weight, back.ptr, nullptr);
   const auto widened = back.download();
   for (std::size_t i = 0; i < n; ++i) {
     const std::uint32_t bits = static_cast<std::uint32_t>(first[i]) << 16;
@@ -137,11 +158,33 @@ void check_weight_conversion() {
   std::printf("  weights        %zu values: nearest-even bits, widening exact\n", n);
 }
 
+void check_wide_dynamic_range() {
+  constexpr Shape s{"wide_range", 256, 512, true};
+  const int rows = 73;
+  DeviceBuf<__nv_bfloat16> x(sz(rows, s.k)), w(sz(s.n, s.k)), bias(sz(s.n)), y(sz(rows, s.n));
+  fill(x.ptr, x.count, 31u, 200000.f);
+  fill(w.ptr, w.count, 32u, 1.f / 1024.f);
+  fill(bias.ptr, bias.count, 33u, 100.f);
+  const Weight weight{w.ptr, nullptr, bias.ptr, s.n, s.k};
+  const Coded coded = tela::linear::bf16::quantize(Input::plain, x.ptr, rows, s.k, nullptr, nullptr);
+  tela::linear::bf16::multiply(coded, weight, y.ptr, nullptr);
+  CUDA_CHECK(cudaDeviceSynchronize());
+  const auto out = y.download();
+  for (std::size_t i = 0; i < out.size(); ++i) {
+    const float v = __bfloat162float(out[i]);
+    require(std::isfinite(v), "wide_range produced non-finite output at " + std::to_string(i));
+  }
+  const oracle::Errors e = oracle::compare(x.ptr, w.ptr, bias.ptr, y.ptr, nullptr, rows, s.n, s.k);
+  std::printf("  wide_range     rows=%-5d rel L2 vs FP64: ours %.4e, correctly rounded %.4e (+ spread %.1e)\n", rows,
+              e.a.rel, e.b.rel, e.b.spread);
+  require(e.a.rel <= e.b.rel + e.b.spread, "wide_range error above the floor of a BF16 result");
+}
+
 void check_errors() {
   const Case c(k_shapes[0], 8, 3u);
-  require(check::error_of([&] { h3::linear::bf16::multiply({c.x.ptr, nullptr, 8, k_shapes[0].k - 8}, c.weight, c.y.ptr, nullptr); }).find("columns") != std::string::npos,
+  require(check::error_of([&] { tela::linear::bf16::multiply({c.x.ptr, nullptr, 8, k_shapes[0].k - 8}, c.weight, c.y.ptr, nullptr); }).find("columns") != std::string::npos,
           "a column mismatch must throw");
-  require(check::error_of([&] { h3::linear::bf16::multiply({c.x.ptr, nullptr, 8, k_shapes[0].k}, c.weight, c.y.ptr + 1, nullptr); }).find("aligned") != std::string::npos,
+  require(check::error_of([&] { tela::linear::bf16::multiply({c.x.ptr, nullptr, 8, k_shapes[0].k}, c.weight, c.y.ptr + 1, nullptr); }).find("aligned") != std::string::npos,
           "a misaligned y must throw");
 }
 
@@ -165,7 +208,7 @@ void check_bit_lock() {
   CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0));
   std::printf("  bit lock       cc %d.%d hash %016llx\n", major, minor, static_cast<unsigned long long>(hash));
 #if defined(TELA_HIP)
-  // tela-amd: tela's bit locks are NVIDIA's; HIP differs in the last bits (hardware exp2/rsqrt, FMA contraction).
+  // tela-rocm: tela's bit locks are NVIDIA's; HIP differs in the last bits (hardware exp2/rsqrt, FMA contraction).
   // This is the gfx1201 (RX 9070) lock, written down after every oracle check passed; other AMD GPUs are unlocked.
   constexpr std::uint64_t k_bit_lock_gfx1201 = 0x52d508a58970c59bull;
   if (tela_hip_is_arch("gfx1201"))
@@ -186,13 +229,17 @@ int main(int argc, char** argv) {
     if (fast) {
       check_gemm({"fast_small", 256, 512, true}, 37);
       check_gemm({"fast_m1", 256, 512, false}, 1);
+      check_wide_dynamic_range();
       check_swiglu();
+      check_gelu_tanh();
       check_errors();
       return;
     }
     for (const Shape& shape : k_shapes)
       for (int rows : {k_crush_rows, 37, 1}) check_gemm(shape, rows);
+    check_wide_dynamic_range();
     check_swiglu();
+    check_gelu_tanh();
     check_weight_conversion();
     check_errors();
     check_bit_lock();

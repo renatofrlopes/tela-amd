@@ -1,4 +1,4 @@
-// tela-amd (new file): HIP build replacement for blas.cpp (cuBLASLt). Same interface (blas.h).
+// tela-rocm (new file): HIP build replacement for blas.cpp (cuBLASLt). Same interface (blas.h).
 //
 // Dense GEMMs go through hipBLASLt; when hipBLASLt has no solution for a problem on this GPU (it ships
 // few kernels for gfx12 outside f16/bf16), they fall back to hipBLAS GemmStridedBatchedEx plus a small
@@ -11,6 +11,7 @@
 #include <hipblas/hipblas.h>
 #include <hipblaslt/hipblaslt.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -18,7 +19,7 @@
 #include <string>
 #include <unordered_map>
 
-namespace h3::linear {
+namespace tela::linear {
 namespace {
 
 void check_lt(hipblasStatus_t status, const char* what) {
@@ -53,7 +54,7 @@ struct PrefGuard {
 
 struct AlgoKey {
   int device, m, n, k, batches;
-  std::int64_t ldw, ldx, ldy, stride_x, stride_y;
+  std::int64_t ldw, ldx, ldy, stride_w, stride_x, stride_y;
   int ab_type, cd_type, compute;
   std::size_t ws_bytes;
   bool trans_w, trans_x, has_bias, has_beta;
@@ -70,6 +71,7 @@ struct AlgoKeyHash {
     mix(std::uint64_t(a.ldw));
     mix(std::uint64_t(a.ldx));
     mix(std::uint64_t(a.ldy));
+    mix(std::uint64_t(a.stride_w));
     mix(std::uint64_t(a.stride_x));
     mix(std::uint64_t(a.stride_y));
     mix((std::uint64_t(a.ab_type) << 16) | (std::uint64_t(a.cd_type) << 8) | std::uint64_t(a.compute));
@@ -168,7 +170,7 @@ bool build_lt(const DenseGemm& g, int w_rows, int w_cols, int x_rows, int x_cols
                "BATCH_OFFSET");
     }
   };
-  make_layout(&d.w, g.ab_type, w_rows, w_cols, ldw, 0);
+  make_layout(&d.w, g.ab_type, w_rows, w_cols, ldw, g.stride_w);
   make_layout(&d.x, g.ab_type, x_rows, x_cols, ldx, g.stride_x);
   make_layout(&d.y, g.cd_type, g.n, g.m, ldy, g.stride_y);
   return select_algo(lt_handle(), d, ws_bytes, e.algo);
@@ -215,7 +217,7 @@ bool run_blas(const DenseGemm& g, std::int64_t ldw, std::int64_t ldx, std::int64
   const void* beta = compute == HIPBLAS_COMPUTE_16F ? static_cast<const void*>(&beta_h) : &g.beta;
   const hipblasStatus_t st = hipblasGemmStridedBatchedEx(
       h, g.trans_w ? HIPBLAS_OP_T : HIPBLAS_OP_N, g.trans_x ? HIPBLAS_OP_T : HIPBLAS_OP_N, g.n, g.m, g.k, alpha, g.w,
-      g.ab_type, int(ldw), 0, g.x, g.ab_type, int(ldx), g.stride_x, beta, g.y, g.cd_type, int(ldy), g.stride_y,
+      g.ab_type, int(ldw), g.stride_w, g.x, g.ab_type, int(ldx), g.stride_x, beta, g.y, g.cd_type, int(ldy), g.stride_y,
       g.batches, compute, HIPBLAS_GEMM_DEFAULT);
   if (st != HIPBLAS_STATUS_SUCCESS) return false;
   if (g.bias != nullptr) add_bias(g, ldy, stream);
@@ -241,7 +243,63 @@ std::size_t device_l2_bytes(int dev) {
   return bytes;
 }
 
-bool try_dense_gemm(const DenseGemm& g, hipStream_t stream) {
+// The compute capability through tela_hip_device_attribute (reported as 8.6, see tela_hip/runtime.h), as blas.cpp.
+int device_sm(int dev) {
+  if (dev < 0) CUDA_CHECK(hipGetDevice(&dev));
+  static std::atomic<int> cache[64]{};
+  if (dev >= 0 && dev < 64) {
+    const int hit = cache[dev].load(std::memory_order_relaxed);
+    if (hit != 0) return hit;
+  }
+  int major = 0, minor = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+  const int sm = major * 10 + minor;
+  if (dev >= 0 && dev < 64) cache[dev].store(sm, std::memory_order_relaxed);
+  return sm;
+}
+
+// LDS per workgroup (64 KB on RDNA), as blas.cpp.
+int device_smem_optin_bytes(int dev) {
+  if (dev < 0) CUDA_CHECK(hipGetDevice(&dev));
+  static std::atomic<int> cache[64]{};
+  if (dev >= 0 && dev < 64) {
+    const int hit = cache[dev].load(std::memory_order_relaxed);
+    if (hit != 0) return hit;
+  }
+  int bytes = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+  if (dev >= 0 && dev < 64) cache[dev].store(bytes, std::memory_order_relaxed);
+  return bytes;
+}
+
+namespace {
+
+// hipBLASLt (ROCm 7.2, gfx1201) tiles m, its N dimension, into at most 65536 workgroups: rows past 65536 x the
+// macro tile come out wrong (2^20 for n <= 16 with 16-row tiles, 2^22 for n = 128 with 64-row tiles), with no
+// error. cuBLASLt has no such cap, so try_dense_gemm splits m into chunks of 65536 rows, within the cap for any
+// tile height; each chunk is a separate call on the same stream, and rows are independent.
+constexpr int k_max_gemm_rows = 1 << 16;
+
+std::size_t dtype_bytes(hipDataType t) {
+  switch (t) {
+    case HIP_R_8I:
+    case HIP_R_8U:
+      return 1;
+    case HIP_R_16F:
+    case HIP_R_16BF:
+      return 2;
+    case HIP_R_32F:
+    case HIP_R_32I:
+      return 4;
+    case HIP_R_64F:
+      return 8;
+    default:
+      throw std::runtime_error("dense_gemm: unsupported data type " + std::to_string(int(t)));
+  }
+}
+
+bool try_dense_gemm_rows(const DenseGemm& g, hipStream_t stream) {
   if (g.m == 0 || g.n == 0 || g.k == 0) return true;
 
   const int w_rows = g.trans_w ? g.k : g.n;
@@ -256,7 +314,7 @@ bool try_dense_gemm(const DenseGemm& g, hipStream_t stream) {
   CUDA_CHECK(hipGetDevice(&device));
   const std::size_t ws_bytes = g.workspace != nullptr ? g.workspace_bytes : 0;
   const AlgoKey key{device,         g.m,       g.n,       g.k,      g.batches,        ldw,
-                    ldx,            ldy,       g.stride_x, g.stride_y, int(g.ab_type), int(g.cd_type),
+                    ldx,            ldy,       g.stride_w, g.stride_x, g.stride_y, int(g.ab_type), int(g.cd_type),
                     int(g.compute), ws_bytes,  g.trans_w, g.trans_x, g.bias != nullptr, g.beta != 0.f};
 
   thread_local std::unordered_map<AlgoKey, std::unique_ptr<CachedEntry>, AlgoKeyHash> algo_cache;
@@ -288,6 +346,30 @@ bool try_dense_gemm(const DenseGemm& g, hipStream_t stream) {
   check_lt(hipblasLtMatmul(lt_handle(), entry->d.op, alpha_ptr, g.w, entry->d.w, g.x, entry->d.x, beta_ptr, g.y,
                            entry->d.y, g.y, entry->d.y, &entry->algo, g.workspace, ws_bytes, stream),
            "hipblasLtMatmul");
+  return true;
+}
+
+}
+
+bool try_dense_gemm(const DenseGemm& g, hipStream_t stream) {
+  if (g.m <= k_max_gemm_rows) return try_dense_gemm_rows(g, stream);
+  // Row r of x starts r elements in (trans_x: x is m x k) or r * ldx (x is k x m); row r of y starts r * ldy.
+  const std::int64_t ldx = g.ldx > 0 ? g.ldx : (g.trans_x ? g.m : g.k);
+  const std::int64_t ldy = g.ldy > 0 ? g.ldy : g.n;
+  const std::size_t x_row = (g.trans_x ? 1 : std::size_t(ldx)) * dtype_bytes(g.ab_type);
+  const std::size_t y_row = std::size_t(ldy) * dtype_bytes(g.cd_type);
+  for (int r0 = 0; r0 < g.m; r0 += k_max_gemm_rows) {
+    DenseGemm c = g;
+    c.m = std::min(k_max_gemm_rows, g.m - r0);
+    c.ldx = ldx;
+    c.ldy = ldy;
+    c.x = static_cast<const char*>(g.x) + std::size_t(r0) * x_row;
+    c.y = static_cast<char*>(g.y) + std::size_t(r0) * y_row;
+    if (!try_dense_gemm_rows(c, stream)) {
+      if (r0 == 0) return false;
+      throw std::runtime_error("dense_gemm: no algorithm for a row chunk after earlier chunks ran");
+    }
+  }
   return true;
 }
 

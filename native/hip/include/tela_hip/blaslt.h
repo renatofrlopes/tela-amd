@@ -1,5 +1,5 @@
 #pragma once
-// tela-amd (new file): cuBLASLt type/enum names used by tela's public headers, mapped to hipBLASLt.
+// tela-rocm (new file): cuBLASLt type/enum names used by tela's public headers, mapped to hipBLASLt.
 // The GEMM wrapper itself is reimplemented in src/kernels/linear/blas_hip.cpp (HIP build only).
 #include "tela_hip/runtime.h"
 

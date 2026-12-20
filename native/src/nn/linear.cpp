@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-namespace h3::nn {
+namespace tela::nn {
 namespace {
 
 struct LinearCall {
@@ -140,12 +140,12 @@ PreparedInput prep_linear_in(const Linear& lin, Ctx& c, NormMode norm_mode,
                              Tensor<__nv_bfloat16> norm_tmp, Workspace ws, int tap_slot) {
   if (norm_mode == NormMode::ada) {
     if (c.record_perf) {
-      const char* reason = !linear::is_quantized(lin.format) ? "bf16"
-                           : !ada->can_fuse_quant()          ? "norm"
-                           : c.tap.active()                  ? "hessian_capture"
-                           : lin.has_branch()                ? "branch_lora"
-                                                             : "post_input";
-      perf::state().quant_norm.hit(fuse_qnorm, reason, !linear::is_quantized(lin.format));
+      const perf::OffReason reason = !linear::is_quantized(lin.format) ? k_off_bf16
+                                     : !ada->can_fuse_quant()          ? k_off_norm_unsupported
+                                     : c.tap.active()                  ? k_off_hessian_capture
+                                     : lin.has_branch()                ? k_off_branch_lora
+                                                                       : k_off_post_input;
+      perf::state().record_fusion("quant_norm", fuse_qnorm, reason);
     }
     if (fuse_qnorm) {
       const bool emit_plain = lin.has_branch() && can_emit_qnorm(lin.format, lin.path, lin.w);
@@ -193,6 +193,10 @@ void finish_linear_out(const Linear& lin, Ctx& c, OutMode out_mode, const linear
       add_gated(c, cg, y_tmp);
     }
     emit_post(post, post_ctx, post_begin, post_end, global_r0, n, {}, &cg, plain, in_kind, c.stream);
+    return;
+  }
+  if (out_mode == OutMode::add_h && lin.format == linear::Format::bf16 && !lin.has_branch() && post == nullptr) {
+    linear::bf16::multiply_add(coded, lin.w, h_out.slice(global_r0, n).data, c.stream);
     return;
   }
   Tensor<__nv_bfloat16> dst = (out_mode == OutMode::write_y) ? y_out.slice(local, n) : y_tmp;

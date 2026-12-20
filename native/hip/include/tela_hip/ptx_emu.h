@@ -1,5 +1,5 @@
 #pragma once
-// tela-amd (new file): portable emulation of the NVIDIA warp-level PTX that tela's kernels use, for the HIP
+// tela-rocm (new file): portable emulation of the NVIDIA warp-level PTX that tela's kernels use, for the HIP
 // build on RDNA (wave32).
 //
 // Every function reproduces the exact register-fragment semantics of the PTX instruction it replaces, so the

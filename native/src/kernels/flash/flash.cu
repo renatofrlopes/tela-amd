@@ -6,18 +6,19 @@
 
 #include <cuda_fp16.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
 
-namespace h3::flash {
+namespace tela::flash {
 namespace {
 
 constexpr int k_tile = 64;
 constexpr float log2_e = 1.4426950408889634f;
 
-using namespace h3::attn::ptx;
+using namespace tela::attn::ptx;
 
 // D=72 pads to 176 B/row (44 banks = 12 mod 32) for conflict-free 8-row smem strides; D=64/128 use swizzle_xor8 at 0 byte overhead.
 template <int D>
@@ -109,36 +110,41 @@ __global__ void __launch_bounds__(256) prepare_kernel(Args a) {
   const int lane = tid & 31;
   const int r = blockIdx.x;
   const int slot = blockIdx.y * warps + warp;
+  const int max_rows = max(a.rows, a.kv_rows);
   const int total_heads = a.q_heads + a.kv_heads + (a.kv_out != nullptr ? a.kv_heads : 0);
   const bool has_rope = (a.rope != nullptr && a.rope_pairs > 0);
 
   if (has_rope) {
-    if (r < a.rows && tid < a.rope_pairs) s_rope[tid] = a.rope[std::size_t(r) * a.rope_pairs + tid];
+    if (r < max_rows && tid < a.rope_pairs) s_rope[tid] = a.rope[std::size_t(r) * a.rope_pairs + tid];
     __syncthreads();
   }
-  if (r >= a.rows || slot >= total_heads) return;
+  if (r >= max_rows || slot >= total_heads) return;
 
-  const bool paired_qk = (a.q_heads == a.kv_heads && a.kv_out == nullptr);
+  const bool paired_qk = (a.q_heads == a.kv_heads && a.kv_out == nullptr && a.kv_rows == a.rows);
   bool is_q = false;
   int h = 0;
   if (paired_qk) {
     is_q = (slot & 1) == 0;
     h = slot >> 1;
   } else if (slot >= a.q_heads + a.kv_heads) {
+    if (r >= a.kv_rows) return;
     h = slot - a.q_heads - a.kv_heads;
-    const T* src = reinterpret_cast<const T*>(a.v) + std::size_t(r) * a.row_stride + std::size_t(h) * a.head_stride;
-    T* dst = reinterpret_cast<T*>(a.kv_out) + (std::size_t(a.kv_heads + h) * a.rows + r) * D;
+    const T* src = reinterpret_cast<const T*>(a.v) + std::size_t(r) * a.kv_row_stride + std::size_t(h) * a.kv_head_stride;
+    T* dst = reinterpret_cast<T*>(a.kv_out) + (std::size_t(a.kv_heads + h) * a.kv_rows + r) * D;
     copy_head<D, T>(dst, src, lane);
     return;
   } else {
     is_q = slot < a.q_heads;
     h = is_q ? slot : slot - a.q_heads;
+    if (r >= (is_q ? a.rows : a.kv_rows)) return;
   }
 
   if (is_q && a.norm == Norm::none && !has_rope) return;
 
-  T* ptr = reinterpret_cast<T*>(is_q ? a.q : a.k) + std::size_t(r) * a.row_stride + std::size_t(h) * a.head_stride;
-  T* kv_dst = (!is_q && a.kv_out != nullptr) ? (reinterpret_cast<T*>(a.kv_out) + (std::size_t(h) * a.rows + r) * D) : nullptr;
+  const long long r_stride = is_q ? a.row_stride : a.kv_row_stride;
+  const long long h_stride = is_q ? a.head_stride : a.kv_head_stride;
+  T* ptr = reinterpret_cast<T*>(is_q ? a.q : a.k) + std::size_t(r) * r_stride + std::size_t(h) * h_stride;
+  T* kv_dst = (!is_q && a.kv_out != nullptr) ? (reinterpret_cast<T*>(a.kv_out) + (std::size_t(h) * a.kv_rows + r) * D) : nullptr;
 
   if (!is_q && a.norm == Norm::none && !has_rope) {
     if (kv_dst != nullptr) copy_head<D, T>(kv_dst, ptr, lane);
@@ -438,19 +444,20 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
   }
   __syncthreads();
 
+  const int kv_len = (a.segments != nullptr && a.segment_count > 1) ? seg_len : a.kv_rows;
   const T* k_ptr = reinterpret_cast<const T*>(a.k);
   const T* v_ptr = reinterpret_cast<const T*>(a.v);
   const T* p_ptr = reinterpret_cast<const T*>(a.prefix);
   const int prefix_rows = (p_ptr != nullptr && a.prefix_rows > 0) ? a.prefix_rows : 0;
   const int n_prefix_tiles = (prefix_rows + k_tile - 1) / k_tile;
-  const int max_seg_k = is_causal ? min(seg_len, q_local0 + Br) : seg_len;
+  const int max_seg_k = is_causal ? min(kv_len, q_local0 + Br) : kv_len;
   const int total_tiles = n_prefix_tiles + (max_seg_k + k_tile - 1) / k_tile;
 
   const int p_stride = (a.prefix_stride > 0) ? a.prefix_stride : prefix_rows;
   const T* pk_base = (prefix_rows > 0) ? (p_ptr + std::size_t(kv_h) * p_stride * D) : k_ptr;
   const T* pv_base = (prefix_rows > 0) ? (p_ptr + std::size_t(a.kv_heads + kv_h) * p_stride * D) : v_ptr;
-  const T* sk_base = k_ptr + std::size_t(seg_begin) * a.row_stride + std::size_t(kv_h) * a.head_stride;
-  const T* sv_base = v_ptr + std::size_t(seg_begin) * a.row_stride + std::size_t(kv_h) * a.head_stride;
+  const T* sk_base = k_ptr + std::size_t(seg_begin) * a.kv_row_stride + std::size_t(kv_h) * a.kv_head_stride;
+  const T* sv_base = v_ptr + std::size_t(seg_begin) * a.kv_row_stride + std::size_t(kv_h) * a.kv_head_stride;
 
   constexpr int kv_chunks = k_tile * chunks;
   constexpr int kv_steps = (kv_chunks + threads - 1) / threads;
@@ -475,7 +482,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
       issue_tile(is_v ? pv_base : pk_base, t * k_tile, prefix_rows, std::size_t(D), slot_base);
       return;
     }
-    issue_tile(is_v ? sv_base : sk_base, (t - n_prefix_tiles) * k_tile, seg_len, a.row_stride, slot_base);
+    issue_tile(is_v ? sv_base : sk_base, (t - n_prefix_tiles) * k_tile, kv_len, std::size_t(a.kv_row_stride), slot_base);
   };
 
   float o[o_ntiles][4];
@@ -520,23 +527,23 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     }
     const int k0 = (t - n_prefix_tiles) * k_tile;
     if constexpr (is_causal) {
-      if (k0 + k_tile - 1 > q_local0) {
+      if (k0 + k_tile - 1 > q_local0 || k0 + k_tile > kv_len) {
         const int q_row_0 = q_local0 + warp * 16 + gid;
         const int q_row_1 = q_row_0 + 8;
 #pragma unroll
         for (int nt = 0; nt < 8; ++nt) {
           const int c0 = k0 + nt * 8 + 2 * t4;
           const int c1 = c0 + 1;
-          if (c0 > q_row_0 || c0 >= seg_len) s[nt][0] = -INFINITY;
-          if (c1 > q_row_0 || c1 >= seg_len) s[nt][1] = -INFINITY;
-          if (c0 > q_row_1 || c0 >= seg_len) s[nt][2] = -INFINITY;
-          if (c1 > q_row_1 || c1 >= seg_len) s[nt][3] = -INFINITY;
+          if (c0 > q_row_0 || c0 >= kv_len) s[nt][0] = -INFINITY;
+          if (c1 > q_row_0 || c1 >= kv_len) s[nt][1] = -INFINITY;
+          if (c0 > q_row_1 || c0 >= kv_len) s[nt][2] = -INFINITY;
+          if (c1 > q_row_1 || c1 >= kv_len) s[nt][3] = -INFINITY;
         }
       }
     } else {
-      mask_tail(k0, seg_len, s);
+      mask_tail(k0, kv_len, s);
     }
-    if (a.key_bias != nullptr) add_bias(prefix_rows + k0, prefix_rows + seg_len, s);
+    if (a.key_bias != nullptr) add_bias(prefix_rows + k0, prefix_rows + kv_len, s);
   };
 
   if constexpr (stages > 0) {
@@ -621,7 +628,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas_for<D, warps>)) attend_k
     const int ql = q_local0 + warp * 16 + gid + 8 * rr;
     if (ql >= seg_len) continue;
     const int qg = seg_begin + ql;
-    const float inv = 1.f / l[rr];
+    const float inv = l[rr] > 0.f ? (1.f / l[rr]) : 0.f;
     T* dst = o_ptr + std::size_t(qg) * (a.q_heads * D) + std::size_t(h) * D + 2 * t4;
 #pragma unroll
     for (int nt = 0; nt < out_ntiles; ++nt) {
@@ -647,8 +654,9 @@ template <int D, class T>
 void run_for_dim(const Args& a, cudaStream_t stream) {
   const bool need_prepare = (a.norm != Norm::none) || (a.rope != nullptr && a.rope_pairs > 0) || (a.kv_out != nullptr);
   if (need_prepare) {
+    const int eff_kv_rows = a.kv_rows > 0 ? a.kv_rows : a.rows;
     const int total_heads = a.q_heads + a.kv_heads + (a.kv_out != nullptr ? a.kv_heads : 0);
-    const dim3 grid(a.rows, (total_heads + 7) / 8);
+    const dim3 grid(std::max(a.rows, eff_kv_rows), (total_heads + 7) / 8);
     prepare_kernel<D, T><<<grid, 256, 0, stream>>>(a);
     CUDA_CHECK(cudaGetLastError());
   }
@@ -660,7 +668,7 @@ void run_for_dim(const Args& a, cudaStream_t stream) {
     else launch_attend<128, 4, false, T>(a, stream);
     return;
   } else {
-    if (h3::kernels::device_smem_per_sm() >= 2 * smem_bytes_for<D, 8> + 1024) {
+    if (tela::kernels::device_smem_per_sm() >= 2 * smem_bytes_for<D, 8> + 1024) {
       if (a.mask == Mask::causal) launch_attend<D, 8, true, T>(a, stream);
       else launch_attend<D, 8, false, T>(a, stream);
       return;
@@ -677,36 +685,47 @@ void dispatch_dtype(const Args& args, cudaStream_t stream) {
     case 72: return run_for_dim<72, T>(args, stream);
     case 128: return run_for_dim<128, T>(args, stream);
   }
-  H3_CHECK(false, "flash::attend: unsupported head_dim " + std::to_string(args.head_dim));
+  TELA_CHECK(false, "flash::attend: unsupported head_dim " + std::to_string(args.head_dim));
 }
 
 }
 
 void attend(const Args& args, cudaStream_t stream) {
   if (args.rows <= 0) return;
-  H3_CHECK(args.q && args.k && args.v, "flash::attend: null q, k or v pointer");
-  H3_CHECK(args.out || args.prepare_only, "flash::attend: null out pointer without prepare_only");
-  H3_CHECK(args.prefix_rows >= 0 && (args.prefix_rows == 0 || args.prefix),
+  TELA_CHECK(args.q && args.k && args.v, "flash::attend: null q, k or v pointer");
+  TELA_CHECK(args.out || args.prepare_only, "flash::attend: null out pointer without prepare_only");
+  TELA_CHECK(args.prefix_rows >= 0 && (args.prefix_rows == 0 || args.prefix),
            "flash::attend: prefix_rows " + std::to_string(args.prefix_rows) + " without a prefix pointer");
-  H3_CHECK(args.prefix_stride == 0 || args.prefix_stride >= args.prefix_rows,
+  TELA_CHECK(args.prefix_stride == 0 || args.prefix_stride >= args.prefix_rows,
            "flash::attend: prefix_stride " + std::to_string(args.prefix_stride) + " below prefix_rows " +
                std::to_string(args.prefix_rows));
-  H3_CHECK(!args.key_bias || args.segment_count <= 1,
+  TELA_CHECK(!args.key_bias || args.segment_count <= 1,
            "flash::attend: key_bias indexes one segment's keys, got segment_count " +
                std::to_string(args.segment_count));
-  H3_CHECK(!args.key_bias || (args.bias_row0 >= 0 && args.bias_row1 <= args.rows),
+  TELA_CHECK(!args.key_bias || (args.bias_row0 >= 0 && args.bias_row1 <= args.rows),
            "flash::attend: bias rows [" + std::to_string(args.bias_row0) + ", " + std::to_string(args.bias_row1) +
                ") outside [0, " + std::to_string(args.rows) + ")");
-  H3_CHECK(args.q_heads > 0 && args.kv_heads > 0 && args.q_heads % args.kv_heads == 0,
+  TELA_CHECK(args.q_heads > 0 && args.kv_heads > 0 && args.q_heads % args.kv_heads == 0,
            "flash::attend: invalid q_heads/kv_heads (" + std::to_string(args.q_heads) + "/" +
                std::to_string(args.kv_heads) + ")");
-  H3_CHECK(!args.rope || (args.rope_pairs >= 0 && 2 * args.rope_pairs <= args.head_dim),
+  TELA_CHECK(!args.rope || (args.rope_pairs >= 0 && 2 * args.rope_pairs <= args.head_dim),
            "flash::attend: invalid rope_pairs " + std::to_string(args.rope_pairs));
-  H3_CHECK(args.norm != Norm::rms_weight || (args.q_norm && args.k_norm),
+  TELA_CHECK(args.norm != Norm::rms_weight || (args.q_norm && args.k_norm),
            "flash::attend: Norm::rms_weight requires q_norm and k_norm");
+  TELA_CHECK(args.kv_rows >= 0, "flash::attend: negative kv_rows");
+  TELA_CHECK(args.kv_row_stride >= 0 && args.kv_head_stride >= 0, "flash::attend: negative kv stride");
+  Args normalized = args;
+  if (normalized.kv_rows <= 0) normalized.kv_rows = normalized.rows;
+  if (normalized.kv_row_stride <= 0) normalized.kv_row_stride = normalized.row_stride;
+  if (normalized.kv_head_stride <= 0) normalized.kv_head_stride = normalized.head_stride;
+  const bool has_rope = (normalized.rope != nullptr && normalized.rope_pairs > 0);
+  TELA_CHECK(!(has_rope && normalized.kv_rows != normalized.rows),
+           "flash::attend: fused RoPE requires kv_rows == rows");
+  TELA_CHECK(!(normalized.segments != nullptr && normalized.kv_rows != normalized.rows),
+           "flash::attend: segmented attention requires kv_rows == rows");
 
-  if (args.dtype == Dtype::fp16) dispatch_dtype<__half>(args, stream);
-  else dispatch_dtype<__nv_bfloat16>(args, stream);
+  if (normalized.dtype == Dtype::fp16) dispatch_dtype<__half>(normalized, stream);
+  else dispatch_dtype<__nv_bfloat16>(normalized, stream);
 }
 
 }

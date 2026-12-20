@@ -9,7 +9,7 @@
 
 #include <cstdint>
 
-namespace h3::attn::spark {
+namespace tela::attn::spark {
 
 constexpr float k_neg = -3.0e38f;
 constexpr float k_fp8_v_max = 0.98f;
@@ -38,7 +38,7 @@ __device__ __forceinline__ uint32_t pack_clamped_s8x4(float a, float b, float c,
 }
 
 __device__ __forceinline__ uint32_t s8x4_to_e4m3x4(uint32_t w) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   constexpr float s = k_fp8_v_max / 127.0f;
   return ptx::pack_e4m3(float(static_cast<std::int8_t>(w & 0xffu)) * s,
                         float(static_cast<std::int8_t>((w >> 8) & 0xffu)) * s,
@@ -52,7 +52,7 @@ __device__ __forceinline__ uint32_t s8x4_to_e4m3x4(uint32_t w) {
 }
 
 __device__ __forceinline__ std::int8_t s8_to_e4m3(std::int8_t q) {
-#if __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   constexpr float s = k_fp8_v_max / 127.0f;
   return static_cast<std::int8_t>(ptx::pack_e4m3(float(q) * s, 0.f, 0.f, 0.f) & 0xffu);
 #else
@@ -100,7 +100,7 @@ __device__ __forceinline__ void tile_qk(const std::int8_t* k_tile, const uint32_
 }
 
 #if defined(TELA_HIP)
-// tela-amd: cp.async made synchronous.
+// tela-rocm: cp.async made synchronous.
 __device__ __forceinline__ void copy_async16_cached(void* dst, const void* src) {
   *static_cast<uint4*>(dst) = *static_cast<const uint4*>(src);
 }
@@ -109,12 +109,16 @@ template <int N>
 __device__ __forceinline__ void wait_copies() {}
 #else
 __device__ __forceinline__ void copy_async16_cached(void* dst, const void* src) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   asm volatile("cp.async.ca.shared.global [%0], [%1], 16;" ::"r"(uint32_t(__cvta_generic_to_shared(dst))), "l"(src));
+#else
+  *static_cast<uint4*>(dst) = *static_cast<const uint4*>(src);
+#endif
 }
-__device__ __forceinline__ void commit_copies() { asm volatile("cp.async.commit_group;"); }
+__device__ __forceinline__ void commit_copies() { tela::kernels::cp_async_commit(); }
 template <int N>
 __device__ __forceinline__ void wait_copies() {
-  asm volatile("cp.async.wait_group %0;" ::"n"(N));
+  tela::kernels::cp_async_wait<N>();
 }
 #endif
 

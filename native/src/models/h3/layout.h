@@ -6,7 +6,7 @@
 #include <span>
 #include <vector>
 
-namespace h3::layout {
+namespace tela::layout {
 
 enum class Kind : std::uint8_t { text, cond, cond_audio, ref_img, ref_audio, audio, video };
 
@@ -29,5 +29,11 @@ struct Layout {
 };
 
 Layout regroup(std::span<const Segment> segments, std::span<const double> positions, std::span<const std::uint8_t> tags);
+
+std::vector<double> spatial_axis(int dim, int h, int w);
+
+std::vector<double> aligned_spatial_axis(int full_dim, int full_h, int full_w, int new_dim);
+
+Layout resize_video(const Layout& full, int new_h_lat, int new_w_lat);
 
 }

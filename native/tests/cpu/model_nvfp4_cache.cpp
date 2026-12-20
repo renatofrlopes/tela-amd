@@ -25,7 +25,7 @@
 namespace {
 
 namespace fs = std::filesystem;
-using namespace h3;
+using namespace tela;
 using check::error_of;
 using check::require;
 
@@ -376,6 +376,24 @@ void test_reload_and_guards() {
   next.hessians = "calib_hessians";
   require(needs_weight_reload(true, cur, next, nv4, nv4, no_loras, no_loras),
           "changing hessians dir must trigger reload");
+
+  next = cur;
+  next.av_lambda = 0.5f;
+  require(needs_weight_reload(true, cur, next, nv4, nv4, no_loras, no_loras),
+          "changing av_lambda must trigger reload");
+
+  next = cur;
+  next.keep_int8_blocks_mask = (std::uint64_t(1) << 1) | (std::uint64_t(0x7Fu) << 31);
+  require(needs_weight_reload(true, cur, next, nv4, nv4, no_loras, no_loras),
+          "changing keep_int8_blocks_mask must trigger reload");
+
+  const std::array<std::string_view, 2> pairs = {"av-lambda=0.35", "keep-int8-blocks=1,31-37"};
+  const model::Options parsed = model::parse(pairs);
+  require(parsed.av_lambda.has_value() && *parsed.av_lambda == 0.35f, "av-lambda option parse mismatch");
+  require(parsed.keep_int8_blocks_mask == ((std::uint64_t(1) << 1) | (std::uint64_t(0x7Fu) << 31)),
+          "keep-int8-blocks option parse mismatch");
+  const std::array<std::string_view, 1> bad_lam = {"av-lambda=-0.1"};
+  require(!error_of([&] { (void)model::parse(bad_lam); }).empty(), "negative av-lambda must throw");
 
   const std::vector<lora::File> fold_a = {{"a.safetensors", 1.0f, lora::Apply::fold}};
   const std::vector<lora::File> branch_a = {{"a.safetensors", 1.0f, lora::Apply::branch}};

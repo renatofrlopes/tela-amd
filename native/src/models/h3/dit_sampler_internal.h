@@ -2,6 +2,8 @@
 
 #include "core/check.h"
 #include "core/math.h"
+#include "core/os.h"
+#include "models/common/vram.h"
 #include "models/h3/dit_sampler.h"
 
 #include <cuda_runtime.h>
@@ -10,7 +12,7 @@
 #include <cstddef>
 #include <vector>
 
-namespace h3::model::detail {
+namespace tela::model::detail {
 
 struct RefinerStageLayout {
   std::size_t n1_bytes = 0;
@@ -49,6 +51,7 @@ struct DitScratchBytes {
   std::size_t attn_ws = 0;
   std::size_t refiner_work = 0;
   int swiglu_chunk = mlp_rows;
+  bool swiglu_quant = true;
   int qkv_chunk = 0;
   int head_groups = 1;
   bool needs_full_y = false;
@@ -58,14 +61,33 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
                                     const plan::Settings& attention, int max_sparse_rows,
                                     const H3Mode& mode = {});
 
+bool prefer_liteca_host_history(const vram::Pick& vram_pick, const H3Mode* vram_mode,
+                                const vram::Pick& host_pick, const H3Mode* host_mode,
+                                bool has_blocks, os::HostTier host_tier) noexcept;
+
 int text_rows(const Request& request);
 bool is_all(const std::vector<float>& values, float value);
+
+inline bool is_audio_forced(const Request& request) noexcept {
+  return !request.mask_audio.empty() && is_all(request.mask_audio, 0.f);
+}
+
+inline bool is_video_locked(const Request& request) noexcept {
+  return !request.mask_video.empty() && is_all(request.mask_video, 0.f);
+}
+
+inline bool has_partial_audio_mask(const Request& request, std::size_t expected_floats) noexcept {
+  return expected_floats > 0 && request.mask_audio.size() >= expected_floats && !is_audio_forced(request);
+}
 
 template <class T>
 void upload(T* to, const std::vector<T>& from, cudaStream_t stream) {
   if (from.empty()) return;
   CUDA_CHECK(cudaMemcpyAsync(to, from.data(), from.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
 }
+
+void rebind_layout(Model& model, const plan::Settings& attention, const layout::Layout& lay, __nv_bfloat16* rope,
+                   plan::Resources& res, void* state, cudaStream_t stream);
 
 struct StepHistory {
   float* prev = nullptr;
@@ -80,6 +102,9 @@ struct StepHistory {
     CUDA_CHECK(cudaMemcpyAsync(prev, denoised, floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
   }
 };
+
+void mask_input_at(const Request& request, const Latents& latents, const EvalPoint& eval, const float* x, float* x_in,
+                   cudaStream_t stream);
 
 void init_text_tables(Model& model, int n_text, cudaStream_t stream);
 void init_render_tables(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);

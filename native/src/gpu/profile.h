@@ -10,22 +10,25 @@
 #include <string_view>
 #include <utility>
 
-namespace h3::gpu {
+namespace tela::gpu {
 
 struct Facts {
   int cc = 0;
   int sms = 0;
   std::size_t l2 = 0;
+  std::size_t persisting_l2_max = 0;
   std::size_t smem_per_sm = 0;
   std::size_t smem = 0;
   std::size_t vram = 0;
   bool has_fp8 = false;
   bool has_fp4 = false;
+  bool is_integrated = false;
 };
 
 enum class Support : std::uint8_t {
   tested,
   untested,
+  unsupported,
 };
 
 enum class Residency : std::uint8_t {

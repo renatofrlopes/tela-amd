@@ -1,14 +1,20 @@
 #include "check.h"
+#include "core/log.h"
+#include "core/os.h"
 #include "engine/options.h"
+#include "engine/pipeline.h"
 #include "preview.h"
 
-#ifndef _WIN32
+#ifdef _WIN32
+#include <io.h>
+#else
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <filesystem>
 #include <regex>
@@ -17,7 +23,7 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-using namespace h3;
+using namespace tela;
 using check::require;
 
 namespace {
@@ -409,7 +415,7 @@ void test_full_hud_layout() {
   }
   const std::string exp_bar = cli::sfumato_glyphs(cli::sfumato_levels(cli::weighted_step_fraction(s.step, s.steps, s.block, s.blocks, s.is_spark), 24));
   require(plain.find("step 3/6   " + exp_bar) != std::string::npos, "line 2 step + bar");
-  require(plain.find("7.0 / 24.0 GB · 50/50 res · ring idle") != std::string::npos, "line 3 vram + idle ring");
+  require(plain.find("7.0 / 24.0 GiB · 50/50 res · ring idle") != std::string::npos, "line 3 vram + idle ring");
   require(plain.find("spark 20% · 3.5 s/step · 424 TOPS") != std::string::npos, "line 4 compute + live TOPS");
   require(plain.find("→ crush.mp4  (enc 1.9 s · dit 12.7 s · dec --)") != std::string::npos, "line 5 output + timings");
 
@@ -435,8 +441,8 @@ void test_preview_hud_branches() {
     cli::PreviewHud hud("qwen_image.png");
     std::vector<std::uint8_t> rgb(std::size_t(32) * 32 * 3, 180);
 
-    h3_progress_event ev{};
-    ev.stage = H3_STAGE_STEP_X0;
+    tela_progress_event ev{};
+    ev.stage = TELA_STAGE_STEP_X0;
     ev.step = 3;
     ev.steps = 20;
     ev.blocks = 28;
@@ -466,12 +472,12 @@ void test_preview_hud_branches() {
   }
 
   {
-    cli::PreviewHud hud("h3_video.mp4");
+    cli::PreviewHud hud("tela_video.mp4");
     constexpr int H = 4, W = 4, T = 1;
     std::vector<float> z24(std::size_t(24) * T * H * W, 0.25f);
 
-    h3_progress_event ev{};
-    ev.stage = H3_STAGE_STEP_X0;
+    tela_progress_event ev{};
+    ev.stage = TELA_STAGE_STEP_X0;
     ev.step = 2;
     ev.steps = 6;
     ev.video_t = T;
@@ -500,8 +506,8 @@ void test_preview_hud_branches() {
     constexpr int H = 8, W = 8, T = 1;
     std::vector<float> z16(std::size_t(16) * T * H * W, 0.5f);
 
-    h3_progress_event ev{};
-    ev.stage = H3_STAGE_STEP_X0;
+    tela_progress_event ev{};
+    ev.stage = TELA_STAGE_STEP_X0;
     ev.step = 4;
     ev.steps = 28;
     ev.video_t = T;
@@ -525,8 +531,8 @@ void test_preview_hud_branches() {
 
   {
     cli::PreviewHud hud("timing_only.png");
-    h3_progress_event ev{};
-    ev.stage = H3_STAGE_STEP_X0;
+    tela_progress_event ev{};
+    ev.stage = TELA_STAGE_STEP_X0;
     ev.step = 5;
     ev.steps = 10;
     ev.denoised = nullptr;
@@ -542,6 +548,112 @@ void test_preview_hud_branches() {
                 std::fabs(snap.dit_ms - 750.0) < 1e-6,
             "Branch 3 null denoised and null decoded_rgb still advances timing");
   }
+
+  {
+    const cli::HudSnapshot def_snap{};
+    require(def_snap.quant == "INT8", "HudSnapshot::quant default must be INT8, got: " + def_snap.quant);
+
+    tela_progress_event captured{};
+    auto cap_cb = [](void* raw, const tela_progress_event* ev) { *static_cast<tela_progress_event*>(raw) = *ev; };
+    engine::emit_progress(cap_cb, &captured, TELA_STAGE_ENCODE_START, 0, 1, 0, 24, 1280, 720, 25);
+    require(captured.encode_ms < 0.0 && captured.dit_ms < 0.0 && captured.decode_ms < 0.0,
+            "emit_progress defaults encode_ms/dit_ms/decode_ms to -1.0");
+
+    cli::PreviewHud hud("upscaled.mp4");
+    engine::ProgressMeta pm{
+        .gpu_name = "RTX 4090",
+        .quant = "INT8",
+        .cc = 89,
+        .resident_blocks = 24,
+        .total_blocks = 24,
+        .vram_budget = std::size_t(16) << 30,
+    };
+    engine::emit_progress(cli::PreviewHud::callback, &hud, TELA_STAGE_ENCODE_START, 0, 1, 0, 24, 1280, 720, 25, pm);
+    const cli::HudSnapshot snap = hud.snapshot();
+    hud.finish();
+    require(snap.gpu_name == "RTX 4090" && snap.cc == 89 && snap.quant == "INT8" &&
+                snap.resident_blocks == 24 && snap.total_blocks == 24 &&
+                snap.encode_ms < 0.0 && snap.dit_ms < 0.0 && snap.decode_ms < 0.0,
+            "emit_progress with ProgressMeta populates GPU/quant and keeps uncompleted stage timers < 0");
+    const auto lines = cli::format_hud_lines(snap);
+    const std::string line1 = strip_ansi(lines[0]);
+    const std::string line5 = strip_ansi(lines[4]);
+    require(line1.find("RTX 4090 (sm_89)") != std::string::npos && line1.find("INT8") != std::string::npos,
+            "HUD line 1 renders real GPU and quant: " + line1);
+    require(line5.find("enc --") != std::string::npos && line5.find("dit --") != std::string::npos &&
+                line5.find("dec --") != std::string::npos,
+            "HUD line 5 shows -- instead of 0.0 s before stages complete: " + line5);
+  }
+}
+
+void test_preview_defer_sync_race() {
+  constexpr int k_steps = 10;
+  constexpr int H = 16, W = 16, T = 4;
+  const std::size_t elems = std::size_t(24) * T * H * W;
+
+  cli::PreviewHud hud("defer_sync_host.mp4");
+  tela_progress_event start{};
+  start.stage = TELA_STAGE_SAMPLE_START;
+  start.steps = k_steps;
+  start.video_t = T;
+  start.video_h = H;
+  start.video_w = W;
+  start.latent_channels = 24;
+  cli::PreviewHud::callback(&hud, &start);
+
+  std::vector<float> z(elems, 0.f);
+  for (int s = 0; s < k_steps; ++s) {
+    std::fill(z.begin(), z.end(), float(s - 5) * 0.25f);
+    tela_progress_event ev{};
+    ev.stage = TELA_STAGE_STEP_X0;
+    ev.step = s;
+    ev.steps = k_steps;
+    ev.video_t = T;
+    ev.video_h = H;
+    ev.video_w = W;
+    ev.denoised = z.data();
+    ev.is_device = 0;
+    ev.latent_channels = 24;
+    ev.stage_ms = 0.0;
+    ev.dit_ms = double(s + 1) * 5.0;
+    cli::PreviewHud::callback(&hud, &ev);
+  }
+  hud.finish();
+  const cli::HudSnapshot snap = hud.snapshot();
+  require(snap.step == k_steps - 1 && snap.steps == k_steps, "preview_defer_sync_race host final step mismatch");
+}
+
+void test_preview_hud_log_capture() {
+  check::ScratchDir scratch("preview_hud_log_capture");
+  const std::string basic = check::capture_stderr(scratch.dir / "basic.log", [] {
+    cli::PreviewHud hud("hud_capture.mp4");
+    log("h3", "suppressed info");
+    std::fprintf(stderr, "stray_fprintf\n");
+    std::fflush(stderr);
+    notice("[tela:perf] ok");
+    warn("h3", "careful");
+    hud.finish();
+  });
+  require(basic.find("[tela:perf] ok\n") != std::string::npos, "PreviewHud flushes notice: " + basic);
+  require(basic.find("tela: warning: h3: careful\n") != std::string::npos, "PreviewHud flushes warn: " + basic);
+  require(basic.find("suppressed info") == std::string::npos, "PreviewHud suppresses LogLevel::info");
+  require(basic.find("stray_fprintf") == std::string::npos, "PreviewHud absorbs raw stderr fprintf");
+
+  const std::string ovf = check::capture_stderr(scratch.dir / "overflow.log", [] {
+    {
+      cli::PreviewHud hud("hud_overflow.mp4");
+      for (int i = 0; i < 270; ++i) warn("cap", std::to_string(i));
+    }
+    warn("after", "restored");
+  });
+  require(ovf.find("tela: warning: cap: 0\n") != std::string::npos &&
+              ovf.find("tela: warning: cap: 255\n") != std::string::npos &&
+              ovf.find("tela: warning: cap: 256\n") == std::string::npos,
+          "PreviewHud caps buffered logs at 256");
+  require(ovf.find("tela: warning: 14 log line(s) dropped during preview HUD\n") != std::string::npos,
+          "PreviewHud reports exact dropped log count on unwind: " + ovf);
+  require(ovf.find("tela: warning: after: restored\n") != std::string::npos,
+          "PreviewHud restores stderr and uninstalls sink on destructor unwind");
 }
 
 }  // namespace
@@ -549,6 +661,8 @@ void test_preview_hud_branches() {
 int main() {
   return check::run("engine_preview", [] {
     test_preview_hud_branches();
+    test_preview_defer_sync_race();
+    test_preview_hud_log_capture();
     test_preview_option_and_tty();
     test_latent_to_rgb_matrix();
     test_grid_and_resize();
@@ -591,12 +705,12 @@ int main() {
               "HudPhase::calibrate line 2: " + c2);
     }
     {
-      const auto k3s = h3::cli::select_keyframe_indices(22);
+      const auto k3s = tela::cli::select_keyframe_indices(22);
       require(k3s == std::vector<int>({0, 5, 10, 15, 20}), "3s selects all 5 I-frame keyframes");
-      const auto k6s = h3::cli::select_keyframe_indices(42);
+      const auto k6s = tela::cli::select_keyframe_indices(42);
       require(k6s.size() == 8 && k6s.front() == 0 && k6s.back() == 40, "6s selects 8 evenly spaced keyframes");
       for (int t : k6s) require(t % 5 == 0, "every selected preview frame is a t%5==0 keyframe");
-      const auto k1 = h3::cli::select_keyframe_indices(1);
+      const auto k1 = tela::cli::select_keyframe_indices(1);
       require(k1 == std::vector<int>({0}), "1-frame clip selects frame 0");
     }
   });

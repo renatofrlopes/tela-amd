@@ -18,14 +18,15 @@
 #include <utility>
 #include <vector>
 
-namespace h3::models::h3 {
-namespace {
+namespace tela::models::h3 {
 
-bool is_latent_canvas(const std::filesystem::path& path) {
+bool is_latent_canvas_path(const std::filesystem::path& path) {
   return parse::ascii_lower(path.extension().string()) == ".safetensors";
 }
 
-CanvasState read_latent_canvas(const model::Options& opts, const h3_inputs& eff) {
+namespace {
+
+CanvasState read_latent_canvas(const model::Options& opts, const tela_inputs& eff) {
   const Safetensors st(opts.canvas);
   if (!st.has("video")) throw engine::ValidationError("inpaint: latent --canvas missing 'video' tensor", "canvas");
   const TensorView& info = st.at("video");
@@ -69,6 +70,22 @@ CanvasState read_latent_canvas(const model::Options& opts, const h3_inputs& eff)
   if (!std::ranges::all_of(next.encoded.latent, [](float v) { return std::isfinite(v); }))
     throw engine::ValidationError("inpaint: latent --canvas contains non-finite values", "canvas");
   next.encoded.t = int(t), next.encoded.h = int(h), next.encoded.w = int(w);
+  if (st.has("audio")) {
+    const TensorView& ainfo = st.at("audio");
+    if (!is_float_dtype(ainfo.dtype))
+      throw engine::ValidationError("inpaint: latent --canvas needs F32, F16 or BF16 'audio' values", "canvas");
+    if (ainfo.shape.size() != 3 || ainfo.shape[0] != model::audio_in || ainfo.shape[1] != model::audio_streams ||
+        ainfo.shape[2] <= 0 || ainfo.shape[2] > k_int_max)
+      throw engine::ValidationError(std::format("inpaint: latent --canvas needs 'audio' shape [{},{},A], got {}",
+                                                model::audio_in, model::audio_streams, format_shape(ainfo.shape)),
+                                    "canvas");
+    next.encoded.audio_t = int(ainfo.shape[2]);
+    next.encoded.audio_latent = read_as<float>(st, "audio");
+    if (next.encoded.audio_latent.size() != std::size_t(model::audio_in) * model::audio_streams * next.encoded.audio_t)
+      throw engine::ValidationError("inpaint: latent --canvas 'audio' element count mismatch", "canvas");
+    if (!std::ranges::all_of(next.encoded.audio_latent, [](float v) { return std::isfinite(v); }))
+      throw engine::ValidationError("inpaint: latent --canvas 'audio' contains non-finite values", "canvas");
+  }
   next.active = true;
   return next;
 }
@@ -76,18 +93,56 @@ CanvasState read_latent_canvas(const model::Options& opts, const h3_inputs& eff)
 }
 
 void check_canvas_options(const model::Options& opts) {
+  if (opts.pack.is_lock_video || !opts.dub.empty()) {
+    if (!opts.canvas.empty())
+      throw engine::ValidationError("dub: --dub cannot be combined with --canvas", "dub");
+    if (!opts.guide_clips.empty())
+      throw engine::ValidationError("dub: --dub cannot be combined with --extend", "dub");
+    if (opts.dub.empty())
+      throw engine::ValidationError("dub: --dub requires a video file", "dub");
+    if (engine::inpaint::is_image_path(opts.dub))
+      throw engine::ValidationError("dub: --dub requires a video file, not a still image", "dub");
+    if (is_latent_canvas_path(opts.dub))
+      throw engine::ValidationError("dub: --dub requires a video file, not a latent .safetensors", "dub");
+    if (!opts.dwd_adapter.empty())
+      throw engine::ValidationError("dub: --dub cannot be combined with --dwd-adapter", "dub");
+    if (opts.latent_upscaler.active())
+      throw engine::ValidationError("dub: --dub cannot be combined with --latent-upscaler", "dub");
+    if (opts.upscaler.has_value())
+      throw engine::ValidationError("dub: --dub cannot be combined with --upscaler", "dub");
+    if (!opts.mask.empty())
+      throw engine::ValidationError("dub: --dub cannot be combined with --mask", "dub");
+    if (opts.pack.is_facefix)
+      throw engine::ValidationError("dub: --dub cannot be combined with --facefix", "dub");
+    if (opts.pack.denoise < 1.f - 1e-6f)
+      throw engine::ValidationError("dub: --dub cannot be combined with --denoise < 1.0", "dub");
+    if (opts.pack.audio_mode == engine::AudioMode::none)
+      throw engine::ValidationError("dub: --dub cannot be combined with --audio none", "dub");
+    if (opts.has_explicit_audio_mode && opts.pack.audio_mode == engine::AudioMode::forced &&
+        !opts.pack.has_audio_window())
+      throw engine::ValidationError(
+          "dub: --dub cannot be combined with full --audio forced; use --audio generate or --audio <path>:START-END",
+          "dub");
+    engine::check_file(opts.dub, "dub");
+    return;
+  }
   if (opts.canvas.empty()) {
     if (!opts.mask.empty() || opts.pack.is_facefix)
       throw engine::ValidationError("inpaint: --mask and --facefix require --canvas <image|video>",
                                     !opts.mask.empty() ? "mask" : "facefix");
     if (opts.pack.denoise < 1.f - 1e-6f)
-      throw engine::ValidationError("inpaint: --denoise < 1.0 requires --canvas", "denoise");
+      throw engine::ValidationError(
+          "inpaint: --denoise < 1.0 requires --canvas; a two-stage refine takes the denoise on "
+          "--latent-upscaler <ckpt>:denoise=<d>",
+          "denoise");
     return;
   }
   engine::check_file(opts.canvas, "canvas");
-  if ((!opts.mask.empty() || opts.pack.is_facefix) && is_latent_canvas(opts.canvas))
-    throw engine::ValidationError("inpaint: latent --canvas cannot be combined with --mask or --facefix",
-                                  !opts.mask.empty() ? "mask" : "facefix");
+  if ((!opts.mask.empty() || opts.pack.is_facefix) && is_latent_canvas_path(opts.canvas))
+    throw engine::ValidationError(
+        "inpaint: latent --canvas cannot be combined with --mask or --facefix; masked edits need a "
+        "still or video --canvas",
+        !opts.mask.empty() ? "mask" : "facefix");
   if (!opts.mask.empty()) engine::check_file(opts.mask.path, "mask");
   if (opts.pack.is_facefix) {
     if (opts.mask.empty())
@@ -100,14 +155,14 @@ void check_canvas_options(const model::Options& opts) {
   }
 }
 
-void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack, h3_inputs& eff, CanvasState& canvas,
+void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack, tela_inputs& eff, CanvasState& canvas,
                     engine::inpaint::CanvasMedia& cm) {
-  if (opts.canvas.empty()) {
-    check_canvas_options(opts);
-    return;
-  }
-  if (is_latent_canvas(opts.canvas)) {
-    check_canvas_options(opts);
+  check_canvas_options(opts);
+  const std::filesystem::path& media_path = pack.is_lock_video ? opts.dub : opts.canvas;
+  if (media_path.empty()) return;
+  if (pack.is_lock_video && eff.frames == 1)
+    throw engine::ValidationError("dub: --dub requires a multi-frame video (--frames >= 5)", "dub");
+  if (!pack.is_lock_video && is_latent_canvas_path(media_path)) {
     CanvasState next = read_latent_canvas(opts, eff);
     log("inpaint", std::format("mode=canvas_latent shape={}x{}x{}x{} size={}x{} frames={} denoise={:.2f}",
                                model::latent_channels, next.encoded.t, next.encoded.h, next.encoded.w,
@@ -117,16 +172,32 @@ void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack
     eff.width = canvas.width, eff.height = canvas.height, eff.frames = canvas.frames;
     return;
   }
+  if (!pack.is_lock_video && opts.latent_upscaler.active() &&
+      opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr) {
+    cm = engine::inpaint::load_canvas(media_path, eff.frames > 0 ? eff.frames : 0);
+    init_refvsr_canvas(cm.frames.data(), cm.count, cm.width, cm.height, opts.latent_upscaler, "canvas", eff, canvas);
+    if (cm.audio_samples > 0 && cm.audio_rate > 0 && cm.audio.size() >= std::size_t(cm.audio_samples) * 2) {
+      canvas.audio = std::move(cm.audio);
+      canvas.audio_samples = cm.audio_samples;
+      canvas.audio_rate = cm.audio_rate;
+      canvas.encode_audio_locked = true;
+      cm.audio_samples = 0;
+      cm.audio_rate = 0;
+    }
+    return;
+  }
   const int max_frames = eff.frames > 0 ? engine::round_up_frames(eff.frames) : 0;
-  cm = engine::inpaint::load_canvas(opts.canvas, max_frames);
+  cm = engine::inpaint::load_canvas(media_path, max_frames);
   int full_frames = 1;
   if (eff.frames > 1) full_frames = engine::round_up_frames(eff.frames);
   else if (eff.frames == 0 && cm.count >= 5) full_frames = ((cm.count - 5) / 17) * 17 + 5;
   else if (eff.frames == 0 && cm.count != 1)
-    throw std::runtime_error("inpaint: canvas video needs at least 5 frames (or pass --frames 1)");
+    throw std::runtime_error(pack.is_lock_video
+                                 ? "dub: --dub video needs at least 5 frames"
+                                 : "inpaint: canvas video needs at least 5 frames (or pass --frames 1)");
   if (cm.count < full_frames)
-    throw std::runtime_error("inpaint: canvas has " + std::to_string(cm.count) + " frames, " +
-                             std::to_string(full_frames) + " needed");
+    throw std::runtime_error((pack.is_lock_video ? "dub: --dub video has " : "inpaint: canvas has ") +
+                             std::to_string(cm.count) + " frames, " + std::to_string(full_frames) + " needed");
 
   const double scale = opts.has_explicit_megapixels
                            ? std::sqrt(pack.megapixels * 1024.0 * 1024.0 / (double(cm.width) * cm.height))
@@ -158,40 +229,67 @@ void prepare_canvas(const model::Options& opts, const engine::PackSettings& pack
                                pack.denoise));
   } else {
     eff.width = full_w, eff.height = full_h, eff.frames = full_frames;
-    log("inpaint", std::format("mode=canvas size={}x{} frames={} mask={} denoise={:.2f}",
-                               full_w, full_h, full_frames, canvas.orig_mask.empty() ? "none" : "yes", pack.denoise));
+    log(pack.is_lock_video ? "dub" : "inpaint",
+        std::format("mode={} size={}x{} frames={} mask={} denoise={:.2f}", pack.is_lock_video ? "dub" : "canvas",
+                    full_w, full_h, full_frames, canvas.orig_mask.empty() ? "none" : "yes", pack.denoise));
   }
 }
 
 void encode_canvas(const model::Options& opts, model::Model& model, engine::Codecs& codecs, const engine::Geometry& g,
                    CanvasState& canvas, cudaStream_t stream, engine::RenderResult& out) {
-  if (!canvas.active || !canvas.encoded.latent.empty()) return;
+  if (!canvas.active) return;
+  const bool need_vid = canvas.encoded.latent.empty();
+  const bool need_aud = canvas.encode_audio_locked && canvas.encoded.audio_latent.empty() &&
+                        canvas.audio_samples > 0 && canvas.audio_rate > 0 && g.audio_t > 0;
+  if (!need_vid && !need_aud) return;
   const auto c0 = Clock::now();
-  const std::uint8_t* rgb = canvas.crop_plan.active ? canvas.render_rgb.data() : canvas.orig_rgb.data();
-  const std::span<const float> mask =
-      canvas.crop_plan.active ? std::span<const float>(canvas.render_mask) : std::span<const float>(canvas.orig_mask);
-  const std::size_t need = codecs.canvas_encode_scratch_bytes(g.frames, g.height, g.width);
-  ensure_vram(model, opts.device, opts.vram_budget_bytes, stream, need, std::size_t(512) << 20);
-  canvas.encoded.latent = codecs.encode_canvas(rgb, g.frames, g.height, g.width, model.arena, stream);
-  canvas.encoded.t = g.video_t;
-  canvas.encoded.h = g.height / 16;
-  canvas.encoded.w = g.width / 16;
-  if (!mask.empty()) {
-    std::vector<int> starts;
-    const engine::inpaint::MaskGrid grid = engine::h3_mask_grid(g.frames, starts);
-    canvas.encoded.mask = engine::inpaint::reduce_mask_to_latent(mask, g.frames, g.height, g.width, grid);
+  if (need_vid) {
+    const std::uint8_t* rgb = canvas.crop_plan.active ? canvas.render_rgb.data() : canvas.orig_rgb.data();
+    const std::span<const float> mask =
+        canvas.crop_plan.active ? std::span<const float>(canvas.render_mask) : std::span<const float>(canvas.orig_mask);
+    const std::size_t need = codecs.canvas_encode_scratch_bytes(g.frames, g.height, g.width);
+    ensure_vram(model, opts.device, opts.vram_budget_bytes, stream, need, std::size_t(512) << 20);
+    canvas.encoded.latent = codecs.encode_canvas(rgb, g.frames, g.height, g.width, model.arena, stream);
+    canvas.encoded.t = g.video_t;
+    canvas.encoded.h = g.height / 16;
+    canvas.encoded.w = g.width / 16;
+    if (!mask.empty()) {
+      std::vector<int> starts;
+      const engine::inpaint::MaskGrid grid = engine::h3_mask_grid(g.frames, starts);
+      canvas.encoded.mask = engine::inpaint::reduce_mask_to_latent(mask, g.frames, g.height, g.width, grid);
+    }
+  }
+  if (need_aud) {
+    ensure_vram(model, opts.device, opts.vram_budget_bytes, stream, std::size_t(750) << 20, std::size_t(256) << 20);
+    const int orig_frames = canvas.refvsr_framing.active ? canvas.refvsr_framing.src_frames : g.frames;
+    const int max_samples = std::max(1, int(std::llround(double(orig_frames) * double(canvas.audio_rate) / 24.0)));
+    const int use_samples = std::min(canvas.audio_samples, max_samples);
+    canvas.encoded.audio_latent =
+        codecs.encode_audio_ref_aligned(canvas.audio.data(), use_samples, 2, canvas.audio_rate, g.audio_t, model.arena,
+                                        stream);
+    canvas.encoded.audio_t = g.audio_t;
   }
   out.encode_ms += since_ms(c0);
 }
 
 void composite_canvas(const CanvasState& canvas, const engine::MaskSpec& mask, engine::Decoded& decoded) {
-  if (!canvas.active || canvas.orig_mask.empty() || decoded.frames.empty()) return;
+  if (!canvas.active || decoded.frames.empty()) return;
+  if (canvas.refvsr_framing.active) {
+    crop_refvsr_decoded(canvas.refvsr_framing, canvas.audio, canvas.audio_samples, canvas.audio_rate, decoded);
+    return;
+  }
+  if (canvas.orig_mask.empty()) return;
   if (canvas.crop_plan.active) {
+    if (decoded.width != canvas.crop_plan.render_w || decoded.height != canvas.crop_plan.render_h ||
+        decoded.frame_count != canvas.frames)
+      throw std::runtime_error("inpaint: decoded facefix crop size does not match canvas plan");
     decoded.frames = engine::inpaint::paste_back_crop(canvas.orig_rgb.data(), decoded.frames.data(), canvas.orig_mask,
                                                       canvas.frames, canvas.crop_plan, mask.feather_px);
     decoded.width = canvas.crop_plan.full_w;
     decoded.height = canvas.crop_plan.full_h;
   } else {
+    if (decoded.width != canvas.width || decoded.height != canvas.height || decoded.frame_count != canvas.frames)
+      throw std::runtime_error("inpaint: decoded size does not match canvas size");
     decoded.frames = engine::inpaint::composite_full(canvas.orig_rgb.data(), decoded.frames.data(), canvas.orig_mask,
                                                      canvas.frames, canvas.height, canvas.width, mask.feather_px);
   }

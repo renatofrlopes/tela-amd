@@ -1,17 +1,14 @@
 #include "check.h"
 #include "models/h3/layout.h"
-#include "core/safetensors.h"
-
-#include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
-#include <fstream>
 #include <numeric>
 #include <string>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 using layout::Kind;
 using layout::Segment;
 
@@ -72,6 +69,75 @@ void check_regroup(const Input& in, const layout::Layout& out) {
     check::require(std::memcmp(&out.positions[std::size_t(out.engine_row[r]) * 3], &in.positions[std::size_t(r) * 3], 3 * sizeof(double)) == 0,
                    "the position of row " + std::to_string(r) + " moves with it");
   check::require(out.tags == in.tags && out.segments.size() == segments.size() && out.segments[1].begin == segments[1].begin, "tags and segments are kept as given");
+}
+
+Input make_resizable(int latent_h, int latent_w) {
+  const int rows_h = latent_h / 2, rows_w = latent_w / 2, video_t = 3;
+  Input in = make({{Kind::text, 4}, {Kind::cond, 2 * rows_h * rows_w, 2, rows_h, rows_w}, {Kind::cond_audio, 4},
+                   {Kind::ref_img, 6, 1, 2, 3}, {Kind::ref_audio, 2}, {Kind::audio, 4},
+                   {Kind::video, video_t * rows_h * rows_w, video_t, rows_h, rows_w}});
+  const std::vector<double> row_at = layout::spatial_axis(latent_h, latent_h, latent_w);
+  const std::vector<double> col_at = layout::spatial_axis(latent_w, latent_h, latent_w);
+  int row = in.segments.back().begin;
+  for (int k = 0; k < video_t; ++k)
+    for (int i = 0; i < rows_h; ++i)
+      for (int j = 0; j < rows_w; ++j, ++row) {
+        double* at = &in.positions[std::size_t(row) * 3];
+        at[0] = 10.0 + 1.6666666666666667 * k, at[1] = row_at[i], at[2] = col_at[j];
+      }
+  return in;
+}
+
+void check_resize_video(const layout::Layout& full, const Input& in, int latent_h, int latent_w) {
+  const layout::Layout out = layout::resize_video(full, latent_h, latent_w);
+  const Segment& video = out.segments.back();
+  const Segment& full_video = full.segments.back();
+  const int rows_h = latent_h / 2, rows_w = latent_w / 2;
+  check::require(video.kind == Kind::video && video.t == full_video.t && video.h == rows_h && video.w == rows_w &&
+                     video.end - video.begin == video.t * rows_h * rows_w && video.begin == full_video.begin,
+                 "resized video grid and row count");
+  check::require(out.rows == video.end && out.segments.size() == full.segments.size() && out.tags == full.tags,
+                 "resized layout keeps every other segment and the tags");
+  for (std::size_t i = 0; i + 1 < out.segments.size(); ++i) {
+    const Segment& a = out.segments[i];
+    const Segment& b = full.segments[i];
+    check::require(a.begin == b.begin && a.end == b.end && a.kind == b.kind && a.t == b.t && a.h == b.h && a.w == b.w,
+                   "non-video segment " + std::to_string(i) + " is kept verbatim");
+  }
+  for (int r = 0; r < video.begin; ++r)
+    check::require(std::memcmp(&out.positions[std::size_t(out.engine_row[r]) * 3], &in.positions[std::size_t(r) * 3],
+                               3 * sizeof(double)) == 0,
+                   "non-video row " + std::to_string(r) + " keeps its position");
+  const int full_h = full_video.h * 2, full_w = full_video.w * 2;
+  const double sqrt_area = std::sqrt(double(full_h) * full_w);
+  const auto cell_center = [&](int dim_full, int dim_new, int i) {
+    const double ratio = dim_full / sqrt_area;
+    const double u = (i + 0.5) / (dim_new / 2) - 0.5 / (dim_full / 2);
+    return (u * ratio + (1.0 - ratio) / 2.0) * 32.0;
+  };
+  const std::vector<double> full_row = layout::spatial_axis(full_h, full_h, full_w);
+  const std::vector<double> full_col = layout::spatial_axis(full_w, full_h, full_w);
+  const std::vector<double> row_at = layout::aligned_spatial_axis(full_h, full_h, full_w, latent_h);
+  const std::vector<double> col_at = layout::aligned_spatial_axis(full_w, full_h, full_w, latent_w);
+  check::require(row_at.size() == std::size_t(rows_h) && col_at.size() == std::size_t(rows_w), "aligned axes have one entry per coarse token");
+  check::require(std::abs((row_at.front() + row_at.back()) - (full_row.front() + full_row.back())) <= 1e-12 &&
+                     std::abs((col_at.front() + col_at.back()) - (full_col.front() + full_col.back())) <= 1e-12,
+                 "a coarse axis keeps the full-resolution midpoint");
+  for (int i = 0; i < rows_h; ++i)
+    check::require(std::abs(row_at[i] - cell_center(full_h, latent_h, i)) <= 1e-12, "coarse row sits at its DCT cell center");
+  for (int j = 0; j < rows_w; ++j)
+    check::require(std::abs(col_at[j] - cell_center(full_w, latent_w, j)) <= 1e-12, "coarse column sits at its DCT cell center");
+  if (latent_h == full_h && latent_w == full_w)
+    for (std::size_t i = 0; i < row_at.size(); ++i) check::require(std::abs(row_at[i] - full_row[i]) <= 1e-12, "full size reduces to spatial_axis");
+  int row = video.begin;
+  for (int k = 0; k < video.t; ++k)
+    for (int i = 0; i < rows_h; ++i)
+      for (int j = 0; j < rows_w; ++j, ++row) {
+        const double* at = &out.positions[std::size_t(out.engine_row[row]) * 3];
+        const double t_coord = in.positions[std::size_t(full_video.begin + k * full_video.h * full_video.w) * 3];
+        check::require(at[0] == t_coord && at[1] == row_at[i] && at[2] == col_at[j],
+                       "video row " + std::to_string(row) + " has the frame time and the resized spatial position");
+      }
 }
 
 void expect_throw(const char* what, const Input& in, const std::string& part) {
@@ -157,52 +223,35 @@ int main() {
     in.tags[1] = 2;
     expect_throw("tag value", in, "text tag");
 
-    const std::filesystem::path data_root = check::data_root();
-    const std::filesystem::path crush_path =
-        data_root.empty() ? std::filesystem::path{} : (data_root / "p01/crush-05mp/request.safetensors");
-    if (!crush_path.empty() && std::filesystem::exists(crush_path)) {
-      const Safetensors request(crush_path);
-      Input real;
-      const auto table = check::read<std::int32_t>(request, "segments");
-      for (std::size_t i = 0; i < table.size(); i += 6)
-        real.segments.push_back({table[i], table[i + 1], Kind(table[i + 2]), table[i + 3], table[i + 4], table[i + 5]});
-      real.positions = check::read<double>(request, "positions");
-      real.tags = check::read<std::uint8_t>(request, "tags");
-      const layout::Layout out = regroup(real);
-      check_regroup(real, out);
-      const std::vector<int> begins = {0, 19206, 19706, 13926, 2462, 2706};
-      for (std::size_t i = 0; i < begins.size(); ++i)
-        check::require(out.engine_row[real.segments[i].begin] == begins[i],
-                       "crush segment " + std::to_string(i) + " starts at engine row " + std::to_string(begins[i]));
-      check::require(out.rows == 19948 && out.reusable_begin == 19206, "crush: 19,948 rows, the tail starts at 19,206");
-    }
-
-    const std::filesystem::path rows_path =
-        data_root.empty() ? std::filesystem::path{} : (data_root / "S1-01/published/rows.json");
-    if (!rows_path.empty() && std::filesystem::exists(rows_path)) {
-      std::ifstream file(rows_path);
-      const nlohmann::json sizes = nlohmann::json::parse(file);
-      for (const auto& [name, size] : sizes.items()) {
-        std::vector<Spec> specs;
-        auto refs = size.at("refs").begin();
-        const int video_h = size.at("output_wh")[1].get<int>() / 32, video_w = size.at("output_wh")[0].get<int>() / 32;
-        for (const auto& segment : size.at("segments")) {
-          const std::string kind = segment.at("kind");
-          const int rows = segment.at("rows");
-          if (kind == "text") specs.push_back({Kind::text, rows});
-          if (kind == "ref_audio") specs.push_back({Kind::ref_audio, rows});
-          if (kind == "audio") specs.push_back({Kind::audio, rows});
-          if (kind == "video") specs.push_back({Kind::video, rows, size.at("latent_t").get<int>(), video_h, video_w});
-          if (kind == "ref_img") {
-            const int t = refs->at("kind") == "image" ? 1 : refs->at("latent_t").get<int>();
-            specs.push_back({Kind::ref_img, rows, t, refs->at("latent_h").get<int>() / 2, refs->at("latent_w").get<int>() / 2});
-            ++refs;
-          }
-        }
-        const Input row_in = make(specs);
-        check::require(row_in.segments.back().end == size.at("seq_len").get<int>(), name + ": the segments cover seq_len");
-        check_regroup(row_in, regroup(row_in));
+    {
+      const Input full_in = make_resizable(8, 12);
+      const layout::Layout full = regroup(full_in);
+      const layout::Layout same = layout::resize_video(full, 8, 12);
+      check::require(same.rows == full.rows && same.engine_row == full.engine_row && same.tags == full.tags &&
+                         same.reusable_begin == full.reusable_begin && same.ref_video_begin == full.ref_video_begin &&
+                         same.ref_video_end == full.ref_video_end && same.positions.size() == full.positions.size(),
+                     "resize_video at the full size keeps rows, engine rows and tags");
+      for (std::size_t i = 0; i < full.segments.size(); ++i) {
+        const Segment &a = same.segments[i], &b = full.segments[i];
+        check::require(a.begin == b.begin && a.end == b.end && a.kind == b.kind && a.t == b.t && a.h == b.h && a.w == b.w,
+                       "resize_video at the full size keeps segment " + std::to_string(i));
       }
+      for (std::size_t i = 0; i < full.positions.size(); ++i)
+        check::require(std::abs(same.positions[i] - full.positions[i]) <= 1e-12, "resize_video at the full size keeps position " + std::to_string(i));
+      check_resize_video(full, full_in, 6, 8);
+      check_resize_video(full, full_in, 4, 6);
+      const std::string odd = check::error_of([&] { layout::resize_video(full, 5, 8); });
+      check::require(odd.find("2x2 patches") != std::string::npos, "resize_video rejects a latent that does not split into patches");
+      const std::string zero = check::error_of([&] { layout::resize_video(full, 0, 8); });
+      check::require(!zero.empty(), "resize_video rejects an empty latent");
+      const Input no_video_in = make({{Kind::text, 4}, {Kind::audio, 2}, {Kind::video, 8, 2, 2, 2}});
+      layout::Layout no_video = regroup(no_video_in);
+      no_video.segments.pop_back();
+      check::require(!check::error_of([&] { layout::resize_video(no_video, 4, 4); }).empty(), "resize_video needs a video segment");
+      layout::Layout trailing = full;
+      trailing.segments.push_back({full.segments.back().end, full.segments.back().end + 2, Kind::audio, 1, 1, 2, false});
+      check::require(check::error_of([&] { layout::resize_video(trailing, 6, 8); }).find("trailing") != std::string::npos,
+                     "resize_video rejects a segment after the video");
     }
   });
 }

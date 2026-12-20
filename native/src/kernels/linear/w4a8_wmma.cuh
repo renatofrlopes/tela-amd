@@ -1,4 +1,4 @@
-// tela-amd (new file): RDNA4 W4A8 GEMMs, replacing the mma.sync-shaped kernels of w4a8_gemm.cu and w4a8_swiglu.cu
+// tela-rocm (new file): RDNA4 W4A8 GEMMs, replacing the mma.sync-shaped kernels of w4a8_gemm.cu and w4a8_swiglu.cu
 // on HIP.
 //
 // The CUDA kernels give each of 8 warps a 64 x 64 output block: 128 fp32 accumulators per lane, held across the
@@ -21,7 +21,7 @@
 #include "kernels/linear/int4_common.cuh"
 
 
-namespace h3::linear::w4a8::wmma {
+namespace tela::linear::w4a8::wmma {
 
 using namespace detail;
 
@@ -450,4 +450,4 @@ void launch(const Args& args, int grid, cudaStream_t stream) {
   CUDA_CHECK(cudaGetLastError());
 }
 
-}  // namespace h3::linear::w4a8::wmma
+}  // namespace tela::linear::w4a8::wmma
