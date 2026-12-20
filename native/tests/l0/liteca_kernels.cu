@@ -288,6 +288,11 @@ void test_liteca_jvp_fd(cudaStream_t stream) {
 
 void test_liteca_streamed_basis(cudaStream_t stream) {
   model::Model m;
+#if defined(TELA_HIP)
+  // tela-rocm: Model::profile has no initializers, so estimate_fit below read an indeterminate weight format. clang
+  // drops the bounds check on kind_of's switch (it ends in __assume(0)) and jumped through a wild pointer.
+  m.profile = gpu::pick(gpu::read(0), {});
+#endif
   constexpr std::size_t k_adaln_elems = std::size_t(6) * model::modalities * model::hidden * model::curve_dim;
   constexpr std::size_t k_adaln_bytes = k_adaln_elems * sizeof(__nv_bfloat16);
   constexpr std::size_t k_curve_bytes = std::size_t(model::curve_rows) * model::curve_dim * sizeof(float);
