@@ -7,10 +7,12 @@
 #include "core/ring.h"
 #include "core/safetensors.h"
 #include "core/spill_file.h"
+#include "engine/media.h"
 #include "engine/pipeline.h"
 #include "tela/engine.h"
 #include "preview.h"
 #include "serve.h"
+#include "serve/preview.h"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -1124,6 +1126,284 @@ void test_ring_feeder_stress() {
   }
 }
 
+void test_serve_idle_unload_tsan_stress() {
+  TempDir tmp("tela_tsan_idle_srv");
+  std::atomic<int> render_calls{0};
+  std::atomic<int> free_calls{0};
+  std::atomic<int> active_frees{0};
+  std::atomic<bool> overlapped_free{false};
+  std::mutex free_mu;
+  std::condition_variable free_cv;
+
+  cli::RenderBackend backend;
+  backend.gpu_name = "TSan-Idle";
+  backend.default_model = "default_h3.safetensors";
+  backend.work_dir = tmp.dir / "work";
+  backend.start_free = true;
+  backend.idle_unload_ms = 20;
+  backend.vram_mb = [] { return std::pair<std::uint64_t, std::uint64_t>{12288, 16384}; };
+  backend.free_vram = [&] {
+    if (active_frees.fetch_add(1, std::memory_order_acq_rel) != 0)
+      overlapped_free.store(true, std::memory_order_release);
+    std::this_thread::yield();
+    free_calls.fetch_add(1, std::memory_order_acq_rel);
+    active_frees.fetch_sub(1, std::memory_order_acq_rel);
+    {
+      std::lock_guard<std::mutex> lk(free_mu);
+    }
+    free_cv.notify_all();
+    return std::pair<std::uint64_t, std::uint64_t>{16384, 16384};
+  };
+  backend.render = [&](const cli::RenderSpec& job, const cli::ProgressFn& on_progress) -> cli::RenderResult {
+    const int n = render_calls.fetch_add(1, std::memory_order_acq_rel);
+    if (on_progress) on_progress(50);
+    const std::string payload = "IDLE_TSAN_" + std::to_string(n);
+    std::vector<std::byte> bytes(payload.size());
+    std::memcpy(bytes.data(), payload.data(), payload.size());
+    write_bytes_file(job.out, bytes);
+    return cli::RenderResult{job.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false,
+                             job.frames > 0 ? job.frames : 1, 64, 64, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 16);
+  server.start();
+  const int port = server.port();
+
+  run_parallel(8, [&](int t) {
+    for (int i = 0; i < 6; ++i) {
+      switch ((t + i) % 4) {
+        case 0: {
+          const auto r = http_raw_exchange("127.0.0.1", port,
+                                           build_http_req("POST", "/v1/images/generations",
+                                                          R"({"prompt":"idle img","width":64,"height":64})"));
+          require(r.status == 200, "idle stress image 200");
+          break;
+        }
+        case 1: {
+          const auto r = http_raw_exchange("127.0.0.1", port,
+                                           build_http_req("POST", "/v1/videos",
+                                                          R"({"prompt":"idle vid","frames":4,"width":64,"height":64})"));
+          require(r.status == 202 || r.status == 503, "idle stress video 202/503");
+          break;
+        }
+        case 2: {
+          const auto r = http_raw_exchange("127.0.0.1", port, build_http_req("POST", "/free"));
+          require(r.status == 200, "idle stress /free 200");
+          break;
+        }
+        default: {
+          const auto r = http_raw_exchange("127.0.0.1", port, build_http_req("GET", "/health"));
+          require(r.status == 200, "idle stress /health 200");
+          break;
+        }
+      }
+    }
+  });
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto h = http_raw_exchange("127.0.0.1", port, build_http_req("GET", "/health"));
+    if (h.status == 200) {
+      const auto j = nlohmann::json::parse(h.body);
+      if (j["jobs_queued"].get<int>() == 0 && j["jobs_in_progress"].get<int>() == 0 && !j["vram_loaded"].get<bool>())
+        break;
+    }
+    std::unique_lock<std::mutex> lk(free_mu);
+    free_cv.wait_for(lk, std::chrono::milliseconds(15));
+  }
+  const auto h_final = http_raw_exchange("127.0.0.1", port, build_http_req("GET", "/health"));
+  require(h_final.status == 200 && !nlohmann::json::parse(h_final.body)["vram_loaded"].get<bool>(),
+          "idle unload settled vram_loaded=false after concurrent stress");
+  require(render_calls.load(std::memory_order_acquire) > 0 && free_calls.load(std::memory_order_acquire) > 0,
+          "idle stress exercised renders and unloads");
+  require(!overlapped_free.load(std::memory_order_acquire),
+          "POST /free and idle unload never overlapped under concurrent TSan stress");
+  server.stop();
+}
+
+void test_serve_live_preview_tsan_stress() {
+  TempDir tmp("tela_tsan_preview_srv");
+  std::mutex gate_mu;
+  std::condition_variable gate_cv;
+  bool render_started = false;
+  bool readers_done = false;
+  std::atomic<int> preview_hits{0};
+
+  cli::RenderBackend backend;
+  backend.gpu_name = "TSan-Preview";
+  backend.default_model = "default_h3.safetensors";
+  backend.work_dir = tmp.dir / "work";
+  backend.render_with_preview = [&](const cli::RenderSpec& job, const cli::ProgressFn& on_progress,
+                                    const cli::PreviewFn& on_preview) -> cli::RenderResult {
+    cli::ServePreviewCapture cap(on_preview, 128);
+    constexpr int H = 4, W = 4, T = 2;
+    std::vector<float> z(std::size_t(cli::k_latent_rgb_channels) * T * H * W, 0.25f);
+    std::vector<std::uint8_t> rgb(32 * 32 * 3, 140);
+    tela_progress_event start_ev{};
+    start_ev.stage = TELA_STAGE_SAMPLE_START;
+    start_ev.video_t = T, start_ev.video_h = H, start_ev.video_w = W;
+    start_ev.width = 64, start_ev.height = 64;
+    start_ev.latent_channels = cli::k_latent_rgb_channels;
+    cap.on_event(start_ev);
+    {
+      std::lock_guard<std::mutex> lk(gate_mu);
+      render_started = true;
+    }
+    gate_cv.notify_all();
+
+    for (int step = 0; step < 24; ++step) {
+      if (on_progress) on_progress(18 + step * 2);
+      tela_progress_event ev = start_ev;
+      ev.stage = TELA_STAGE_STEP_X0;
+      ev.step = step, ev.steps = 24;
+      if ((step & 1) == 0) {
+        ev.decoded_rgb = rgb.data(), ev.decoded_w = 32, ev.decoded_h = 32;
+      } else {
+        ev.denoised = z.data();
+      }
+      cap.on_event(ev);
+    }
+    {
+      std::unique_lock<std::mutex> lk(gate_mu);
+      gate_cv.wait(lk, [&] { return readers_done; });
+    }
+    cap.finish();
+    const std::string payload = "PREVIEW_TSAN_MP4";
+    std::vector<std::byte> bytes(payload.size());
+    std::memcpy(bytes.data(), payload.data(), payload.size());
+    write_bytes_file(job.out, bytes);
+    return cli::RenderResult{job.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 16, 64, 64, 0, 0};
+  };
+
+  cli::HttpServer server(std::move(backend), "127.0.0.1", 0, 16);
+  server.start();
+  const int port = server.port();
+
+  const auto created = http_raw_exchange(
+      "127.0.0.1", port,
+      build_http_req("POST", "/v1/videos", R"({"prompt":"tsan preview","frames":16,"preview":"linear"})"));
+  require(created.status == 202, "tsan preview video accepted");
+  const std::string vid_id = nlohmann::json::parse(created.body)["id"].get<std::string>();
+
+  {
+    std::unique_lock<std::mutex> lk(gate_mu);
+    require(gate_cv.wait_for(lk, std::chrono::seconds(3), [&] { return render_started; }), "tsan preview render started");
+  }
+
+  run_parallel(8, [&](int) {
+    for (int i = 0; i < 8; ++i) {
+      const auto p = http_raw_exchange("127.0.0.1", port, build_http_req("GET", "/v1/videos/" + vid_id + "/preview"));
+      require(p.status == 200 || p.status == 404, "concurrent GET /preview returns 200 or 404");
+      if (p.status == 200) {
+        require(p.body.starts_with("\x89PNG\r\n\x1A\n"), "concurrent GET /preview returns valid PNG");
+        preview_hits.fetch_add(1, std::memory_order_relaxed);
+      }
+      const auto st = http_raw_exchange("127.0.0.1", port, build_http_req("GET", "/v1/videos/" + vid_id));
+      require(st.status == 200, "concurrent GET /v1/videos/:id 200");
+    }
+  });
+
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    readers_done = true;
+  }
+  gate_cv.notify_all();
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto st = http_raw_exchange("127.0.0.1", port, build_http_req("GET", "/v1/videos/" + vid_id));
+    if (st.status == 200 && nlohmann::json::parse(st.body)["status"] == "completed") break;
+    std::this_thread::yield();
+  }
+  require(http_raw_exchange("127.0.0.1", port, build_http_req("GET", "/v1/videos/" + vid_id + "/preview")).status == 404,
+          "GET /preview returns 404 after completion");
+  server.stop();
+}
+
+void test_streaming_video_io_and_ram_budget_stress() {
+  struct ResetGuard {
+    ~ResetGuard() noexcept { os::clear_host_ram_budget_bytes(); }
+  } budget_guard;
+
+  TempDir tmp("tela_tsan_stream_io");
+  const bool has_ffmpeg =
+      engine::find_media_tool("ffmpeg").has_value() && engine::find_media_tool("ffprobe").has_value();
+  constexpr int w = 64, h = 48, frames = 16;
+  const fs::path src_mp4 = tmp.dir / "src.mp4";
+  if (has_ffmpeg) {
+    std::vector<std::uint8_t> rgb(os::checked_rgb_bytes(frames, h, w));
+    for (std::size_t i = 0; i < rgb.size(); ++i) rgb[i] = static_cast<std::uint8_t>((i * 29 + 7) & 0xFF);
+    tela_outputs out{};
+    out.frames = rgb.data();
+    out.frame_count = frames;
+    out.width = w;
+    out.height = h;
+    engine::write_clip(out, src_mp4, {16, "yuv420p", "libx264", "ultrafast"}, 24.0);
+  }
+
+  constexpr int k_threads = 8;
+  std::barrier sync_start(k_threads);
+  std::atomic<bool> ok{true};
+  std::vector<std::thread> threads;
+  threads.reserve(k_threads);
+  for (int t = 0; t < k_threads; ++t) {
+    threads.emplace_back([&, t] {
+      sync_start.arrive_and_wait();
+      if (t < 2) {
+        for (int i = 0; i < 40; ++i) {
+          if ((i % 3) == 0) os::set_host_ram_budget_bytes(std::size_t(4) << 30);
+          else if ((i % 3) == 1) os::set_host_ram_budget_bytes(std::size_t(16) << 30);
+          else os::clear_host_ram_budget_bytes();
+          const os::HostMemInfo mi = os::host_mem_info();
+          (void)os::host_alloc_headroom_bytes(mi);
+        }
+      } else if (has_ffmpeg && t < 6) {
+        const fs::path out_mp4 = tmp.dir / ("out_" + std::to_string(t) + ".mp4");
+        engine::VideoReader reader(src_mp4);
+        engine::VideoWriter writer(out_mp4, {{16, "yuv420p", "libx264", "ultrafast"}});
+        writer.open(w, h, frames, reader.fps(), {}, reader.fps_num(), reader.fps_den());
+        std::vector<std::uint8_t> frame(os::checked_rgb_bytes(1, h, w));
+        int count = 0;
+        while (reader.read_frame(frame.data())) {
+          writer.write_frame(frame.data());
+          ++count;
+        }
+        reader.close();
+        writer.finish();
+        if (count != frames || !fs::exists(out_mp4) || fs::file_size(out_mp4) == 0) {
+          ok.store(false, std::memory_order_relaxed);
+        }
+      } else if (has_ffmpeg) {
+        std::atomic<bool> cancel{false};
+        const fs::path cancel_mp4 = tmp.dir / ("cancel_" + std::to_string(t) + ".mp4");
+        engine::VideoReader reader(src_mp4, &cancel);
+        engine::VideoWriterOptions wopts;
+        wopts.encode = {16, "yuv420p", "libx264", "ultrafast"};
+        wopts.cancel = &cancel;
+        engine::VideoWriter writer(cancel_mp4, std::move(wopts));
+        writer.open(w, h, frames, reader.fps(), {}, reader.fps_num(), reader.fps_den());
+        std::vector<std::uint8_t> frame(os::checked_rgb_bytes(1, h, w));
+        int count = 0;
+        bool canceled = false;
+        try {
+          while (reader.read_frame(frame.data())) {
+            writer.write_frame(frame.data());
+            if (++count == 3) cancel.store(true, std::memory_order_release);
+          }
+        } catch (const std::exception&) {
+          canceled = true;
+        }
+        reader.close();
+        writer.abort();
+        if (!canceled || fs::exists(cancel_mp4)) ok.store(false, std::memory_order_relaxed);
+      }
+    });
+  }
+  for (auto& th : threads) th.join();
+  require(ok.load(std::memory_order_relaxed),
+          "8-thread concurrent VideoReader/VideoWriter + cancel + ram-budget stress passed");
+}
+
 }
 
 int main() {
@@ -1136,11 +1416,14 @@ int main() {
     test_pinned_uploader_stress();
     test_preview_hud_worker_stress();
     test_http_serve_tcp_stress();
+    test_serve_idle_unload_tsan_stress();
+    test_serve_live_preview_tsan_stress();
     test_concurrent_shared_mapped_file_read_direct();
     test_concurrent_ram_budget_and_mem_info();
     test_concurrent_session_dirs_unique();
     test_concurrent_unlink_with_active_readers();
     test_layer_table_and_safetensors_concurrent_stress();
     test_ring_feeder_stress();
+    test_streaming_video_io_and_ram_budget_stress();
   });
 }

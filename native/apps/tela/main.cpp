@@ -26,7 +26,8 @@ int main(int argc, char** argv) {
       }
       break;
     }
-    if (cmd_i >= args.size()) tela::cli::usage("the command is `render`, `refmod`, `serve`, `studio`, `doctor`, or `quantize`");
+    if (cmd_i >= args.size())
+      tela::cli::usage("the command is `render`, `refmod`, `serve`, `studio`, `doctor`, `quantize`, or `pull`");
     const std::string& cmd = args[cmd_i];
     if (cmd == "--version" || cmd == "-V" || cmd == "version") {
       std::printf("sfumato tela %s (abi v%u)\n", TELA_VERSION, tela_abi_version());
@@ -43,7 +44,8 @@ int main(int argc, char** argv) {
     if (cmd == "studio") return tela::cli::http::run(rest, true);  // tela-rocm
     if (cmd == "doctor") return tela::cli::doctor::run(rest);
     if (cmd == "quantize") return tela::cli::quantize::run(rest);
-    tela::cli::usage("the command is `render`, `refmod`, `serve`, `studio`, `doctor`, or `quantize`");
+    if (cmd == "pull") return tela::cli::pull::run(rest);
+    tela::cli::usage("the command is `render`, `refmod`, `serve`, `studio`, `doctor`, `quantize`, or `pull`");
   } catch (const std::exception& error) {
     std::fprintf(stderr, "tela: %s\n", error.what());
     return 1;

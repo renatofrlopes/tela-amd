@@ -65,6 +65,8 @@ __device__ __forceinline__ void mma_e4m3_f16(std::uint32_t (&d)[2], const std::u
   tela_hip::emu::mma_e4m3_f16(d, a, b0, b1);
 }
 __device__ __forceinline__ float ex2(float x) { return exp2f(x); }
+// The pinned form only steers ptxas scheduling; the value is the same exp2 as ex2.
+__device__ __forceinline__ float ex2_pinned(float x) { return exp2f(x); }
 __device__ __forceinline__ std::uint32_t pack_u8(float a, float b, float c, float d) {
   return tela_hip::emu::pack_u8(a, b, c, d);
 }
@@ -189,6 +191,12 @@ __device__ __forceinline__ float ex2(float x) {
   return y;
 }
 
+__device__ __forceinline__ float ex2_pinned(float x) {
+  float y;
+  asm volatile("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+
 __device__ __forceinline__ std::uint32_t pack_u8(float a, float b, float c, float d) {
   std::uint32_t qa, qb, qc, qd, hi, packed;
   asm("cvt.rni.s32.f32 %0, %1;" : "=r"(qa) : "f"(a));
@@ -287,7 +295,7 @@ __device__ __forceinline__ void rescale_o16(bool up0, bool up1, float top0, floa
   }
 }
 
-template <bool ClampDen, bool AddMean, class ScaleFn>
+template <bool ClampDen, bool AddMean, bool CsStore = false, class ScaleFn>
 __device__ __forceinline__ void store_dense_output(const float (&o)[16][4], float (&l)[2], int row0, int gid, int t4,
                                                    int h, int rows, int queries, int out_heads, const std::int32_t* order,
                                                    __nv_bfloat16* out, ScaleFn v_scale2, const float* v_mean = nullptr) {
@@ -313,7 +321,12 @@ __device__ __forceinline__ void store_dense_output(const float (&o)[16][4], floa
         y0 += vm.x;
         y1 += vm.y;
       }
-      *reinterpret_cast<__nv_bfloat162*>(dst + nt * 8) = __floats2bfloat162_rn(y0, y1);
+      const __nv_bfloat162 packed = __floats2bfloat162_rn(y0, y1);
+      if constexpr (CsStore) {
+        tela::l2::store_u32_cs(dst + nt * 8, *reinterpret_cast<const std::uint32_t*>(&packed));
+      } else {
+        *reinterpret_cast<__nv_bfloat162*>(dst + nt * 8) = packed;
+      }
     }
   }
 }

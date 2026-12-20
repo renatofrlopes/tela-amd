@@ -3,6 +3,7 @@
 #include "core/parse.h"
 #include "core/safetensors.h"
 #include "engine/engine_internal.h"
+#include "engine/inpaint.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "tela/engine.h"
@@ -28,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <string>
 #include <string_view>
@@ -190,8 +192,9 @@ void test_validation_guards_and_http_policy() {
   check_err({"latent-upscaler=up.safetensors:x2", "dwd-adapter=dwd.safetensors"}, "upscale_only + dwd");
   check_err({"latent-upscaler=up.safetensors:2+1", "stop-after-step=1"}, "lu + stop");
   check_err({"latent-upscaler=up.safetensors:2+1", "resume-step=1", "canvas=x.safetensors"}, "lu + resume");
-  check_err({"latent-upscaler=up.safetensors:2+1", "remake=on"}, "lu + remake");
-  check_err({"latent-upscaler=up.safetensors:2+1", "audio=forced:0.5s-2.0s"}, "lu + audio window");
+  check_err({"latent-upscaler=up.safetensors:2+1", "remake=on"}, "lu split + remake");
+  check_err({"latent-upscaler=up.safetensors:denoise=0.45", "remake=on"}, "lu refine + remake");
+  check_err({"latent-upscaler=up.safetensors:x2", "remake=on"}, "lu upscale_only + remake");
   check_err({"latent-upscaler=up.safetensors:2+1", "steps=6"}, "lu steps mismatch");
   check_err({"latent-upscaler=up.safetensors:2+1", "denoise=0.7"}, "lu split + denoise < 1");
   check_err({"resume-step=2"}, "resume without canvas");
@@ -205,6 +208,12 @@ void test_validation_guards_and_http_policy() {
     const engine::Options common = engine::parse(v);
     require(error_of([&] { models::h3::family().validate(common); }).empty(), label);
   };
+  check_ok({"latent-upscaler=up.safetensors:2+1", "steps=3", "audio=forced:0.5s-2.0s"},
+           "lu split + audio window allowed");
+  check_ok({"latent-upscaler=up.safetensors:denoise=0.45", "audio=forced:0.5s-2.0s"},
+           "lu refine + audio window allowed");
+  check_ok({"latent-upscaler=up.safetensors:x2", "audio=forced:0.5s-2.0s"},
+           "lu upscale_only + audio window allowed");
   check_ok({"latent-upscaler=up.safetensors:2+1", "steps=3"}, "lu 2+1 with matching --steps 3");
   check_ok({"latent-upscaler=up.safetensors:2+1:split=0.72", "steps=3"},
            "lu 2+1:split=0.72 with matching --steps 3 (empty pack.knots)");
@@ -792,19 +801,24 @@ void test_refvsr_probe_autodetect_and_schedule() {
 
   {
     model::LatentUpscalerSpec s = model::parse_latent_upscaler_spec("latent-upscaler", "upsampler.safetensors:x2");
-    require(s.mode == model::LatentUpscaleMode::upscale_only && s.denoise == 0.f && s.refvsr_steps == 2 &&
-                !s.has_explicit_steps && std::abs(s.scale - 2.0f) < 1e-6f,
+    require(s.mode == model::LatentUpscaleMode::upscale_only && s.denoise == 0.f && s.refvsr_steps() == 2 &&
+                s.refine_steps == 0 && std::abs(s.scale - 2.0f) < 1e-6f,
             "plain :x2 defaults before checkpoint probe");
     models::h3::resolve_latent_upscaler_mode(s, true);
-    require(s.mode == model::LatentUpscaleMode::refvsr && std::abs(s.denoise - 0.5f) < 1e-6f && s.refvsr_steps == 2,
+    require(s.mode == model::LatentUpscaleMode::refvsr && std::abs(s.denoise - 0.5f) < 1e-6f && s.refvsr_steps() == 2,
             "spatial_residual checkpoint auto-promotes :x2 to refvsr with denoise=0.5 steps=2");
 
     model::LatentUpscalerSpec s1 = model::parse_latent_upscaler_spec(
         "latent-upscaler", "upsampler.safetensors:denoise=0.4:steps=1:size=1440x2560");
     models::h3::resolve_latent_upscaler_mode(s1, true);
     require(s1.mode == model::LatentUpscaleMode::refvsr && std::abs(s1.denoise - 0.4f) < 1e-6f &&
-                s1.refvsr_steps == 1 && s1.width == 1440 && s1.height == 2560,
+                s1.refvsr_steps() == 1 && s1.width == 1440 && s1.height == 2560,
             "refvsr respects explicit :denoise/:steps/:size");
+
+    model::LatentUpscalerSpec s_refvsr_bad_steps = model::parse_latent_upscaler_spec(
+        "latent-upscaler", "upsampler.safetensors:denoise=0.4:steps=4");
+    require(!error_of([&] { models::h3::resolve_latent_upscaler_mode(s_refvsr_bad_steps, true); }).empty(),
+            "spatial_residual upsampler rejects :steps > 2 instead of silently running 2 steps");
 
     model::LatentUpscalerSpec s_split =
         model::parse_latent_upscaler_spec("latent-upscaler", "upsampler.safetensors:2+1");
@@ -846,6 +860,8 @@ void test_refvsr_probe_autodetect_and_schedule() {
     const std::string opt_base = "latent-upscaler=" + base_p.string() + ":x2";
     const std::string opt_base_steps = "latent-upscaler=" + base_p.string() + ":x2:steps=1";
     check_ok({opt_sr, opt_canvas}, "auto-detected TaoMate upsampler allows standalone --canvas");
+    check_ok({opt_sr, "audio=forced:0.5s-2.0s"}, "auto-detected TaoMate refvsr allows --audio START-END window");
+    check_err({opt_sr, "remake=on"}, "auto-detected TaoMate refvsr rejects --remake");
     check_err({opt_sr, opt_canvas, "mask=m.png"}, "auto-detected TaoMate upsampler rejects --mask");
     check_err({opt_sr_split, "steps=3"}, "auto-detected TaoMate upsampler rejects :2+1 split");
     check_err({opt_base, opt_canvas}, "non-TaoMate :x2 rejects standalone --canvas without --mask");
@@ -990,6 +1006,506 @@ void test_refvsr_framing_and_ref_sizing() {
   }
 }
 
+void test_partial_audio_lock_matrix() {
+  using LM = model::LatentUpscaleMode;
+  using AM = engine::AudioMode;
+  using AW = engine::AudioWindow;
+  const AW k_win{500, 1500};
+  const AW k_none{};
+
+  require(!engine::is_partial_audio_lock(AM::generate, k_win) && !engine::is_partial_audio_lock(AM::none, k_win) &&
+              !engine::is_partial_audio_lock(AM::forced, k_none) &&
+              !engine::is_partial_audio_lock(AM::locked_latent, k_none),
+          "is_partial_audio_lock false for non-partial modes");
+  require(engine::is_partial_audio_lock(AM::forced, k_win) && engine::is_partial_audio_lock(AM::locked_latent, k_win),
+          "is_partial_audio_lock true for both forced and locked_latent with active window");
+  require(engine::needs_audio_decode(AM::forced, k_win) && engine::needs_audio_decode(AM::locked_latent, k_win) &&
+              !engine::needs_audio_decode(AM::forced, k_none) && !engine::needs_audio_decode(AM::none, k_none),
+          "needs_audio_decode covers partial audio lock across stage1 and stage2");
+
+  const std::array<LM, 4> all_modes = {LM::split, LM::refine, LM::refvsr, LM::upscale_only};
+  struct AudioCase {
+    AM mode;
+    AW win;
+  };
+  const std::array<AudioCase, 4> all_audio = {
+      AudioCase{AM::generate, k_none},
+      AudioCase{AM::forced, k_none},
+      AudioCase{AM::forced, k_win},
+      AudioCase{AM::none, k_none},
+  };
+
+  for (LM lm : all_modes) {
+    for (const AudioCase& ac : all_audio) {
+      for (bool has_lat : {false, true}) {
+        const AM got = models::h3::stage2_audio_mode(lm, ac.mode, has_lat, ac.win);
+        const bool lock_in_s2 = (lm == LM::refine || lm == LM::refvsr) && has_lat &&
+                                (ac.mode == AM::generate || engine::is_partial_audio_lock(ac.mode, ac.win));
+        const AM want = lock_in_s2 ? AM::locked_latent : ac.mode;
+        require(got == want, "stage2_audio_mode mismatch across 4x4x2 matrix");
+      }
+    }
+  }
+
+  constexpr int k_w = 128, k_h = 128, k_frames = 73, k_text = 8;
+  constexpr int k_sr = 32000;
+  std::vector<float> forced_pcm(std::size_t(k_sr) * 4 * 2);
+  for (std::size_t i = 0; i < forced_pcm.size(); ++i) forced_pcm[i] = 0.75f;
+  std::vector<float> guide_pcm(std::size_t(k_sr) * 4 * 2, -0.5f);
+  std::vector<std::uint8_t> guide_rgb(std::size_t(k_frames) * 64 * 64 * 3, 42);
+
+  tela_inputs in_sa{};
+  in_sa.width = k_w, in_sa.height = k_h, in_sa.frames = k_frames, in_sa.seed = 42;
+  in_sa.prompt = "partial audio lock matrix";
+  in_sa.audio = forced_pcm.data(), in_sa.audio_samples = k_sr * 4, in_sa.audio_rate = k_sr, in_sa.audio_channels = 2;
+
+  engine::PackSettings base_pack{};
+  base_pack.knots = {0.75f, 0.35f, 0.f};
+  base_pack.sampler = model::Sampler::lcm;
+  base_pack.audio_mode = AM::forced;
+  base_pack.audio_window = k_win;
+
+  const engine::Geometry g_sa = engine::geometry(in_sa, base_pack);
+  const std::size_t v_floats =
+      std::size_t(model::latent_channels) * g_sa.video_t * (g_sa.height / 16) * (g_sa.width / 16);
+  const std::size_t a_floats = std::size_t(model::audio_in) * model::audio_streams * g_sa.audio_t;
+
+  engine::Encoded enc_sa{};
+  enc_sa.prompt.tags.assign(k_text, 1);
+  enc_sa.prompt.states.resize(std::size_t(k_text) * model::text_dim);
+  enc_sa.canvas.t = g_sa.video_t, enc_sa.canvas.h = g_sa.height / 16, enc_sa.canvas.w = g_sa.width / 16;
+  enc_sa.canvas.latent.assign(v_floats, 0.1f);
+  enc_sa.sound.standalone_refs.push_back(
+      {std::vector<float>(std::size_t(model::audio_in) * model::audio_streams * g_sa.standalone_audios[0].reference_t,
+                          0.2f),
+       g_sa.standalone_audios[0].reference_t});
+  enc_sa.sound.target = {std::vector<float>(a_floats, 0.4f), g_sa.audio_t};
+
+  std::vector<float> s1_audio_state(a_floats);
+  for (std::size_t i = 0; i < a_floats; ++i) s1_audio_state[i] = float(int(i % 19) - 9) * 0.1f;
+  std::vector<std::vector<float>> s1_step_noise(7, std::vector<float>(a_floats, 0.33f));
+  s1_step_noise[6].assign(a_floats, -0.77f);
+
+  for (LM lm : all_modes) {
+    for (const AudioCase& ac : all_audio) {
+      model::Request req = engine::pack(enc_sa, in_sa, base_pack);
+      const std::vector<float> before_audio = req.audio;
+      const std::vector<float> before_sn = req.step_noise_audio[0];
+      std::vector<float> st_copy = s1_audio_state;
+      std::vector<std::vector<float>> sn_copy = s1_step_noise;
+      models::h3::apply_split_audio_carry(lm, ac.mode, 6, st_copy, sn_copy, req, ac.win);
+      const bool should_carry =
+          lm == LM::split && (ac.mode == AM::generate || engine::is_partial_audio_lock(ac.mode, ac.win));
+      if (should_carry) {
+        require(req.audio == s1_audio_state && req.step_noise_audio[0] == s1_step_noise[6],
+                "apply_split_audio_carry carries audio_state and step_noise for split generate and partial lock");
+      } else {
+        require(req.audio == before_audio && req.step_noise_audio[0] == before_sn,
+                "apply_split_audio_carry leaves audio untouched for non-split or non-carried modes");
+      }
+    }
+  }
+
+  {
+    const model::Request split_req = engine::pack(enc_sa, in_sa, base_pack);
+    const int s0 = 20, s1 = 60;
+    require(split_req.mask_audio.size() == a_floats, "split partial-lock mask_audio populated");
+    require(split_req.mask_audio[0] == 1.f && split_req.mask_audio[std::size_t(s0)] == 0.f &&
+                split_req.mask_audio[std::size_t(s1 - 1)] == 0.f && split_req.mask_audio[std::size_t(s1)] == 1.f,
+            "split partial-lock pins [500ms,1500ms) and leaves outside generated regions open");
+    const engine::WindowPlan single = engine::plan_windows(g_sa.video_t, g_sa.audio_t, 0, 0, 0);
+    require(error_of([&] {
+              engine::check_render_compat(g_sa, single, {.audio_mode = AM::forced, .audio_window = k_win});
+            }).empty(),
+            "check_render_compat accepts split partial audio lock");
+  }
+
+  for (LM lm : {LM::refine, LM::refvsr}) {
+    engine::PackSettings s2_pack = base_pack;
+    s2_pack.audio_mode = models::h3::stage2_audio_mode(lm, AM::forced, true, k_win);
+    require(s2_pack.audio_mode == AM::locked_latent, "refine/refvsr partial lock transitions stage2 to locked_latent");
+
+    const engine::Geometry g2 = engine::geometry(in_sa, s2_pack);
+    require(g2.audio_mode == AM::locked_latent && g2.audio_window == k_win && g2.forced_audio().cut > 0,
+            "stage2 geometry preserves audio_window and forced audio cut");
+    const engine::WindowPlan single = engine::plan_windows(g2.video_t, g2.audio_t, 0, 0, 0);
+    require(error_of([&] {
+              engine::check_render_compat(g2, single, {.audio_mode = s2_pack.audio_mode, .audio_window = k_win});
+            }).empty(),
+            "check_render_compat accepts stage2 locked_latent + audio_window with forced source");
+
+    engine::Geometry g_no_src = g2;
+    g_no_src.standalone_audios.clear();
+    require(!error_of([&] {
+               engine::check_render_compat(g_no_src, single, {.audio_mode = AM::locked_latent, .audio_window = k_win});
+             }).empty(),
+            "check_render_compat rejects locked_latent + audio_window without forced audio source");
+
+    engine::Encoded enc_s2 = enc_sa;
+    enc_s2.canvas.audio_t = g2.audio_t;
+    enc_s2.canvas.audio_latent.assign(a_floats, 0.25f);
+    const model::Request s2_req = engine::pack(enc_s2, in_sa, s2_pack);
+    require(s2_req.mask_audio.size() == a_floats &&
+                std::all_of(s2_req.mask_audio.begin(), s2_req.mask_audio.end(), [](float m) { return m == 0.f; }),
+            "refine/refvsr stage2 pins full stage1 denoised audio latent");
+    require(std::abs(s2_req.clean_audio.front() - 0.25f * s2_req.audio_scale) < 1e-5f,
+            "refine/refvsr stage2 seeds clean_audio from stage1 denoised latent");
+
+    const tela_audio_ref src = engine::forced_audio_source(in_sa, g2.audio_mode, g2.is_guide0_prompt_only(), k_win);
+    require(src.pcm == forced_pcm.data() && src.samples == k_sr * 4,
+            "forced_audio_source retains original forced PCM under stage2 locked_latent");
+    std::vector<float> dec_stereo(std::size_t(k_sr) * 3 * 2, -0.25f);
+    engine::splice_audio_window(dec_stereo, k_sr, src, g2.forced_audio().cut, k_win);
+    const std::size_t w0 = std::size_t(k_sr / 2);
+    const std::size_t w1 = std::size_t((k_sr * 3) / 2);
+    require(dec_stereo[2 * (w0 - 1)] == -0.25f && dec_stereo[2 * w0] == 0.75f &&
+                dec_stereo[2 * (w1 - 1)] == 0.75f && dec_stereo[2 * w1] == -0.25f,
+            "decode splices sample-exact [500ms,1500ms) while preserving generated regions outside window");
+  }
+
+  {
+    tela_video g_vid{guide_rgb.data(), k_frames, 64, 64, 24.f, 0.0, guide_pcm.data(), k_sr * 4, k_sr, 2, 0};
+    tela_inputs in_vg{};
+    in_vg.width = k_w, in_vg.height = k_h, in_vg.frames = k_frames, in_vg.seed = 42;
+    in_vg.prompt = "guide with audio + external partial audio lock";
+    in_vg.guides = &g_vid, in_vg.guide_count = 1;
+    in_vg.audio = forced_pcm.data(), in_vg.audio_samples = k_sr * 4, in_vg.audio_rate = k_sr, in_vg.audio_channels = 2;
+
+    const engine::Geometry g_s1 = engine::geometry(in_vg, base_pack);
+    require(g_s1.guides.size() == 1 && g_s1.standalone_audios.empty(),
+            "stage1 single guide + external partial-lock audio attaches external audio to guide");
+
+    engine::PackSettings s2_pack = base_pack;
+    s2_pack.audio_mode = models::h3::stage2_audio_mode(LM::refine, AM::forced, true, k_win);
+    const engine::Geometry g_s2 = engine::geometry(in_vg, s2_pack);
+    require(g_s2.guides.size() == 1 && g_s2.standalone_audios.empty() &&
+                g_s2.guides[0].audio.reference_t == g_s1.guides[0].audio.reference_t,
+            "stage2 locked_latent + audio_window keeps identical guide/standalone audio layout as stage1");
+
+    const tela_audio_ref src = engine::forced_audio_source(in_vg, g_s2.audio_mode, g_s2.is_guide0_prompt_only(), k_win);
+    require(src.pcm == forced_pcm.data(),
+            "forced_audio_source returns external --audio PCM (not guide audio) in stage2 locked_latent");
+
+    engine::Encoded enc_vg{};
+    enc_vg.prompt = enc_sa.prompt;
+    enc_vg.canvas = enc_sa.canvas;
+    enc_vg.canvas.audio_t = g_s2.audio_t;
+    enc_vg.canvas.audio_latent.assign(a_floats, 0.2f);
+    const int gt = engine::latent_frames(g_s2.guides[0].frames);
+    const int gh = g_s2.guides[0].height / 16, gw = g_s2.guides[0].width / 16;
+    enc_vg.guides.push_back(
+        {std::vector<float>(std::size_t(model::latent_channels) * gt * gh * gw, 0.1f), gt, gh, gw, {}, {}});
+    enc_vg.sound.guide_refs.push_back(
+        {std::vector<float>(std::size_t(model::audio_in) * model::audio_streams * g_s2.guides[0].audio.reference_t, 0.2f),
+         g_s2.guides[0].audio.reference_t});
+    const model::Request vg_s2_req = engine::pack(enc_vg, in_vg, s2_pack);
+    require(vg_s2_req.mask_audio.size() == a_floats && vg_s2_req.mask_audio[0] == 0.f,
+            "stage2 pack succeeds with guide+audio and external partial-lock audio");
+  }
+
+  {
+    model::LatentUpscalerSpec spec2x = model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:x2");
+    models::h3::resolve_latent_upscaler_mode(spec2x, true);
+    const auto f_tiny = models::h3::plan_refvsr_framing(6, 10, 8, 0, spec2x);
+    models::h3::CanvasState cv{};
+    cv.active = true;
+    cv.refvsr_framing = f_tiny;
+    cv.audio.assign(std::size_t(k_sr) * 2 * 2, 0.9f);
+    cv.audio_samples = k_sr * 2;
+    cv.audio_rate = k_sr;
+    cv.encode_audio_locked = false;
+
+    engine::Decoded dec{};
+    dec.frame_count = f_tiny.native_frames;
+    dec.width = f_tiny.stage2_width;
+    dec.height = f_tiny.stage2_height;
+    dec.frames.assign(std::size_t(dec.frame_count) * dec.height * dec.width * 3, 55);
+    dec.audio.assign(std::size_t(k_sr) * 2, -0.25f);
+    dec.audio_rate = k_sr;
+    models::h3::composite_canvas(cv, {}, dec);
+    require(dec.audio_rate == k_sr && dec.audio.size() == std::size_t(k_sr / 4) * 2 && dec.audio[0] == -0.25f,
+            "composite_canvas with encode_audio_locked=false trims decoded audio without overwriting from canvas.audio");
+  }
+
+  {
+    require(!models::h3::carry_standalone_canvas_audio(true, true, AM::forced, k_win),
+            "standalone RefVSR + latent canvas with audio + partial audio window must NOT carry stale canvas audio");
+    require(!models::h3::carry_standalone_canvas_audio(true, true, AM::locked_latent, k_win),
+            "standalone RefVSR + locked_latent partial audio window must NOT carry stale canvas audio");
+    require(models::h3::carry_standalone_canvas_audio(true, true, AM::locked_latent, k_none) &&
+                models::h3::carry_standalone_canvas_audio(true, true, AM::generate, k_none) &&
+                models::h3::carry_standalone_canvas_audio(true, true, AM::forced, k_none),
+            "standalone RefVSR without partial audio window carries canvas audio latent");
+    require(!models::h3::carry_standalone_canvas_audio(true, false, AM::generate, k_none) &&
+                !models::h3::carry_standalone_canvas_audio(false, true, AM::generate, k_none),
+            "carry_standalone_canvas_audio requires both skip_stage1_dit and has_canvas_audio");
+
+    const bool carried = models::h3::carry_standalone_canvas_audio(true, true, AM::forced, k_win);
+    const AM s2_mode = models::h3::stage2_audio_mode(LM::refvsr, AM::forced, carried, k_win);
+    require(s2_mode == AM::forced,
+            "standalone RefVSR + latent canvas audio + partial window stays AudioMode::forced for stage2");
+    engine::PackSettings refvsr_pack = base_pack;
+    refvsr_pack.audio_mode = s2_mode;
+    const model::Request refvsr_req = engine::pack(enc_sa, in_sa, refvsr_pack);
+    require(refvsr_req.mask_audio.size() == a_floats && refvsr_req.mask_audio[0] == 1.f &&
+                refvsr_req.mask_audio[20] == 0.f && refvsr_req.mask_audio[60] == 1.f,
+            "standalone RefVSR partial audio window packs open/locked mask on forced soundtrack instead of pinning stale canvas audio");
+  }
+}
+
+void test_unified_refine_modifiers_same_size_and_sampler() {
+  {
+    const auto s =
+        model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:denoise=0.4:steps=6:sampler=euler");
+    require(s.has_checkpoint() && s.active() && !s.same_size, "checkpoint refine flags");
+    require(s.mode == model::LatentUpscaleMode::refine && std::abs(s.denoise - 0.4f) < 1e-6f && s.refine_steps == 6 &&
+                s.stage2_sampler == model::Sampler::euler,
+            "denoise=0.4:steps=6:sampler=euler");
+  }
+  {
+    const auto reordered = model::parse_latent_upscaler_spec(
+        "latent-upscaler", R"(C:\models\up.safetensors:sampler=EULER:steps=4:size=1920x1088:denoise=0.5)");
+    require(reordered.checkpoint.string() == R"(C:\models\up.safetensors)", "Windows drive letter preserved");
+    require(reordered.mode == model::LatentUpscaleMode::refine && std::abs(reordered.denoise - 0.5f) < 1e-6f &&
+                reordered.refine_steps == 4 && reordered.width == 1920 && reordered.height == 1088 &&
+                reordered.stage2_sampler == model::Sampler::euler,
+            "reordered modifiers + Windows drive letter + uppercase sampler");
+  }
+  for (const auto& [name, val] : model::sampler_names) {
+    const std::string spec_str = std::string("none:denoise=0.35:steps=3:sampler=") + std::string(name);
+    const auto s = model::parse_latent_upscaler_spec("latent-upscaler", spec_str);
+    require(s.same_size && !s.has_checkpoint() && s.active() && s.mode == model::LatentUpscaleMode::refine &&
+                s.refine_steps == 3 && s.stage2_sampler == val,
+            std::string("same-size accepts canonical sampler ") + std::string(name));
+  }
+  {
+    const auto s = model::parse_latent_upscaler_spec("latent-upscaler", "none:denoise=0.3");
+    require(s.same_size && !s.has_checkpoint() && s.active() && s.mode == model::LatentUpscaleMode::refine &&
+                s.refine_steps == 0 && !s.stage2_sampler,
+            "none:denoise=0.3 defaults");
+    const auto [w, h] = models::h3::resolve_upscale_target_size(s, 1024, 576);
+    require(w == 1024 && h == 576, "same-size refine preserves source dimensions");
+    model::LatentUpscalerSpec copy = s;
+    models::h3::resolve_latent_upscaler_mode(copy, true);
+    require(copy == s, "resolve_latent_upscaler_mode is a no-op when !has_checkpoint()");
+
+    const auto off = model::parse_latent_upscaler_spec("latent-upscaler", "off:sampler=res_2s:denoise=0.5:steps=2");
+    require(off.same_size && !off.has_checkpoint() && off.active() && off.refine_steps == 2 &&
+                off.stage2_sampler == model::Sampler::res_2s,
+            "off: head with reordered modifiers");
+
+    const std::string_view clear_none[] = {"latent-upscaler=none:denoise=0.3", "latent-upscaler=none"};
+    const auto cleared_none = model::parse(clear_none);
+    require(!cleared_none.latent_upscaler.active() && !cleared_none.latent_upscaler.same_size,
+            "bare latent-upscaler=none clears previous spec");
+    const std::string_view clear_off[] = {"latent-upscaler=none:denoise=0.3", "latent-upscaler=off"};
+    require(!model::parse(clear_off).latent_upscaler.active(), "bare latent-upscaler=off clears previous spec");
+  }
+  {
+    const std::vector<std::string_view> v = {"latent-upscaler=none:denoise=0.3:steps=4:sampler=euler", "steps=8"};
+    const engine::Options common = engine::parse(v);
+    require(error_of([&] { models::h3::family().validate(common); }).empty(),
+            "family().validate accepts same-size refine without any checkpoint file on disk");
+    model::Options mo = model::parse(common);
+    mo.pack.knots = {1.0f, 0.875f, 0.75f, 0.625f, 0.5f, 0.375f, 0.25f, 0.125f, 0.0f};
+    mo.pack.shift_video = 12.f;
+    const model::StepHead head{};
+    const auto plan = models::h3::plan_two_stage_schedule(mo, head);
+    require(plan.active && plan.stage1_knots == mo.pack.knots && plan.stage2_knots.size() == 5 &&
+                std::abs(plan.stage2_knots.front() - 0.3f) < 1e-6f && plan.stage2_knots.back() == 0.f,
+            "same-size refine plans 4 explicit shifted steps");
+    require(models::h3::stage2_audio_mode(model::LatentUpscaleMode::refine, engine::AudioMode::generate, true) ==
+                engine::AudioMode::locked_latent,
+            "same-size refine locks generated audio");
+  }
+  {
+    const model::StepHead head{};
+    const std::string_view base_spec[] = {"latent-upscaler=up.safetensors:2+1"};
+    const std::string_view euler_spec[] = {"latent-upscaler=up.safetensors:2+1:sampler=euler"};
+    const auto plan_base = models::h3::plan_two_stage_schedule(model::parse(base_spec), head);
+    const auto plan_euler = models::h3::plan_two_stage_schedule(model::parse(euler_spec), head);
+    require(plan_base.stage1_knots == plan_euler.stage1_knots &&
+                plan_base.stage2_knots == plan_euler.stage2_knots && plan_base.split_sigma == plan_euler.split_sigma,
+            ":sampler=euler leaves split sigma schedule untouched");
+  }
+  {
+    cli::RenderSpec http_spec;
+    const nlohmann::json ok_body = {{"prompt", "hi"},
+                                    {"latent-upscaler", "none:denoise=0.3:steps=4:sampler=euler"}};
+    require(error_of([&] {
+              cli::parse_spec_json(ok_body, http_spec, cli::SpecPolicy::http_upload, &models::h3::family());
+            }).empty(),
+            "HTTP bare_model_id accepts none:denoise=0.3:steps=4:sampler=euler");
+    cli::RenderSpec bad_http;
+    const nlohmann::json deny_body = {{"prompt", "hi"}, {"stop-preview", "on"}};
+    require(!error_of([&] {
+              cli::parse_spec_json(deny_body, bad_http, cli::SpecPolicy::http_upload, &models::h3::family());
+            }).empty(),
+            "HTTP policy denies stop-preview");
+  }
+
+  for (std::string_view bad : {
+           "",
+           ":denoise=0.3",
+           "  :denoise=0.3",
+           "none",
+           "off",
+           "none:",
+           "none:steps=4",
+           "none:sampler=euler",
+           "none:x2:denoise=0.3",
+           "none:size=1024x1024:denoise=0.3",
+           "none:2+1:denoise=0.3",
+           "none:split=0.5:denoise=0.3",
+           "up.safetensors::denoise=0.3",
+           "up.safetensors:denoise=",
+           "up.safetensors:=0.3",
+           "up.safetensors:unknown=1",
+           "up.safetensors:denoise=0",
+           "up.safetensors:denoise=-0.2",
+           "up.safetensors:denoise=1.5",
+           "up.safetensors:denoise=nan",
+           "up.safetensors:denoise=inf",
+           "up.safetensors:denoise=0.3:denoise=0.4",
+           "up.safetensors:steps=0",
+           "up.safetensors:steps=-1",
+           "up.safetensors:steps=abc",
+           "up.safetensors:steps=4",
+           "up.safetensors:denoise=0.3:steps=0",
+           "up.safetensors:denoise=0.3:steps=-1",
+           "up.safetensors:denoise=0.3:steps=abc",
+           "up.safetensors:denoise=0.3:steps=1001",
+           "up.safetensors:denoise=0.3:steps=4:steps=5",
+           "up.safetensors:2+1:steps=3",
+           "up.safetensors:1001+1",
+           "up.safetensors:sampler=euler",
+           "up.safetensors:x2:sampler=euler",
+           "up.safetensors:2+1:sampler=bogus",
+           "up.safetensors:2+1:sampler=euler:sampler=lcm",
+           "up.safetensors:denoise=0.3:sampler=",
+           R"(C:\models\up.safetensors:denoise=0.3:steps=0)",
+       }) {
+    require(!error_of([&] { (void)model::parse_latent_upscaler_spec("latent-upscaler", bad); }).empty(),
+            std::string("rejected bad latent-upscaler spec: ") + std::string(bad));
+  }
+
+  const std::vector<float> base8{1.0f, 0.875f, 0.75f, 0.625f, 0.5f, 0.375f, 0.25f, 0.125f, 0.0f};
+  auto check_sched = [&](float denoise, float shift, int override_steps, std::size_t want_knots) {
+    const std::vector<float> knots = engine::inpaint::denoise_sigmas(base8, denoise, shift, override_steps);
+    require(knots.size() == want_knots, std::format("override {} -> {} knots", override_steps, want_knots));
+    require(std::abs(knots.front() - denoise) < 1e-6f, "schedule starts at denoise sigma");
+    require(std::abs(knots.back()) < 1e-6f, "schedule ends at zero");
+    for (std::size_t i = 1; i < knots.size(); ++i)
+      require(knots[i] < knots[i - 1], "schedule is strictly decreasing");
+    return knots;
+  };
+  const std::vector<float> reused = check_sched(0.3f, 1.0f, 0, 4);
+  require(reused[1] == 0.25f && reused[2] == 0.125f, "default refine reuses stage-1 knots below denoise");
+  for (int st : {1, 2, 4, 5, 12}) {
+    check_sched(0.3f, 1.0f, st, std::size_t(st) + 1);
+    check_sched(0.3f, 12.0f, st, std::size_t(st) + 1);
+  }
+  const std::vector<float> s_refvsr = model::refvsr_sigma_schedule(0.5f, 2, 12.0f);
+  const std::vector<float> s_den = check_sched(0.5f, 12.0f, 2, 3);
+  for (std::size_t i = 0; i < 3; ++i)
+    require(std::abs(s_den[i] - s_refvsr[i]) < 1e-6f, "denoise_sigmas matches refvsr_sigma_schedule");
+  require(!error_of([&] { (void)engine::inpaint::denoise_sigmas(base8, 0.3f, 1.0f, -1); }).empty(),
+          "negative steps_override rejected");
+  require(!error_of([&] { (void)engine::inpaint::denoise_sigmas(base8, 0.3f, 0.0f, 4); }).empty(),
+          "non-positive shift_video rejected");
+}
+
+void test_weighted_multistage_progress_bands_and_scope_guard() {
+  int idx = -1, cnt = -1;
+  double lo = -1.0, hi = -1.0;
+  require(tela_get_progress_pass(nullptr, &idx, &cnt, &lo, &hi) != 0, "tela_get_progress_pass(nullptr) fails");
+  require(std::string_view(tela_error(nullptr)).find("tela_get_progress_pass") != std::string_view::npos,
+          "tela_get_progress_pass(nullptr) populates tela_error");
+
+  tela_engine stub{};
+  require(tela_get_progress_pass(&stub, &idx, &cnt, &lo, &hi) == 0, "tela_get_progress_pass default ok");
+  require(idx == 0 && cnt == 1 && lo == 0.0 && hi == 1.0, "default pass band is [0, 1]");
+  require(tela_get_progress_pass(&stub, nullptr, nullptr, nullptr, nullptr) == 0, "optional out pointers may be NULL");
+
+  const auto eq_bands = engine::compute_progress_bands(std::array<double, 2>{4.0, 4.0});
+  require(eq_bands.size() == 2 && std::abs(eq_bands[0].end - 0.5) < 1e-9 && std::abs(eq_bands[1].start - 0.5) < 1e-9 &&
+              eq_bands[1].end == 1.0,
+          "symmetric 4+4 split -> 50/50 bands");
+
+  const auto asym_bands = engine::compute_progress_bands(std::array<double, 2>{17.0, 8.0});
+  require(asym_bands.size() == 2 && std::abs(asym_bands[0].end - (17.0 / 25.0)) < 1e-9 &&
+              std::abs(asym_bands[1].start - (17.0 / 25.0)) < 1e-9 && asym_bands[1].end == 1.0,
+          "asymmetric 17+8 split -> 68/32 weighted bands");
+
+  bool caught = false;
+  try {
+    engine::ScopedProgressBand outer(&stub.progress_bands, asym_bands[0]);
+    require(tela_get_progress_pass(&stub, &idx, &cnt, &lo, &hi) == 0, "read pass inside scope");
+    require(idx == 0 && cnt == 2 && std::abs(hi - 0.68) < 1e-9, "active pass matches band 0");
+    {
+      engine::ScopedProgressBand nested(&stub.progress_bands, engine::ProgressBand{1, 2, 0.5, 1.0});
+      require(tela_get_progress_pass(&stub, &idx, &cnt, &lo, &hi) == 0, "read nested pass");
+      require(std::abs(lo - 0.34) < 1e-9 && std::abs(hi - 0.68) < 1e-9, "nested subband composes linearly");
+      throw std::runtime_error("simulated cancellation");
+    }
+  } catch (const std::runtime_error&) {
+    caught = true;
+  }
+  require(caught, "simulated throw propagated");
+  require(tela_get_progress_pass(&stub, &idx, &cnt, &lo, &hi) == 0, "read pass after throw");
+  require(idx == 0 && cnt == 1 && lo == 0.0 && hi == 1.0, "RAII ScopedProgressBand resets pass state after throw");
+
+  model::StepHead plain_head{};
+  {
+    model::Options o;
+    o.pack.sampler = model::Sampler::euler;
+    o.steps = 25;
+    o.latent_upscaler = model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:17+8");
+    const auto plan = models::h3::plan_two_stage_schedule(o, plain_head);
+    const auto bands = models::h3::planned_two_stage_bands(plan, 1);
+    require(plan.stage1_steps == 17 && plan.stage2_steps == 8, "split 17+8 step counts");
+    require(bands.size() == 2 && std::abs(bands[0].end - (17.0 / 25.0)) < 1e-9 &&
+                std::abs(bands[1].start - (17.0 / 25.0)) < 1e-9 && bands[1].end == 1.0,
+            "planned_two_stage_bands(:17+8) weights 17:8");
+  }
+  {
+    model::Options o;
+    o.pack.sampler = model::Sampler::euler;
+    o.pack.knots = model::shifted_schedule(25, 6.0f);
+    o.latent_upscaler = model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:denoise=0.2");
+    const auto plan = models::h3::plan_two_stage_schedule(o, plain_head);
+    const auto bands = models::h3::planned_two_stage_bands(plan, 1);
+    require(plan.stage1_steps == 25 && plan.stage2_steps > 0 && plan.stage2_steps < 25, "refine denoise=0.2 steps");
+    const double expected_split = double(plan.stage1_steps) / double(plan.stage1_steps + plan.stage2_steps);
+    require(bands.size() == 2 && std::abs(bands[0].end - expected_split) < 1e-9 &&
+                std::abs(bands[1].start - expected_split) < 1e-9,
+            "planned_two_stage_bands(:denoise=0.2) weights by actual step counts");
+  }
+  {
+    model::Options o;
+    o.pack.sampler = model::Sampler::euler;
+    o.pack.knots = model::shifted_schedule(6, 12.0f);
+    o.latent_upscaler = model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:x2");
+    const auto plan = models::h3::plan_two_stage_schedule(o, plain_head);
+    const auto bands = models::h3::planned_two_stage_bands(plan, 1);
+    require(bands.size() == 1 && bands[0].start == 0.0 && bands[0].end == 1.0, "upscale_only keeps single [0,1] band");
+  }
+  {
+    model::Options o;
+    o.pack.sampler = model::Sampler::euler;
+    o.pack.knots = model::shifted_schedule(6, 12.0f);
+    o.latent_upscaler = model::parse_latent_upscaler_spec("latent-upscaler", "refvsr.safetensors:steps=2");
+    models::h3::resolve_latent_upscaler_mode(o.latent_upscaler, true, false);
+    auto plan = models::h3::plan_two_stage_schedule(o, plain_head);
+    const auto two_pass = models::h3::planned_two_stage_bands(plan, 1);
+    require(two_pass.size() == 2 && std::abs(two_pass[0].end - 0.75) < 1e-9, "refvsr 6+2 -> 75/25 bands");
+    plan.skip_stage1_dit = true;
+    const auto one_pass = models::h3::planned_two_stage_bands(plan, 1);
+    require(one_pass.size() == 1 && one_pass[0].start == 0.0 && one_pass[0].end == 1.0,
+            "refvsr + skip_stage1_dit keeps single [0,1] band");
+  }
+}
+
 }
 
 int main() {
@@ -1001,5 +1517,8 @@ int main() {
   test_vram_planner_and_c_api_null_guards();
   test_refvsr_probe_autodetect_and_schedule();
   test_refvsr_framing_and_ref_sizing();
+  test_partial_audio_lock_matrix();
+  test_unified_refine_modifiers_same_size_and_sampler();
+  test_weighted_multistage_progress_bands_and_scope_guard();
   return 0;
 }
