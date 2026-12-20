@@ -2267,7 +2267,58 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
 
 #if defined(TELA_HIP)
 // tela-rocm: the fused CUDA kernel is CUTLASS-only. HIP runs the WMMA SwiGLU GEMM into bf16 (act_out when the caller
-// wants it, otherwise the scratch) and quantizes that: bit-exact with the unfused path.
+// wants it, otherwise the scratch), then quantizes it as dual_swiglu_quant_kernel + finalize_swiglu_quant_kernel do:
+// each rotated 256-column group at its own peak, then rescaled by group peak / row peak. The split path rounds once at
+// the row peak instead, so the two differ in their low bits, as on CUDA.
+namespace {
+
+constexpr int k_swiglu_quant_max_groups = 256;
+
+__global__ void __launch_bounds__(warps * 32)
+    quantize_rows_group_then_row(const __nv_bfloat16* __restrict__ act, std::int8_t* __restrict__ codes,
+                                 float* __restrict__ scale, int cols) {
+  __shared__ float scratch[half_warps * smem_group_stride];
+  __shared__ float group_peak[k_swiglu_quant_max_groups];
+  const int row = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32, n_groups = cols / group;
+  const int sub = lane >> 4, t = lane & 15, hw = warp * 2 + sub;
+  const unsigned half_mask = sub == 0 ? 0x0000ffffu : 0xffff0000u;
+  float* sm = scratch + hw * smem_group_stride;
+  const Activations<Input::plain> load{act};
+  for (int g = hw; g < n_groups; g += half_warps) {
+    float v[16];
+    load(row, g * group + 16 * t, cols, v);
+    rotate_group16(v, sm, t, half_mask);
+    float g_peak = 0.f;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) g_peak = fmaxf(g_peak, fabsf(v[j]));
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) g_peak = fmaxf(g_peak, __shfl_xor_sync(half_mask, g_peak, off));
+    if (t == 0) group_peak[g] = g_peak;
+    const float inv_g = 127.f / fmaxf(g_peak, 1e-30f);
+    *reinterpret_cast<uint4*>(codes + std::size_t(row) * cols + g * group + 16 * t) = tela::kernels::pack_s8x16(v, inv_g);
+  }
+  __syncthreads();
+  float r_peak = 0.f;
+  for (int g = 0; g < n_groups; ++g) r_peak = fmaxf(r_peak, group_peak[g]);
+  if (threadIdx.x == 0) scale[row] = fmaxf(r_peak, 1e-30f) / 127.f;
+  if (!(r_peak > 0.f)) return;
+  const float inv_r = 1.f / r_peak;
+  for (int g = hw; g < n_groups; g += half_warps) {
+    const float g_peak = group_peak[g];
+    if (g_peak <= 0.f || g_peak == r_peak) continue;
+    const float ratio = g_peak * inv_r;
+    auto* dst = reinterpret_cast<uint4*>(codes + std::size_t(row) * cols + g * group + 16 * t);
+    const uint4 raw = *dst;
+    const auto* b = reinterpret_cast<const std::int8_t*>(&raw);
+    *dst = make_uint4(pack_s8x4(float(b[0]) * ratio, float(b[1]) * ratio, float(b[2]) * ratio, float(b[3]) * ratio),
+                      pack_s8x4(float(b[4]) * ratio, float(b[5]) * ratio, float(b[6]) * ratio, float(b[7]) * ratio),
+                      pack_s8x4(float(b[8]) * ratio, float(b[9]) * ratio, float(b[10]) * ratio, float(b[11]) * ratio),
+                      pack_s8x4(float(b[12]) * ratio, float(b[13]) * ratio, float(b[14]) * ratio, float(b[15]) * ratio));
+  }
+}
+
+}  // namespace
+
 std::size_t swiglu_quant_scratch_bytes(int rows, int h) {
   if (rows <= 0 || h <= 0) return 0;
   return round_up(std::size_t(rows) * std::size_t(h) * sizeof(__nv_bfloat16), std::size_t(256));
@@ -2275,11 +2326,18 @@ std::size_t swiglu_quant_scratch_bytes(int rows, int h) {
 
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_mem, void* scratch_f32,
                                cudaStream_t stream, __nv_bfloat16* act_out) {
+  if (x.cols != w.cols) throw std::runtime_error("int8 multiply_swiglu_quantize: x.cols != w.cols");
+  if (w.rows % 512 != 0) throw std::invalid_argument("int8 multiply_swiglu_quantize: weight rows must be a multiple of 512");
+  if (w.cols % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu_quantize: weight cols must be a multiple of 16");
   const int m = x.rows, h = w.rows / 2;
-  if (m == 0) return coded_at(fc2_codes_mem, m, h).view();
+  if (h / group > k_swiglu_quant_max_groups) throw std::invalid_argument("int8 multiply_swiglu_quantize: h is above 65536");
+  const CodedBuf out = coded_at(fc2_codes_mem, m, h);
+  if (m == 0) return out.view();
   __nv_bfloat16* act = act_out ? act_out : static_cast<__nv_bfloat16*>(scratch_f32);
   multiply_swiglu(x, w, act, stream);
-  return quantize(Input::plain, act, m, h, fc2_codes_mem, stream);
+  quantize_rows_group_then_row<<<m, warps * 32, 0, stream>>>(act, out.codes, out.scale, h);
+  CUDA_CHECK(cudaGetLastError());
+  return out.view();
 }
 #else
 std::size_t swiglu_quant_scratch_bytes(int rows, int h) {
