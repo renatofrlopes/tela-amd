@@ -46,7 +46,7 @@ struct GemmArgs {
   bool n_serpentine;
 };
 
-#if !defined(TELA_HIP)  // tela-amd: HIP builds launch w4a8_wmma.cuh
+#if !defined(TELA_HIP)  // tela-rocm: HIP builds launch w4a8_wmma.cuh
 template <bool IsDualSwiGLU>
 __device__ __forceinline__ void add_svd_generic(SmemSvd& svd, const __nv_bfloat16* lora_t, const __nv_bfloat16* lora_up,
                                                 int M, int N, int bm, int bn, int rank, float (&acc)[4][8][4]) {
@@ -139,7 +139,7 @@ __global__ void __launch_bounds__(kThreads, 1) gemm_kernel(GemmArgs a) {
 template <EpilogueKind Epilogue, int GroupSize, bool HasBias>
 void dispatch_impl(const Coded& x, const Weight& w, __nv_bfloat16* y, Gate gate, cudaStream_t stream) {
 #if defined(TELA_HIP)
-  // tela-amd: w4a8_wmma.cuh
+  // tela-rocm: w4a8_wmma.cuh
   constexpr wmma::Epi epi = Epilogue == EpilogueKind::DualSwiGLU ? wmma::Epi::swiglu
                             : Epilogue == EpilogueKind::Gate       ? wmma::Epi::gate
                                                                    : wmma::Epi::plain;

@@ -812,7 +812,7 @@ ResidencyStatus Codecs::residency_status() const noexcept {
   return st;
 }
 
-std::size_t Codecs::device_bytes() const {  // tela-amd: for tela_vram_held
+std::size_t Codecs::device_bytes() const {  // tela-rocm: for tela_vram_held
   std::lock_guard<std::mutex> lock(impl_->state_mu);
   return impl_->text ? text_encoder::vram_bytes(*impl_->text) : 0;
 }

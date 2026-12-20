@@ -372,7 +372,7 @@ class Codecs {
   static bool host_fits_codecs(const CodecPaths& paths) noexcept;
   bool has_resident_text() const noexcept;
   ResidencyStatus residency_status() const noexcept;
-  // tela-amd: device bytes
+  // tela-rocm: device bytes
   std::size_t device_bytes() const;
   void check_required(bool need_video_enc, bool need_video_dec, bool need_image_dec, bool need_audio) const;
   bool should_overlap_encode() const;

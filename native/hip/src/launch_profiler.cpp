@@ -1,4 +1,4 @@
-// tela-amd (new file): opt-in per-kernel GPU timer for the HIP build.
+// tela-rocm (new file): opt-in per-kernel GPU timer for the HIP build.
 //
 // The Windows HIP SDK ships no command-line profiler (no rocprof), so this replaces hipLaunchKernel, which
 // every tela <<<>>> launch calls, with a version that brackets the launch with GPU events when

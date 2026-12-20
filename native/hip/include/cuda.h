@@ -1,5 +1,5 @@
 #pragma once
-// tela-amd HIP build shim (new file): CUDA driver-API names used by core/heap.cpp (VMM heap), mapped to
+// tela-rocm HIP build shim (new file): CUDA driver-API names used by core/heap.cpp (VMM heap), mapped to
 // their HIP virtual-memory equivalents. CUdeviceptr stays an integer, as in CUDA.
 #include "tela_hip/runtime.h"
 

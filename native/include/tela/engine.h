@@ -190,7 +190,7 @@ TELA_API int tela_get_audio_latent(const tela_engine* engine, const float** data
 TELA_API int tela_get_preview_frames(const tela_engine* engine, const uint8_t** rgb, int* frame_count,
                                      int* width, int* height, float* fps);
 
-// tela-amd: capability table for the studio page, so it can grey out settings this GPU cannot run.
+// tela-rocm: capability table for the studio page, so it can grey out settings this GPU cannot run.
 typedef struct tela_cap {
   const char* part;    // "dit", "text", "vae-video-dec", "attn-dense", or "attn-sparse"
   const char* value;   // the --quant value for that part
@@ -199,7 +199,7 @@ typedef struct tela_cap {
 } tela_cap;
 // Fills up to `capacity` entries (out may be NULL when capacity is 0); returns the total count.
 TELA_API int tela_caps(const tela_engine* engine, tela_cap* out, int capacity);
-// tela-amd: device bytes this engine holds (weight heaps + arena), not the process or other processes.
+// tela-rocm: device bytes this engine holds (weight heaps + arena), not the process or other processes.
 TELA_API size_t tela_vram_held(const tela_engine* engine);
 
 #ifdef __cplusplus

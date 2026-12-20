@@ -1,4 +1,4 @@
-// tela-amd (new file): free device memory as CUDA reports it, net of every process's VRAM.
+// tela-rocm (new file): free device memory as CUDA reports it, net of every process's VRAM.
 //
 // hipMemGetInfo on Windows counts only this process's allocations. The desktop and other apps can hold
 // gigabytes of the same card, and WDDM places an allocation that does not fit in VRAM in system memory

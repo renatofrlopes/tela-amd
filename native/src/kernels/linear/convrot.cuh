@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cuda_runtime.h>  // tela-amd: hipcc does not pre-include the runtime
+#include <cuda_runtime.h>  // tela-rocm: hipcc does not pre-include the runtime
 
 namespace tela::linear {
 

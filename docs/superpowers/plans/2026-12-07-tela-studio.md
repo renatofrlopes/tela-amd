@@ -32,7 +32,7 @@
 - **GPU panel:** information-only (name, memory, cc). There is no device switching from the page.
 - **Fork discipline:**
   - both the CUDA and HIP builds compile;
-  - upstream files are changed only by addition, marked `tela-amd`;
+  - upstream files are changed only by addition, marked `tela-rocm`;
   - existing routes and their responses are unchanged;
   - `python scripts/perf_lint.py` and `python scripts/style_scan.py . --strict` pass;
   - follow `docs/CODING_STYLE.md`.
@@ -88,7 +88,7 @@
   - `test_caps_reason_when_unsupported`: require that every entry with `supported == 0` has a non-empty `reason`. When `cc < 120` (read from `gpu::Facts`), require that `dit=nvfp4` and `attn-dense=fp4` are unsupported.
   - `test_vram_held_nonzero_after_open`: require `tela_vram_held(e) > 0` and `< total` from `cudaMemGetInfo`.
 - [ ] **Step 2: Run it and confirm it fails to link.** Run `cmake --build build\hip --target test_engine_caps`. Expected: unresolved `tela_caps`.
-- [ ] **Step 3: Implement the two exports.** `tela_caps` iterates a static table of (part, value) pairs. `tela_vram_held` sums the engine's arena and heap reservations plus resident weight bytes, using the counters the engine already keeps for `peak_bytes` and residency. Bump nothing in `tela_abi_version`; these are additive like the other v2 exports. Mark the header lines `tela-amd`.
+- [ ] **Step 3: Implement the two exports.** `tela_caps` iterates a static table of (part, value) pairs. `tela_vram_held` sums the engine's arena and heap reservations plus resident weight bytes, using the counters the engine already keeps for `peak_bytes` and residency. Bump nothing in `tela_abi_version`; these are additive like the other v2 exports. Mark the header lines `tela-rocm`.
 - [ ] **Step 4: Run it and confirm it passes.** Run `ctest --test-dir build\hip -R engine_caps --output-on-failure`. Expected: PASS on the RX 9070.
 - [ ] **Step 5: Commit.** Message: `engine: add tela_caps and tela_vram_held exports`.
 

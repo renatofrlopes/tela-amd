@@ -66,7 +66,7 @@ void walk(int leaves, int level, std::vector<Level>& levels) {
 
 __device__ __forceinline__ float div_full(float a, float b) {
 #if defined(TELA_HIP)
-  return __fdividef(a, b);  // tela-amd: div.full.f32 is the approximate (2 ulp) divide
+  return __fdividef(a, b);  // tela-rocm: div.full.f32 is the approximate (2 ulp) divide
 #else
   float r;
   asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));

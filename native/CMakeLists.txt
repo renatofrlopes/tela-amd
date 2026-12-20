@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 
-# tela-amd: ROCm/HIP backend for AMD RDNA4. Everything HIP-specific lives in native/hip/.
+# tela-rocm: ROCm/HIP backend for AMD RDNA4. Everything HIP-specific lives in native/hip/.
 option(TELA_HIP "Build the ROCm/HIP backend (AMD GPUs) instead of CUDA" OFF)
 if(TELA_HIP)
   include(${CMAKE_CURRENT_SOURCE_DIR}/hip/hip.cmake)
@@ -568,7 +568,7 @@ if(UNIX AND NOT APPLE)
   set_target_properties(tela_w4a4 PROPERTIES BUILD_RPATH "$ORIGIN" INSTALL_RPATH "$ORIGIN")
 endif()
 
-# tela-amd: serve/studio.cpp and studio_*.cpp are tela studio: its /studio/* routes, hub and store.
+# tela-rocm: serve/studio.cpp and studio_*.cpp are tela studio: its /studio/* routes, hub and store.
 add_library(tela_cli_support STATIC
   apps/tela/render_spec.cpp
   apps/tela/serve/jobs.cpp
@@ -596,7 +596,7 @@ if(MSVC)
   target_sources(tela-cli PRIVATE apps/tela/tela.manifest)
 endif()
 
-# tela-amd: the studio page, embedded in tela as byte arrays (generated/studio_assets.h).
+# tela-rocm: the studio page, embedded in tela as byte arrays (generated/studio_assets.h).
 set(_studio_assets ${PROJECT_SOURCE_DIR}/apps/tela/studio/index.html ${PROJECT_SOURCE_DIR}/apps/tela/studio/studio.css
                    ${PROJECT_SOURCE_DIR}/apps/tela/studio/studio.js)
 set(_studio_header ${CMAKE_BINARY_DIR}/generated/studio_assets.h)
@@ -746,7 +746,7 @@ if(TELA_TESTS)
   tela_add_test(cpu serve_auth tests/cpu/serve_auth.cpp tela_cli_support)
   add_dependencies(test_serve_auth tela-cli)
   tela_add_test(cpu engine_switch_cpu tests/cpu/engine_switch_cpu.cpp tela_engine_util)
-  # tela-amd: tela studio's hub, store and routes live in tela_cli_support.
+  # tela-rocm: tela studio's hub, store and routes live in tela_cli_support.
   tela_add_test(cpu studio_hub tests/cpu/studio_hub.cpp tela_cli_support)
   tela_add_test(cpu studio_store tests/cpu/studio_store.cpp tela_cli_support)
   tela_add_test(cpu studio_serve tests/cpu/studio_serve.cpp tela_cli_support)

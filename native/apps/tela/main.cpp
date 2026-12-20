@@ -40,7 +40,7 @@ int main(int argc, char** argv) {
     if (cmd == "render") return tela::cli::render::run(rest);
     if (cmd == "refmod") return tela::cli::refmod::run(rest);
     if (cmd == "serve") return tela::cli::http::run(rest);
-    if (cmd == "studio") return tela::cli::http::run(rest, true);  // tela-amd
+    if (cmd == "studio") return tela::cli::http::run(rest, true);  // tela-rocm
     if (cmd == "doctor") return tela::cli::doctor::run(rest);
     if (cmd == "quantize") return tela::cli::quantize::run(rest);
     tela::cli::usage("the command is `render`, `refmod`, `serve`, `studio`, `doctor`, or `quantize`");

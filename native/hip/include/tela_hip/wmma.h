@@ -1,5 +1,5 @@
 #pragma once
-// tela-amd (new file): RDNA4 (gfx12, wave32) WMMA wrappers for the HIP build.
+// tela-rocm (new file): RDNA4 (gfx12, wave32) WMMA wrappers for the HIP build.
 //
 // v_wmma_i32_16x16x16_iu8 register layout on gfx1201, checked on an RX 9070:
 //   A (16 x 16 int8, row-major): lane l holds row l%16, K bytes [8*(l/16), 8*(l/16)+8)  (2 VGPRs)

@@ -1,4 +1,4 @@
-// tela-amd (new file): HIP build replacement for blas.cpp (cuBLASLt). Same interface (blas.h).
+// tela-rocm (new file): HIP build replacement for blas.cpp (cuBLASLt). Same interface (blas.h).
 //
 // Dense GEMMs go through hipBLASLt; when hipBLASLt has no solution for a problem on this GPU (it ships
 // few kernels for gfx12 outside f16/bf16), they fall back to hipBLAS GemmStridedBatchedEx plus a small

@@ -13,7 +13,7 @@
 
 namespace tela::kernels {
 
-#if defined(__CUDACC__) || defined(__HIPCC__)  // tela-amd: hipcc defines __HIPCC__, not __CUDACC__
+#if defined(__CUDACC__) || defined(__HIPCC__)  // tela-rocm: hipcc defines __HIPCC__, not __CUDACC__
 __host__ __device__ __forceinline__ bool is_aligned8(const void* p) noexcept {
   return (reinterpret_cast<std::uintptr_t>(p) & 7u) == 0u;
 }
@@ -75,7 +75,7 @@ inline int configure_smem(int dyn_bytes) {
     }
     if (dyn_bytes > 0) {
 #if defined(TELA_HIP)
-      // tela-amd: RDNA caps smem at 64 KB; name the kernel instead of failing with "invalid argument".
+      // tela-rocm: RDNA caps smem at 64 KB; name the kernel instead of failing with "invalid argument".
       TELA_CHECK(dyn_bytes <= 65536, std::string(__PRETTY_FUNCTION__) + ": kernel needs " + std::to_string(dyn_bytes) +
                                        " B of dynamic shared memory; RDNA allows 65536 B per workgroup");
 #endif

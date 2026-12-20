@@ -129,7 +129,7 @@ struct Pipeline {
   virtual void free_vram(cudaStream_t stream) = 0;
   virtual void release_vram(cudaStream_t stream) noexcept = 0;
   virtual void set_cancel_flag(const std::atomic<bool>* flag) noexcept { (void)flag; }
-  virtual std::size_t held_bytes() const noexcept { return 0; }  // tela-amd: device bytes held between renders
+  virtual std::size_t held_bytes() const noexcept { return 0; }  // tela-rocm: device bytes held between renders
   virtual std::size_t vram_mapped_bytes() const noexcept { return 0; }
   virtual ResidencyStatus residency_status() const noexcept { return {}; }
   virtual PreviewFramesView preview_frames() const noexcept { return {}; }

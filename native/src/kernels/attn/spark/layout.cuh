@@ -100,7 +100,7 @@ __device__ __forceinline__ void tile_qk(const std::int8_t* k_tile, const uint32_
 }
 
 #if defined(TELA_HIP)
-// tela-amd: cp.async made synchronous.
+// tela-rocm: cp.async made synchronous.
 __device__ __forceinline__ void copy_async16_cached(void* dst, const void* src) {
   *static_cast<uint4*>(dst) = *static_cast<const uint4*>(src);
 }

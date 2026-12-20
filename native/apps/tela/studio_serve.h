@@ -1,6 +1,6 @@
 #pragma once
 
-// tela-amd: what `tela serve --studio` adds to the HTTP server: the loopback fence, the held-bytes snapshot that
+// tela-rocm: what `tela serve --studio` adds to the HTTP server: the loopback fence, the held-bytes snapshot that
 // /studio/state reads, the capability list and the browser launch. The routes live in serve/studio.cpp.
 
 #include "tela/engine.h"

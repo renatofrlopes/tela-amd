@@ -1,4 +1,4 @@
-#include "studio_store.h"  // tela-amd
+#include "studio_store.h"  // tela-rocm
 
 #include "core/os.h"
 #include "core/sha256.h"

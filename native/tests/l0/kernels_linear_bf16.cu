@@ -208,7 +208,7 @@ void check_bit_lock() {
   CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, 0));
   std::printf("  bit lock       cc %d.%d hash %016llx\n", major, minor, static_cast<unsigned long long>(hash));
 #if defined(TELA_HIP)
-  // tela-amd: tela's bit locks are NVIDIA's; HIP differs in the last bits (hardware exp2/rsqrt, FMA contraction).
+  // tela-rocm: tela's bit locks are NVIDIA's; HIP differs in the last bits (hardware exp2/rsqrt, FMA contraction).
   // This is the gfx1201 (RX 9070) lock, written down after every oracle check passed; other AMD GPUs are unlocked.
   constexpr std::uint64_t k_bit_lock_gfx1201 = 0x52d508a58970c59bull;
   if (tela_hip_is_arch("gfx1201"))

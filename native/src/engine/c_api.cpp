@@ -76,12 +76,12 @@ int tela_free_vram(tela_engine* engine) {
   return guarded(engine->error, [&] { tela::engine::detail::free_vram(*engine); });
 }
 
-// tela-amd
+// tela-rocm
 int tela_caps(const tela_engine* engine, tela_cap* out, int capacity) {
   return engine ? tela::engine::detail::caps(*engine, out, capacity) : 0;
 }
 
-// tela-amd
+// tela-rocm
 size_t tela_vram_held(const tela_engine* engine) {
   return engine ? tela::engine::detail::vram_held(*engine) : 0;
 }

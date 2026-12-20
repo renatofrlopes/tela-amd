@@ -4,7 +4,7 @@
 #include "kernels/conv/conv.h"
 
 #if defined(TELA_HIP)
-#include "tela_hip/wmma.h"  // tela-amd: RDNA4 WMMA implicit-GEMM convolution below
+#include "tela_hip/wmma.h"  // tela-rocm: RDNA4 WMMA implicit-GEMM convolution below
 #else
 #include <cutlass/conv/conv3d_problem_size.h>
 #include <cutlass/conv/kernel/default_conv3d_fprop.h>
@@ -33,7 +33,7 @@ struct Epilogue {
 };
 
 #if defined(TELA_HIP)
-// tela-amd: CUTLASS (NVIDIA-only) is replaced on HIP by an RDNA4 WMMA implicit GEMM with the same epilogue,
+// tela-rocm: CUTLASS (NVIDIA-only) is replaced on HIP by an RDNA4 WMMA implicit GEMM with the same epilogue,
 // y[row, col] = fp16(acc * x_scale[item] * w_scale[col] + bias[col] (+ residual)); INT8 sums are exact int32.
 // Layout: rows are output positions (n, z, p, q), columns output channels, K runs over (t, r, s, c) as the prepared
 // weight stores it. Inputs arrive padded, so gathers check only the matrix edges. 8 waves (2 x 4) compute a

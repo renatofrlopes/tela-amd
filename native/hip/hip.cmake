@@ -1,4 +1,4 @@
-# tela-amd (new file): ROCm/HIP build of tela for AMD RDNA4 (gfx1201, RX 9070 series).
+# tela-rocm (new file): ROCm/HIP build of tela for AMD RDNA4 (gfx1201, RX 9070 series).
 #
 # Entered from the top of native/CMakeLists.txt when -DTELA_HIP=ON; the CUDA build below it is skipped.
 # Same targets and sources as the CUDA build, except:

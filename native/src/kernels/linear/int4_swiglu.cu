@@ -281,7 +281,7 @@ constexpr int kThreadsSQ256 = 256;
 constexpr int kRank32 = 32;
 
 #if defined(TELA_HIP)
-// tela-amd: cp.async is synchronous under HIP, so a second A stage buys nothing; one stage keeps the mainloop in
+// tela-rocm: cp.async is synchronous under HIP, so a second A stage buys nothing; one stage keeps the mainloop in
 // RDNA's 64 KB. fa is loaded into registers before the barrier that precedes the next A load.
 constexpr int kStagesA_SQ256 = 1;
 #else

@@ -438,7 +438,7 @@ int Process::finish(int timeout_ms, const std::atomic<bool>* cancel) {
 }
 
 const char* cuda_driver_library_name() noexcept {
-#if defined(TELA_HIP) && defined(_WIN32)  // tela-amd: the HIP runtime stands in for the CUDA driver
+#if defined(TELA_HIP) && defined(_WIN32)  // tela-rocm: the HIP runtime stands in for the CUDA driver
   return "amdhip64_7.dll";
 #elif defined(TELA_HIP)
   return "libamdhip64.so";

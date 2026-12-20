@@ -18,7 +18,7 @@
 #include <cutlass/gemm/threadblock/threadblock_swizzle.h>
 #include <cutlass/epilogue/threadblock/fusion/visitors.hpp>
 #else
-#include "tela_hip/wmma.h"  // tela-amd: RDNA4 INT8 WMMA GEMM below
+#include "tela_hip/wmma.h"  // tela-rocm: RDNA4 INT8 WMMA GEMM below
 #endif
 
 #include <algorithm>
@@ -168,7 +168,7 @@ __global__ void __launch_bounds__(Warps * 32, (Passes <= 2 && Warps <= 8) ? 4 : 
 #pragma unroll
     for (int j = 0; j < 16; ++j) peak = fmaxf(peak, fabsf(v[p][j]));
     // Prevents ptxas hoisting pass p+1 loads across rotate_group16 (0 spills on sm_120).
-    if constexpr (Passes > 1) TELA_SCHED_BARRIER1(peak);  // tela-amd: "+v" under HIP
+    if constexpr (Passes > 1) TELA_SCHED_BARRIER1(peak);  // tela-rocm: "+v" under HIP
   }
 #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) peak = fmaxf(peak, __shfl_xor_sync(all_lanes, peak, offset));
@@ -1008,7 +1008,7 @@ void launch_quantize_norm(int n_groups, const NormArgs& a, bool has_residual, __
 }
 
 #if defined(TELA_HIP)
-// tela-amd: CUTLASS (NVIDIA-only) is replaced on HIP by an RDNA4 INT8 WMMA GEMM with the same three epilogues,
+// tela-rocm: CUTLASS (NVIDIA-only) is replaced on HIP by an RDNA4 INT8 WMMA GEMM with the same three epilogues,
 // rounded per element exactly as below; int32 sums are exact, so the layout of the tiles never changes a bit.
 //   plain : y[r,c]  = bf16(acc * xs[r] * ws[c] + bias[c])
 //   gate  : h[r,c]  = bf16(bf16(acc * xs[r] * ws[c] + bias[c]) * gate(r,c) + h[r,c])
@@ -2169,7 +2169,7 @@ void multiply_swiglu(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStre
 #endif  // TELA_HIP
 
 #if defined(TELA_HIP)
-// tela-amd: the fused CUDA kernel is CUTLASS-only. HIP runs the WMMA SwiGLU GEMM into bf16 (act_out when the caller
+// tela-rocm: the fused CUDA kernel is CUTLASS-only. HIP runs the WMMA SwiGLU GEMM into bf16 (act_out when the caller
 // wants it, otherwise the scratch) and quantizes that: bit-exact with the unfused path.
 std::size_t swiglu_quant_scratch_bytes(int rows, int h) {
   if (rows <= 0 || h <= 0) return 0;

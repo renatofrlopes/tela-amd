@@ -47,7 +47,7 @@ Success: a render that today needs a hand-written `tela render ...` line can be 
 
 - **Fork discipline:**
   - Works in both the CUDA and HIP builds.
-  - Upstream files touched are guarded or marked `tela-amd` where the change is HIP-specific. Studio itself is platform-neutral.
+  - Upstream files touched are guarded or marked `tela-rocm` where the change is HIP-specific. Studio itself is platform-neutral.
   - Must pass `python scripts/perf_lint.py` and `python scripts/style_scan.py . --strict`.
   - Code follows `docs/CODING_STYLE.md`.
 - **Server model:** `apps/h3/serve.cpp` runs a thread per connection (capped by `k_max_workers`). Each request returns a whole `HttpResponse`; there is no streaming response today. Multipart upload parsing and base64 already exist in `serve.h`.
@@ -146,7 +146,7 @@ The dark monospace look matches the CLI HUD (see the mockup `layout.html`).
   - a studio render path;
   - a progress callback that carries the full `tela_progress_event`;
   - the `/studio/*` routes.
-  - Existing routes and their behaviour stay as they are. Changes are marked `tela-amd`.
+  - Existing routes and their behaviour stay as they are. Changes are marked `tela-rocm`.
 
 ## Left to the builder
 

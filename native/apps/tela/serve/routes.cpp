@@ -1,5 +1,5 @@
 #include "serve/internal.h"
-#include "studio_serve.h"  // tela-amd
+#include "studio_serve.h"  // tela-rocm
 
 #include "core/fetch.h"
 #include "core/perf.h"
@@ -1140,7 +1140,7 @@ void send_not_found_or_405(const serve_detail::ServerCore& s, httplib::Response&
   send_json(res, 404, openai_error(404, "no route for " + std::string(method) + " " + std::string(p)));
 }
 
-bool is_studio_path(std::string_view p) noexcept { return p == "/studio" || p.starts_with("/studio/"); }  // tela-amd
+bool is_studio_path(std::string_view p) noexcept { return p == "/studio" || p.starts_with("/studio/"); }  // tela-rocm
 void handle_get_route(serve_detail::ServerCore& s, const httplib::Request& req, httplib::Response& res) {
   const std::string& p = req.path;
   if (p == "/livez") { send_json(res, 200, {{"status", "ok"}, {"alive", true}}); return; }
@@ -1243,7 +1243,7 @@ void handle_delete_route(serve_detail::ServerCore& s, const httplib::Request& re
 }
 
 void serve_detail::ServerCore::register_routes() {
-  if (backend.hub) {  // tela-amd: the payload cap admits a studio upload, so the other bodies keep --max-body-mb here
+  if (backend.hub) {  // tela-rocm: the payload cap admits a studio upload, so the other bodies keep --max-body-mb here
     http.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
       std::uint64_t n = 0;
       if (req.path == "/studio/upload" || !read_integer(std::string_view(req.get_header_value("Content-Length")), n) ||
@@ -1270,19 +1270,19 @@ void serve_detail::ServerCore::register_routes() {
   });
   http.Get(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) {
     dispatch_guarded(*this, req, res, [&] {
-      if (is_studio_path(req.path)) { handle_studio(req, res); return; }  // tela-amd
+      if (is_studio_path(req.path)) { handle_studio(req, res); return; }  // tela-rocm
       handle_get_route(*this, req, res);
     });
   });
   http.Post(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) {
     dispatch_guarded(*this, req, res, [&] {
-      if (is_studio_path(req.path)) { handle_studio(req, res); return; }  // tela-amd
+      if (is_studio_path(req.path)) { handle_studio(req, res); return; }  // tela-rocm
       handle_post_route(*this, req, res);
     });
   });
   http.Delete(R"(.*)", [this](const httplib::Request& req, httplib::Response& res) {
     dispatch_guarded(*this, req, res, [&] {
-      if (is_studio_path(req.path)) { handle_studio(req, res); return; }  // tela-amd
+      if (is_studio_path(req.path)) { handle_studio(req, res); return; }  // tela-rocm
       handle_delete_route(*this, req, res);
     });
   });

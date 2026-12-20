@@ -1,7 +1,7 @@
 #include "serve/internal.h"
-#include "studio_hub.h"    // tela-amd
-#include "studio_serve.h"  // tela-amd
-#include "studio_store.h"  // tela-amd
+#include "studio_hub.h"    // tela-rocm
+#include "studio_serve.h"  // tela-rocm
+#include "studio_store.h"  // tela-rocm
 
 #include "core/check.h"
 #include "core/fetch.h"
@@ -101,22 +101,22 @@ struct ServerState {
   std::vector<parse::ModelRoot> model_roots;
   std::vector<std::string> last_options;
   std::mutex render_mu;
-  std::shared_ptr<studio::Hub> hub;  // tela-amd: null unless tela studio is enabled
-  HeldSnapshot held;                 // tela-amd: refreshed under render_mu
+  std::shared_ptr<studio::Hub> hub;  // tela-rocm: null unless tela studio is enabled
+  HeldSnapshot held;                 // tela-rocm: refreshed under render_mu
 };
 
-constexpr auto k_held_period = std::chrono::milliseconds(250);  // tela-amd: the page polls at about this rate
+constexpr auto k_held_period = std::chrono::milliseconds(250);  // tela-rocm: the page polls at about this rate
 
 struct RelayCtx {
   const ProgressFn* on_progress = nullptr;
   int last_pct = 0;
-  studio::Hub* hub = nullptr;      // tela-amd: set while a studio page watches
-  HeldSnapshot* held = nullptr;    // tela-amd: set with hub, so the engine figure follows the render
+  studio::Hub* hub = nullptr;      // tela-rocm: set while a studio page watches
+  HeldSnapshot* held = nullptr;    // tela-rocm: set with hub, so the engine figure follows the render
   const tela_engine* engine = nullptr;
   Clock::time_point next_held{};
 };
 
-void observe_studio(RelayCtx& ctx, const tela_progress_event& ev) {  // tela-amd: the render thread holds render_mu
+void observe_studio(RelayCtx& ctx, const tela_progress_event& ev) {  // tela-rocm: the render thread holds render_mu
   if (!ctx.hub || !ctx.hub->watching()) return;
   ctx.hub->observe(ev);  // the hub has its own lock, so no race with /studio/state
   const auto now = Clock::now();
@@ -126,7 +126,7 @@ void observe_studio(RelayCtx& ctx, const tela_progress_event& ev) {  // tela-amd
   ctx.hub->sample(ctx.held->bytes());
 }
 
-struct HeldRefresh {  // tela-amd: refreshes the snapshot on success and failure; declare after the render_mu lock
+struct HeldRefresh {  // tela-rocm: refreshes the snapshot on success and failure; declare after the render_mu lock
   ServerState& st;
   explicit HeldRefresh(ServerState& s) : st(s) {}
   ~HeldRefresh() { if (st.hub) st.held.refresh(st.engine); }  // only /studio/state reads it
@@ -134,7 +134,7 @@ struct HeldRefresh {  // tela-amd: refreshes the snapshot on success and failure
   HeldRefresh& operator=(const HeldRefresh&) = delete;
 };
 
-struct ReloadGuard {  // tela-amd: the studio page shows "reloading weights" while tela_set runs
+struct ReloadGuard {  // tela-rocm: the studio page shows "reloading weights" while tela_set runs
   studio::Hub* hub = nullptr;
   explicit ReloadGuard(studio::Hub* h) : hub(h) { if (hub) hub->reloading(true); }
   ~ReloadGuard() { if (hub) hub->reloading(false); }
@@ -145,7 +145,7 @@ struct ReloadGuard {  // tela-amd: the studio page shows "reloading weights" whi
 void relay_progress(void* raw, const tela_progress_event* ev) {
   auto* ctx = static_cast<RelayCtx*>(raw);
   if (!ctx || !ev) return;
-  observe_studio(*ctx, *ev);  // tela-amd
+  observe_studio(*ctx, *ev);  // tela-rocm
   if (!ctx->on_progress || !*ctx->on_progress) return;
   int pct = ctx->last_pct;
   switch (ev->stage) {
@@ -205,13 +205,13 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
   OwnedOutput owned;
   double fps = double(k_default_video_fps);
   {
-    const studio::Turn turn(st.render_mu, st.hub.get(), job.is_studio);  // tela-amd: render_mu, and whose turn
+    const studio::Turn turn(st.render_mu, st.hub.get(), job.is_studio);  // tela-rocm: render_mu, and whose turn
     if (!st.engine) throw std::runtime_error("engine is not loaded");
-    const HeldRefresh after_render{st};  // tela-amd
-    studio::Hub* watcher = st.hub && st.hub->watching() ? st.hub.get() : nullptr;  // tela-amd
+    const HeldRefresh after_render{st};  // tela-rocm
+    studio::Hub* watcher = st.hub && st.hub->watching() ? st.hub.get() : nullptr;  // tela-rocm
     if (eff != st.last_options) {
-      const HeldRefresh after_set{st};    // tela-amd
-      const ReloadGuard reload(watcher);  // tela-amd
+      const HeldRefresh after_set{st};    // tela-rocm
+      const ReloadGuard reload(watcher);  // tela-rocm
       std::vector<std::string> reset_opts{"reset=on"};
       reset_opts.insert(reset_opts.end(), eff.begin(), eff.end());
       std::vector<const char*> ptrs;
@@ -224,12 +224,12 @@ RenderResult execute_render(ServerState& st, const RenderSpec& job, const Progre
                                             job.width, job.height, job.frames, job.seed ? job.seed : random_seed(),
                                             job.prompt_neg, job.cfg);
     RelayCtx rctx{on_progress ? &on_progress : nullptr, 0, watcher, watcher ? &st.held : nullptr, st.engine, {}};
-    if (on_progress || watcher) tela_set_progress(st.engine, &relay_progress, &rctx);  // tela-amd: or a watching page
+    if (on_progress || watcher) tela_set_progress(st.engine, &relay_progress, &rctx);  // tela-rocm: or a watching page
     struct Detach { tela_engine* eng; ~Detach() { tela_set_progress(eng, nullptr, nullptr); } } detach{st.engine};
 
     tela_outputs out{};
     if (tela_render(st.engine, &inputs, &out)) throw std::runtime_error(tela_error(st.engine));
-    if (st.hub) st.hub->peak(out.peak_bytes);  // tela-amd
+    if (st.hub) st.hub->peak(out.peak_bytes);  // tela-rocm
     tela_output_spec ospec{};
     tela_get_output_spec(st.engine, &ospec);
     if (ospec.fps > 0.f) fps = double(ospec.fps);
@@ -265,7 +265,7 @@ serve_detail::ServerCore::ServerCore(RenderBackend b, std::string h, int p, int 
 
   http.new_task_queue = [w = max_workers] { return new httplib::ThreadPool(static_cast<std::size_t>(w)); };
   const std::size_t max_body = std::max<std::size_t>(1, backend.max_body_mb) << 20;
-  // tela-amd: 2 GiB uploads
+  // tela-rocm: 2 GiB uploads
   http.set_payload_max_length(backend.hub ? std::max<std::size_t>(max_body, std::size_t(k_studio_max_upload)) : max_body);
   http.set_read_timeout(30, 0);
   http.set_write_timeout(300, 0);
@@ -309,7 +309,7 @@ void serve_detail::ServerCore::stop() noexcept {
   http.stop();
   if (listen_thread.joinable() && listen_thread.get_id() != std::this_thread::get_id()) listen_thread.join();
   stop_worker();
-  stop_studio();  // tela-amd
+  stop_studio();  // tela-rocm
   if (owns_work_dir) { std::error_code ec; fs::remove_all(work_dir, ec); }
 }
 
@@ -413,14 +413,14 @@ int serve(const ServeConfig& cfg) {
   backend.free_vram = [&] {
     std::lock_guard<std::mutex> lock(st.render_mu);
     if (!st.engine) throw std::runtime_error("engine is not loaded");
-    const HeldRefresh after_free{st};  // tela-amd
+    const HeldRefresh after_free{st};  // tela-rocm
     if (tela_free_vram(st.engine)) throw std::runtime_error(tela_error(st.engine));
     return query_vram_mb(st.device);
   };
   backend.cancel = [&] { if (tela_engine* eng = st.live_engine.load(std::memory_order_acquire)) tela_cancel(eng); };
   backend.render = [&](const RenderSpec& job, const ProgressFn& on_progress) { return execute_render(st, job, on_progress); };
-  nlohmann::json studio_caps_json = nlohmann::json::object();  // tela-amd: set once by the loader, under meta_mu
-  if (cfg.studio) {  // tela-amd: tela studio
+  nlohmann::json studio_caps_json = nlohmann::json::object();  // tela-rocm: set once by the loader, under meta_mu
+  if (cfg.studio) {  // tela-rocm: tela studio
     st.hub = std::make_shared<studio::Hub>();
     backend.hub = st.hub;
     backend.store = std::make_shared<studio::Store>(output_name::default_dir());
@@ -456,7 +456,7 @@ int serve(const ServeConfig& cfg) {
         st.policy.startup_family = init_spec.family ? init_spec.family : "";
         st.policy.startup_checkpoint = parse::utf8_from_path(engine::resolved_checkpoint(st.engine));
         st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
-        if (st.hub) st.held.refresh(st.engine);  // tela-amd
+        if (st.hub) st.held.refresh(st.engine);  // tela-rocm
       }
       const std::string loaded_name =
           !st.policy.startup_checkpoint.empty()
@@ -472,9 +472,9 @@ int serve(const ServeConfig& cfg) {
         st.policy.startup_is_upscaler = sp.is_upscaler;
         st.last_options = build_effective_options(st.policy, st.policy.startup_checkpoint, st.policy.startup_family, {});
       }
-      nlohmann::json caps = cfg.studio ? gpu_caps(eng, gpu_name, st.device, query_vram_mb(st.device).second)  // tela-amd
+      nlohmann::json caps = cfg.studio ? gpu_caps(eng, gpu_name, st.device, query_vram_mb(st.device).second)  // tela-rocm
                                        : nlohmann::json::object();
-      if (cfg.studio) caps["active_checkpoint"] = loaded_name;  // tela-amd: the page preselects it
+      if (cfg.studio) caps["active_checkpoint"] = loaded_name;  // tela-rocm: the page preselects it
       { std::lock_guard<std::mutex> lk(meta_mu); active_model = loaded_name; startup_spec = sp; studio_caps_json = std::move(caps); }
       if (!loaded_name.empty()) server.set_default_model(loaded_name);
       server.set_ready(true);
@@ -486,7 +486,7 @@ int serve(const ServeConfig& cfg) {
                                  since_ms(start_tp) / 1000.0));
       }
       std::fflush(stderr);
-      if (cfg.open_browser) open_browser(server.host(), server.port());  // tela-amd: the engine is loaded
+      if (cfg.open_browser) open_browser(server.host(), server.port());  // tela-rocm: the engine is loaded
     } catch (...) {
       load_error = std::current_exception();
       g_stop.store(true, std::memory_order_release);
@@ -505,9 +505,9 @@ int serve(const ServeConfig& cfg) {
   return 0;
 }
 
-ServeConfig parse_serve_args(const std::vector<std::string>& args, bool is_studio_cmd) {  // tela-amd: is_studio_cmd for `tela studio`
+ServeConfig parse_serve_args(const std::vector<std::string>& args, bool is_studio_cmd) {  // tela-rocm: is_studio_cmd for `tela studio`
   ServeConfig cfg;
-  bool has_studio = is_studio_cmd;  // tela-amd
+  bool has_studio = is_studio_cmd;  // tela-rocm
   cfg.cors_origin = os::env_var("TELA_CORS_ORIGIN");
   if (const std::string wd = os::env_var("TELA_WORK_DIR"); !wd.empty()) cfg.work_dir = wd;
   if (const std::string ls = os::env_var("TELA_LISTEN"); !ls.empty()) std::tie(cfg.host, cfg.port) = parse_listen_addr(ls);
@@ -535,19 +535,19 @@ ServeConfig parse_serve_args(const std::vector<std::string>& args, bool is_studi
     else if (key == "log-format") { cfg.log_format = ascii_lower(cur.need(key, eq)); if (cfg.log_format != "text" && cfg.log_format != "json") usage("--log-format must be text or json"); }
     else if (key == "allow-local-paths") cfg.allow_local_paths = eq ? parse::toggle(key, *eq) : true;
     else if (key == "allow-legacy-render") cfg.allow_legacy_render = eq ? parse::toggle(key, *eq) : true;
-    else if (key == "studio") has_studio = eq ? parse::toggle(key, *eq) : true;  // tela-amd
+    else if (key == "studio") has_studio = eq ? parse::toggle(key, *eq) : true;  // tela-rocm
     else if (key == "offline") fetch::set_offline(eq ? parse::toggle(key, *eq) : true);
     else if (!parse_video_encode_flag(key, eq, cur, cfg.video_encode, video_flags)) push_engine_opt(cfg.engine_options, key, cur.opt(eq));
   }
   cfg.api_key = auth::resolve_key(has_api_key, raw_api_key, has_api_key_file, api_key_file, os::env_var("TELA_API_KEY"));
   resolve_video_encode(cfg.video_encode, video_flags);
-  if (has_studio) enable_studio(cfg, is_studio_cmd);  // tela-amd: after the loop, so --listen order does not matter
+  if (has_studio) enable_studio(cfg, is_studio_cmd);  // tela-rocm: after the loop, so --listen order does not matter
   return cfg;
 }
 
 namespace http {
 
-int run(const std::vector<std::string>& args, bool is_studio_cmd) {  // tela-amd: is_studio_cmd for `tela studio`
+int run(const std::vector<std::string>& args, bool is_studio_cmd) {  // tela-rocm: is_studio_cmd for `tela studio`
   if (!args.empty() && (args[0] == "--help" || args[0] == "-h")) {
     std::printf("sfumato tela %s (abi v%u)\n%s\n", TELA_VERSION, tela_abi_version(), usage_text().c_str());
     return 0;

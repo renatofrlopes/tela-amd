@@ -63,8 +63,8 @@ tela_engine* open(const char* const* options, int count, tela_progress_fn fn, vo
 void set(tela_engine& e, const char* const* options, int count);
 void render(tela_engine& e, const tela_inputs& in, tela_outputs& out);
 void free_vram(tela_engine& e);
-int caps(const tela_engine& e, tela_cap* out, int capacity);  // tela-amd
-std::size_t vram_held(const tela_engine& e);                 // tela-amd
+int caps(const tela_engine& e, tela_cap* out, int capacity);  // tela-rocm
+std::size_t vram_held(const tela_engine& e);                 // tela-rocm
 void quantize_checkpoint(const char* const* options, int count, const char* out_path, tela_progress_fn fn, void* ctx);
 
 }

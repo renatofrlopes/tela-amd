@@ -6,7 +6,7 @@
 
 #include <cstddef>
 
-#if defined(__CUDACC__) || defined(__HIP__)  // tela-amd: also HIP
+#if defined(__CUDACC__) || defined(__HIP__)  // tela-rocm: also HIP
 #define H3_AUDIO_HD __host__ __device__
 #else
 #define H3_AUDIO_HD

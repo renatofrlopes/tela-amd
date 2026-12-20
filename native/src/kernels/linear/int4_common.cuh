@@ -263,7 +263,7 @@ __device__ __forceinline__ std::uint32_t pack_s8x4_sat127(float a, float b, floa
 }
 
 __device__ __forceinline__ float rcp_approx(float x) {
-#if defined(TELA_HIP)  // tela-amd: v_rcp_f32
+#if defined(TELA_HIP)  // tela-rocm: v_rcp_f32
   return __builtin_amdgcn_rcpf(x);
 #else
   float r;
@@ -324,7 +324,7 @@ __device__ __forceinline__ void load_inv_smooth(const __nv_bfloat16* __restrict_
 }
 
 #if defined(TELA_HIP)
-// tela-amd: NVIDIA warp-PTX wrappers implemented with exact fragment semantics (tela_hip/ptx_emu.h).
+// tela-rocm: NVIDIA warp-PTX wrappers implemented with exact fragment semantics (tela_hip/ptx_emu.h).
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, bool pred) {
   tela_hip::emu::cp16(static_cast<std::uint32_t>(__cvta_generic_to_shared(smem_ptr)), gmem_ptr, pred ? 16 : 0);
 }
@@ -385,7 +385,7 @@ __device__ __forceinline__ void mma_s8_m16n8k32_acc(std::int32_t& d0, std::int32
                                                     std::uint32_t b1) {
   emu_mma_s32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, false, tela_hip::emu::DotI8<true>{});
 }
-// tela-amd: BF16 operands stage as BF16, as on sm_80+ (the FP16 staging below exists for sm_75's MMA only).
+// tela-rocm: BF16 operands stage as BF16, as on sm_80+ (the FP16 staging below exists for sm_75's MMA only).
 template <l2::Evict Ev>
 __device__ __forceinline__ void stage_bf16_for_mma(void* smem_dst, const void* gmem_src, std::uint64_t pol) {
   l2::cp_async16<Ev>(smem_dst, gmem_src, pol);
@@ -687,7 +687,7 @@ __device__ __forceinline__ void epilogue_lora_down_r32(const __nv_bfloat16* sX0,
       }
       std::uint32_t b00, b10, b01, b11;
 #if defined(TELA_HIP)
-      // tela-amd: sLh is the lora_down tile in global memory (row stride l_ld); read the ldmatrix_x4 fragments
+      // tela-rocm: sLh is the lora_down tile in global memory (row stride l_ld); read the ldmatrix_x4 fragments
       // directly: matrix j covers rows +8*(j>>1), cols +8*(j&1); each lane takes row gid, cols 2*t4..2*t4+1.
       {
         const __nv_bfloat16* l0 = sLh + std::size_t(lwn * 16 + gid) * l_ld + ks * 16 + t4 * 2;
@@ -775,7 +775,7 @@ __device__ __forceinline__ void store_swiglu_smem(const float (&acc)[4][8][4], _
 }
 
 #if defined(TELA_HIP)
-// tela-amd: the first 128-column SwiGLU half stays in registers during the second mainloop, because staging it in
+// tela-rocm: the first 128-column SwiGLU half stays in registers during the second mainloop, because staging it in
 // smem would exceed RDNA's 64 KB per workgroup. Rounds exactly as store_swiglu_smem.
 __device__ __forceinline__ void pack_swiglu(const float (&acc)[4][8][4], std::uint32_t (&out)[4][4][2]) {
 #pragma unroll
@@ -867,7 +867,7 @@ __device__ __noinline__ void quantize_and_lora_down_256(std::uint8_t* smem_raw, 
   auto* sX0 = reinterpret_cast<__nv_bfloat16*>(smem_raw + main_smem_bytes);
   auto* sX1 = reinterpret_cast<__nv_bfloat16*>(smem_raw);
 #if defined(TELA_HIP)
-  // tela-amd: the SwiGLU halves fill all 64 KB of smem, so the epilogue reads lora_down from global memory
+  // tela-rocm: the SwiGLU halves fill all 64 KB of smem, so the epilogue reads lora_down from global memory
   // and stores the row scales directly.
   const __nv_bfloat16* sL0 = fc2_lora_down + bn_grp;
   const __nv_bfloat16* sL1 = fc2_lora_down + bn_grp + 128;
@@ -998,7 +998,7 @@ __device__ __forceinline__ void cp_async_l2(void* smem_ptr, const void* gmem_ptr
 }
 
 __device__ __forceinline__ void stage_bf16_pred_for_mma(void* smem_dst, const void* gmem_src, bool pred) {
-#if defined(TELA_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)  // tela-amd: HIP's emulated MMA takes bf16
+#if defined(TELA_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800)  // tela-rocm: HIP's emulated MMA takes bf16
   cp_async_l2(smem_dst, gmem_src, pred);
 #else
   *static_cast<uint4*>(smem_dst) =
@@ -1053,7 +1053,7 @@ __device__ __forceinline__ constexpr int b_ni2_delta(int ni2) {
   else return ni2 * 1024;
 }
 
-#if !defined(TELA_HIP)  // tela-amd: HIP builds run the W4A8 kernels of w4a8_wmma.cuh
+#if !defined(TELA_HIP)  // tela-rocm: HIP builds run the W4A8 kernels of w4a8_wmma.cuh
 template <bool IsDualSwiGLU, int GroupSize, int StagesA = 3>
 __device__ __forceinline__ void run_mainloop(SmemMainT<StagesA>& sm, const std::int8_t* q_x, const __half* s_x,
                                              const std::uint8_t* q_w, const __half* w_scale, int M, int N, int K,

@@ -59,7 +59,7 @@ struct RenderSpec {
   engine::VideoEncodeOptions video_encode{};
   VideoEncodeFlags video_flags{};
   int output_compression = -1;
-  bool is_studio = false;  // tela-amd: a studio page render, so the render lock can report whose turn it is
+  bool is_studio = false;  // tela-rocm: a studio page render, so the render lock can report whose turn it is
 };
 
 struct SizeSpec { bool is_wh = false; double mp = 0.0; std::string mp_text; int w = 0, h = 0; };

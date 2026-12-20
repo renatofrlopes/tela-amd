@@ -1,5 +1,5 @@
 @echo off
-rem tela-amd (new file): configure + build the HIP backend on Windows.
+rem tela-rocm (new file): configure + build the HIP backend on Windows.
 rem Usage: native\hip\build.cmd [extra cmake -D options]
 rem Needs: AMD HIP SDK (sets HIP_PATH), Visual Studio 2022 Build Tools (C++), CMake 3.28+.
 setlocal EnableDelayedExpansion

@@ -155,7 +155,7 @@ void test_to_spec_options(const fs::path& root) {
   (void)engine::parse(v2);
 }
 
-void test_to_spec_policy(const fs::path& root) {  // tela-amd: the page's own settings, nothing the agent path refuses
+void test_to_spec_policy(const fs::path& root) {  // tela-rocm: the page's own settings, nothing the agent path refuses
   Store store(root / "policy");
   const auto error = [&](const json& s) { return check::error_of([&] { (void)to_spec(s, store, "o.mp4"); }); };
   for (const char* key : {"device", "reset", "models", "Device", "first-frame", "first_frame", "image-vae", "lora",

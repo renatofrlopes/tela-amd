@@ -9,7 +9,7 @@ namespace {
 using namespace detail;
 
 constexpr int kRank32 = 32;
-#if !defined(TELA_HIP)  // tela-amd: HIP builds launch w4a8_wmma.cuh
+#if !defined(TELA_HIP)  // tela-rocm: HIP builds launch w4a8_wmma.cuh
 constexpr std::size_t kSwiGLUBaseSmem = sizeof(SmemMain) + kBM * 128 * sizeof(__nv_bfloat16) + kBM * sizeof(__half);
 constexpr std::size_t kSwiGLUSmem = kSwiGLUBaseSmem + 128;
 static_assert(sizeof(SmemMain) == 67840 && sizeof(SwiGLUBranch) * kMaxSwiGLUBranches <= 128 &&
@@ -78,7 +78,7 @@ Coded multiply_swiglu_quantize(const Coded& x, const Weight& fc1, const Weight& 
   if (rows > 0) {
     const int grid = ((rows + kBM - 1) / kBM) * plan.g_tiles;
 #if defined(TELA_HIP)
-    // tela-amd: w4a8_wmma.cuh
+    // tela-rocm: w4a8_wmma.cuh
     const auto& p = plan.args;
     wmma::Args args{.q_x = p.q_x, .s_x = p.s_x, .q_w = p.q_w, .w_scale = p.w_scale, .M = p.M, .N = 2 * p.N_half,
                     .K = p.K, .s_x_stride = p.s_x_stride, .fc2_smooth = p.fc2_smooth, .fc2_lora_down = p.fc2_lora_down,

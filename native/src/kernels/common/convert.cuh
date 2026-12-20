@@ -72,7 +72,7 @@ __device__ __forceinline__ float ex2_approx_ftz(float x) {
   float y;
   asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
-#else  // tela-amd: v_exp_f32 has no PTX spelling
+#else  // tela-rocm: v_exp_f32 has no PTX spelling
   return exp2f(x);
 #endif
 }

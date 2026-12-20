@@ -1,4 +1,4 @@
-# tela-amd: ROCm/HIP backend
+# tela-rocm: ROCm/HIP backend
 
 This fork adds an AMD ROCm/HIP backend to [sfumato-ai/tela](https://github.com/sfumato-ai/tela).
 The target is **RDNA4 (gfx1201, Radeon RX 9070 series) on Windows** with the AMD HIP SDK.
@@ -99,7 +99,7 @@ It also reports the per-SM shared memory as the 64 KB per-workgroup limit. An RD
 
 ## Modified upstream files
 
-The license (BUSL-1.1) covers modified copies too. Every changed upstream file is marked `tela-amd`, and every GPU or runtime change is also guarded by `TELA_HIP`, so the CUDA build compiles what upstream ships:
+The license (BUSL-1.1) covers modified copies too. Every changed upstream file is marked `tela-rocm`, and every GPU or runtime change is also guarded by `TELA_HIP`, so the CUDA build compiles what upstream ships:
 - `native/CMakeLists.txt`: hook into `hip/hip.cmake`; the studio sources, assets and tests.
 - `native/src/core/heap.cpp`: HIP VMM driver table.
 - `native/src/kernels/common/l2.cuh`: synchronous `cp_async16`, and the `TELA_SCHED_BARRIER` macros.

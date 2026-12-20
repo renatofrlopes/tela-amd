@@ -7,7 +7,7 @@
 #include <cstdint>
 
 #if defined(TELA_HIP)
-#include "tela_hip/ptx_emu.h"  // tela-amd
+#include "tela_hip/ptx_emu.h"  // tela-rocm
 #endif
 
 namespace tela::kernels {
@@ -17,7 +17,7 @@ __device__ __forceinline__ uint32_t smem_addr(const void* ptr) {
 }
 
 #if defined(TELA_HIP)
-// tela-amd: no PTX on HIP. Each wrapper keeps the NVIDIA fragment semantics through tela_hip/ptx_emu.h, and the
+// tela-rocm: no PTX on HIP. Each wrapper keeps the NVIDIA fragment semantics through tela_hip/ptx_emu.h, and the
 // cp.async family is synchronous, so commit and wait are no-ops.
 __device__ __forceinline__ void mma_m16n8k16_f16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
   tela_hip::emu::mma_f32(d, a, b0, b1, false);

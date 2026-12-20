@@ -26,7 +26,7 @@ __device__ __forceinline__ std::uint32_t to_smem(const void* p) {
 using tela::l2::cp_async16;
 
 #if defined(TELA_HIP)
-// tela-amd: NVIDIA warp-PTX wrappers implemented with exact fragment semantics (tela_hip/ptx_emu.h).
+// tela-rocm: NVIDIA warp-PTX wrappers implemented with exact fragment semantics (tela_hip/ptx_emu.h).
 __device__ __forceinline__ void cp_async16_z(std::uint32_t dst, const void* src, int src_bytes) {
   tela_hip::emu::cp16(dst, src, src_bytes);
 }
@@ -213,7 +213,7 @@ __device__ __forceinline__ std::uint32_t pack_bf16(float lo, float hi) {
 }
 
 __device__ __forceinline__ std::uint16_t pack_e4m3x2(float a, float b) {
-#if defined(TELA_HIP)  // tela-amd
+#if defined(TELA_HIP)  // tela-rocm
   return tela_hip::emu::pack_e4m3x2(a, b);
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   std::uint16_t lo;
@@ -228,7 +228,7 @@ __device__ __forceinline__ std::uint16_t pack_e4m3x2(float a, float b) {
 }
 
 __device__ __forceinline__ std::uint32_t pack_e4m3(float a, float b, float c, float d) {
-#if defined(TELA_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890)  // tela-amd
+#if defined(TELA_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890)  // tela-rocm
   const std::uint16_t lo = pack_e4m3x2(a, b);
   const std::uint16_t hi = pack_e4m3x2(c, d);
   return std::uint32_t(lo) | (std::uint32_t(hi) << 16);

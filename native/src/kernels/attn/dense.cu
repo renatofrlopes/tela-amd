@@ -312,7 +312,7 @@ __device__ __forceinline__ void scores_and_scale_fp8(uint32_t kt, uint32_t ks_s,
       else if (grp == 0) ldsm4(b[cur ^ 1], kt + swizzle_xor8(4 * 8 + r, col, head_dim));
       mma_s8(s[n], qa[2], b[cur][0], b[cur][1]);
       mma_s8(s[n], qa[3], b[cur][2], b[cur][3]);
-#if defined(TELA_HIP)  // tela-amd: no PTX
+#if defined(TELA_HIP)  // tela-rocm: no PTX
       const float4 kq = *static_cast<const float4*>(tela_hip_shared_ptr(ks_lane + uint32_t((base_n + n) * 64)));
 #else
       float4 kq;
@@ -470,7 +470,7 @@ __device__ __forceinline__ void reduce_top(float (&top)[2], const float (&qs)[2]
 }
 
 // Stages a warp's 16 query rows in q8 as swizzled int8 with per-row scales in qscale (-1 marks an absent row).
-// tela-amd: split out of load_q_stage so the HIP WMMA kernel stages its queries the same way.
+// tela-rocm: split out of load_q_stage so the HIP WMMA kernel stages its queries the same way.
 template <bool no_unroll_q = false>
 __device__ __forceinline__ bool stage_queries(const Params& p, int h, int row0, int lane, unsigned char* q8, float* qscale) {
   bool any_query = false;
@@ -764,7 +764,7 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
 }
 
 #if defined(TELA_HIP)
-// tela-amd: RDNA4 WMMA form of attend_dense<PvInt8>. Each wave computes S^T = K Q^T, so a lane owns query lane%16 and
+// tela-rocm: RDNA4 WMMA form of attend_dense<PvInt8>. Each wave computes S^T = K Q^T, so a lane owns query lane%16 and
 // the u8 P bytes it quantizes are already the A operand of O = P V. Integer sums are exact and every float op matches
 // PvInt8 element for element (l is kept as the four per-quad partials store_dense_output adds); like ex2.approx.ftz,
 // exponentials flush denormal results. PvInt8's P fragment puts byte 4 t4 + j of each 16-key V chunk at
@@ -990,7 +990,7 @@ template <class Pv, int warps, int stages>
 void launch(Params p, cudaStream_t stream) {
   constexpr int bytes = Smem<Pv, stages>::total_bytes;
 #if defined(TELA_HIP)
-  if constexpr (std::is_same_v<Pv, PvInt8>) {  // tela-amd
+  if constexpr (std::is_same_v<Pv, PvInt8>) {  // tela-rocm
     const dim3 grid((p.rows + warps * 16 - 1) / (warps * 16), p.heads);
     configure_smem<attend_dense_wmma<warps, stages>>(Smem<Pv, stages>::bytes);
     attend_dense_wmma<warps, stages><<<grid, warps * 32, Smem<Pv, stages>::bytes, stream>>>(p);

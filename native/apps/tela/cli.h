@@ -150,6 +150,6 @@ inline void resolve_video_encode(engine::VideoEncodeOptions& opt, const VideoEnc
 namespace render { int run(const std::vector<std::string>& args); }
 namespace quantize { int run(const std::vector<std::string>& args); }
 namespace refmod { int run(const std::vector<std::string>& args); }
-namespace http { int run(const std::vector<std::string>& args, bool is_studio_cmd = false); }  // tela-amd: is_studio_cmd
+namespace http { int run(const std::vector<std::string>& args, bool is_studio_cmd = false); }  // tela-rocm: is_studio_cmd
 
 }

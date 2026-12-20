@@ -1,5 +1,5 @@
 #pragma once
-// tela-amd (new file): software OCP E4M3 ("e4m3fn", identical to NVIDIA __NV_E4M3) conversions for the HIP
+// tela-rocm (new file): software OCP E4M3 ("e4m3fn", identical to NVIDIA __NV_E4M3) conversions for the HIP
 // build. Bit-exact with cvt.rn.satfinite.e4m3x2.f32 (round-to-nearest-even, saturate to +-448, NaN kept).
 #include "tela_hip/runtime.h"
 

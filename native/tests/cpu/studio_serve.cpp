@@ -1,4 +1,4 @@
-// tela-amd: tela studio on the httplib server: the routes, the loopback fence, the streamed upload and its limits.
+// tela-rocm: tela studio on the httplib server: the routes, the loopback fence, the streamed upload and its limits.
 #include "check.h"
 #include "core/os.h"
 #include "core/safetensors.h"

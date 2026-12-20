@@ -145,7 +145,7 @@ struct ServerCore {
   void run_video_worker();
   void stop_worker() noexcept;
 
-  std::mutex studio_mu;  // tela-amd: serve/studio.cpp; one studio render at a time, on studio_worker
+  std::mutex studio_mu;  // tela-rocm: serve/studio.cpp; one studio render at a time, on studio_worker
   std::thread studio_worker;
   bool is_studio_busy = false, is_studio_stopped = false;
   void handle_studio(const httplib::Request& req, httplib::Response& res);

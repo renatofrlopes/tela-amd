@@ -46,7 +46,7 @@ __device__ __forceinline__ int fetch_next_tile(std::uint32_t* tile_counter, int 
 template <class... Params, class... Args>
 cudaError_t pdl_launch(void (*kernel)(Params...), dim3 grid, dim3 block, std::size_t smem_bytes,
                        cudaStream_t stream, bool enable_pdl, Args&&... args) {
-#if !defined(TELA_HIP) && CUDART_VERSION >= 12040  // tela-amd: HIP has no programmatic dependent launch
+#if !defined(TELA_HIP) && CUDART_VERSION >= 12040  // tela-rocm: HIP has no programmatic dependent launch
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = grid;
   cfg.blockDim = block;

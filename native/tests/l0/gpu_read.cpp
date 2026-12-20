@@ -17,7 +17,7 @@ int main() {
 
     std::string line;
 #if defined(TELA_HIP)
-    // tela-amd: no nvidia-smi. The independent source is the raw HIP device properties (not the shim): the shim
+    // tela-rocm: no nvidia-smi. The independent source is the raw HIP device properties (not the shim): the shim
     // reports compute capability 8.6 by contract, and memory.total is the card's real total.
     {
       hipDeviceProp_t raw{};

@@ -1,9 +1,9 @@
-# tela-amd: MiniMax-H3 on AMD Radeon GPUs (ROCm/HIP, Windows)
+# tela-rocm: MiniMax-H3 on AMD Radeon GPUs (ROCm/HIP, Windows)
 
-Generate **MiniMax-H3** video with audio and images up to 16 MP on an **AMD Radeon RX 9070 (RDNA4, gfx1201)** under **ROCm/HIP on Windows**. `tela-amd` is a ROCm/HIP port of [sfumato-ai/tela](https://github.com/sfumato-ai/tela), a C++20 inference engine with no Python runtime.
+Generate **MiniMax-H3** video with audio and images up to 16 MP on an **AMD Radeon RX 9070 (RDNA4, gfx1201)** under **ROCm/HIP on Windows**. `tela-rocm` is a ROCm/HIP port of [sfumato-ai/tela](https://github.com/sfumato-ai/tela), a C++20 inference engine with no Python runtime.
 
 > [!NOTE]
-> **This is `tela-amd`, an unofficial community fork of [sfumato-ai/tela](https://github.com/sfumato-ai/tela)** that adds a ROCm/HIP backend for **AMD RDNA4 GPUs (gfx1201, Radeon RX 9070 series) on Windows**. It is not affiliated with or endorsed by Sfumato AI. Report problems with the AMD build here, not upstream. The [original tela README](#original-tela-readme) follows the fork sections; its NVIDIA benchmarks, releases and install commands describe the original CUDA engine.
+> **This is `tela-rocm`, an unofficial community fork of [sfumato-ai/tela](https://github.com/sfumato-ai/tela)** that adds a ROCm/HIP backend for **AMD RDNA4 GPUs (gfx1201, Radeon RX 9070 series) on Windows**. It is not affiliated with or endorsed by Sfumato AI. Report problems with the AMD build here, not upstream. The [original tela README](#original-tela-readme) follows the fork sections; its NVIDIA benchmarks, releases and install commands describe the original CUDA engine.
 
 ## About this fork
 
@@ -11,10 +11,10 @@ Generate **MiniMax-H3** video with audio and images up to 16 MP on an **AMD Rade
   - A HIP build of the same engine. The CUDA build is unchanged: every AMD difference lives in `native/hip/` or behind `#if defined(TELA_HIP)`.
   - Native RDNA4 WMMA kernels for the hot paths: W4A8 and INT8 GEMMs, DiT and video-decoder INT8 attention, Spark attention, and the video VAE convolution. Everything else runs through a bit-compatible emulation of NVIDIA's tensor-core PTX.
   - [tela studio](#tela-studio): a browser page for hand-driven renders, added by this fork.
-- **Build and run:** see [`native/hip/README.md`](native/hip/README.md) (Windows, AMD HIP SDK 7.2, VS 2022 Build Tools, CMake 3.28+), and the AMD section of the [agent skill](skills/tela/SKILL.md#amd-rdna4--hip-build-tela-amd). There are no prebuilt AMD binaries; build from source.
+- **Build and run:** see [`native/hip/README.md`](native/hip/README.md) (Windows, AMD HIP SDK 7.2, VS 2022 Build Tools, CMake 3.28+), and the AMD section of the [agent skill](skills/tela/SKILL.md#amd-rdna4--hip-build-tela-rocm). There are no prebuilt AMD binaries; build from source.
 - **Limits on AMD:** the GPU reports itself to tela as compute capability 8.6, so tela takes its RTX 3090 paths: INT4 (W4A8) and INT8 checkpoints work, FP8 and NVFP4 do not. A 16 GB card needs the INT4 text encoder.
 - **Status:** experimental. Kernel changes are checked bit for bit against the emulation path by the `l0` tests. One open issue: about 1 in 5–8 Ref2VA video renders differ slightly run to run (around 48 dB PSNR, visually identical).
-- **License:** the same [Business Source License 1.1](LICENSE) (`BUSL-1.1`) as upstream, unchanged, with Sfumato AI's Additional Use Grant and commercial-use terms (free production use for individuals, non-commercial research, and organizations under USD 1M in Total Finances; each version becomes Apache-2.0 four years after its release). BUSL-1.1 covers modified copies and derivative works too. Every changed upstream file is marked `tela-amd` in the code and listed in [`native/hip/README.md`](native/hip/README.md#modified-upstream-files).
+- **License:** the same [Business Source License 1.1](LICENSE) (`BUSL-1.1`) as upstream, unchanged, with Sfumato AI's Additional Use Grant and commercial-use terms (free production use for individuals, non-commercial research, and organizations under USD 1M in Total Finances; each version becomes Apache-2.0 four years after its release). BUSL-1.1 covers modified copies and derivative works too. Every changed upstream file is marked `tela-rocm` in the code and listed in [`native/hip/README.md`](native/hip/README.md#modified-upstream-files).
 - **Upstream changes:** this fork tracks `sfumato-ai/tela` and may lag behind it.
 
 ## tela studio

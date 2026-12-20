@@ -431,7 +431,7 @@ __device__ __forceinline__ void store_split_part_f32(const ExactParams& pm, int 
 }
 
 #if defined(TELA_HIP)
-// tela-amd: RDNA4 WMMA form of the int8 exact kernels, the layout attend_dense_wmma uses. Each wave computes S^T = K Q^T
+// tela-rocm: RDNA4 WMMA form of the int8 exact kernels, the layout attend_dense_wmma uses. Each wave computes S^T = K Q^T
 // and O^T = V^T P^T for its 16 queries, so a lane owns query lane % 16 and the u8 P bytes it quantizes are already the B
 // operand of the PV product. V stores byte 4 t4 + j of each 16-key chunk at key 8 (j / 2) + 2 t4 + j % 2, so wave row r of
 // a score block is key chunk_key(r). Integer sums are exact and every float op matches tile_softmax_pv_int8 element
@@ -851,7 +851,7 @@ __global__ void __launch_bounds__(d_warps * 32, min_blocks) exact_dense_fp8_kern
   tela::kernels::pdl_launch_dependents();
   // Fresh %ctaid.x/%tid.x reads prevent ptxas spilling prologue row0 across the KV loop on sm_120 (0 spills).
   int t_ep, bx_ep;
-  #if defined(TELA_HIP)  // tela-amd
+  #if defined(TELA_HIP)  // tela-rocm
     t_ep = int(threadIdx.x), bx_ep = int(blockIdx.x);
 #else
     asm volatile("mov.u32 %0, %%tid.x; mov.u32 %1, %%ctaid.x;" : "=r"(t_ep), "=r"(bx_ep));
@@ -1068,7 +1068,7 @@ __global__ void __launch_bounds__(threads, 2) exact_sparse_fp8_kernel(const Exac
   {
     // Fresh %ctaid.x/%tid.x reads prevent ptxas spilling prologue q_block*tile across both loops on sm_120 (0 spills).
     int t_ep, qb_ep;
-    #if defined(TELA_HIP)  // tela-amd
+    #if defined(TELA_HIP)  // tela-rocm
     t_ep = int(threadIdx.x), qb_ep = int(blockIdx.x);
 #else
     asm volatile("mov.u32 %0, %%tid.x; mov.u32 %1, %%ctaid.x;" : "=r"(t_ep), "=r"(qb_ep));
@@ -1213,7 +1213,7 @@ void dispatch(const Dims& dims, const Buffers& b, const ExactParams& pm, bool v_
   }
   const int dense_rows = dims.rows - dims.sink_first * tile;
 #if defined(TELA_HIP)
-  if constexpr (!use_fp8) {  // tela-amd
+  if constexpr (!use_fp8) {  // tela-rocm
     if (dense_rows > 0) {
       constexpr int d_warps = 8, dense_smem = 2 * (2 * tile_bytes + tile * 8);
       ptx::configure_smem<exact_dense_wmma<d_warps>>(dense_smem);

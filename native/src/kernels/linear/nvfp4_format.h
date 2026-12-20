@@ -5,14 +5,14 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__CUDACC__) || defined(__HIP__)  // tela-amd: also HIP
+#if defined(__CUDACC__) || defined(__HIP__)  // tela-rocm: also HIP
 #include <cuda_fp16.h>
 #define TELA_NVFP4_HD __host__ __device__ __forceinline__
 #else
 #define TELA_NVFP4_HD inline
 #endif
 
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)  // tela-amd: also HIP device pass
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)  // tela-rocm: also HIP device pass
 #define TELA_NVFP4_UNROLL _Pragma("unroll")
 #else
 #define TELA_NVFP4_UNROLL

@@ -11,9 +11,9 @@ Runs on NVIDIA RTX 30 / 40 / 50 series GPUs — Ampere (`sm_86`), Ada (`sm_89`),
 
 Always read **both** your model's prompting guide (`models/<model>.md`) and its task playbook (`tasks/<model>/<task>.md`) before composing a command or prompt.
 
-This fork (`tela-amd`) also builds for **AMD RDNA4 (gfx1201, Radeon RX 9070) on Windows** through ROCm/HIP: see [AMD RDNA4 / HIP Build](#amd-rdna4--hip-build-tela-amd) before running on an AMD GPU.
+This fork (`tela-rocm`) also builds for **AMD RDNA4 (gfx1201, Radeon RX 9070) on Windows** through ROCm/HIP: see [AMD RDNA4 / HIP Build](#amd-rdna4--hip-build-tela-rocm) before running on an AMD GPU.
 
-## AMD RDNA4 / HIP Build (`tela-amd`)
+## AMD RDNA4 / HIP Build (`tela-rocm`)
 
 Full details: [`native/hip/README.md`](../../native/hip/README.md).
 
@@ -25,7 +25,7 @@ Full details: [`native/hip/README.md`](../../native/hip/README.md).
   - With that layout, never run `git clean -x`: it deletes the ignored models. Use `git clean -fd`.
 
 ```bat
-:: <checkout> is where you cloned tela-amd; <ffmpeg> is your ffmpeg bin folder
+:: <checkout> is where you cloned tela-rocm; <ffmpeg> is your ffmpeg bin folder
 set HIP_VISIBLE_DEVICES=1
 set PATH=%HIP_PATH%bin;<ffmpeg>;%PATH%
 set TELA_MODELS=<checkout>\models

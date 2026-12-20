@@ -337,7 +337,7 @@ __global__ void __launch_bounds__(WarpsM* WarpsN * 32, MinBlocks)
 
     if (step + 1 < total_k) {
       // Prevents ptxas from hoisting cp_async_wait above the trailing MMA instructions.
-#if defined(TELA_HIP)  // tela-amd: AMDGPU register constraint
+#if defined(TELA_HIP)  // tela-rocm: AMDGPU register constraint
       asm volatile("" :: "v"(acc[k_mt - 1][0][0]) : "memory");
 #else
       asm volatile("" :: "f"(acc[k_mt - 1][0][0]) : "memory");

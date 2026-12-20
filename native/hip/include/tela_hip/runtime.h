@@ -1,9 +1,9 @@
 #pragma once
-// tela-amd: CUDA runtime -> HIP mapping for the HIP (ROCm) build.
+// tela-rocm: CUDA runtime -> HIP mapping for the HIP (ROCm) build.
 //
 // Only used by the HIP build: native/hip/include is put first on the include path, so
 // `#include <cuda_runtime.h>` etc. in unmodified tela sources land here. The CUDA build never sees it.
-// Modification notice (LICENSE section 4b): this file is new in the tela-amd port.
+// Modification notice (LICENSE section 4b): this file is new in the tela-rocm port.
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_bf16.h>
@@ -170,7 +170,7 @@ __host__ __device__ inline __hip_bfloat162 __floats2bfloat162_rn(float a, float 
 #if defined(__HIP__)
 
 #if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE) && __AMDGCN_WAVEFRONT_SIZE != 32
-#error "tela-amd requires wave32 (RDNA). A CUDA warp is mapped 1:1 onto an AMD wave."
+#error "tela-rocm requires wave32 (RDNA). A CUDA warp is mapped 1:1 onto an AMD wave."
 #endif
 
 // RDNA runs wave32 (-mwavefrontsize32 is forced by the build), so a CUDA warp maps 1:1 onto an AMD wave.

@@ -1,4 +1,4 @@
-// tela-amd (new file): RDNA4 W4A8 GEMMs, replacing the mma.sync-shaped kernels of w4a8_gemm.cu and w4a8_swiglu.cu
+// tela-rocm (new file): RDNA4 W4A8 GEMMs, replacing the mma.sync-shaped kernels of w4a8_gemm.cu and w4a8_swiglu.cu
 // on HIP.
 //
 // The CUDA kernels give each of 8 warps a 64 x 64 output block: 128 fp32 accumulators per lane, held across the

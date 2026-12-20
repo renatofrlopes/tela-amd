@@ -357,7 +357,7 @@ int main(int argc, char** argv) {
       if (!is_small || c.values() <= 4'000'000) run_case(c, is_small, bench, references);
     if (is_small) return;
 #if defined(TELA_HIP)
-    // tela-amd: tela's bit locks are NVIDIA's; HIP differs in the last bits (hardware exp2/rsqrt, FMA contraction).
+    // tela-rocm: tela's bit locks are NVIDIA's; HIP differs in the last bits (hardware exp2/rsqrt, FMA contraction).
     // This is the gfx1201 (RX 9070) lock, written down after every oracle check passed; other AMD GPUs are unlocked.
     constexpr std::uint64_t locked_hash_gfx1201 = 0x7855e030d5222242ull;
     const bool hip_locked = tela_hip_is_arch("gfx1201");

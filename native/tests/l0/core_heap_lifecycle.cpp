@@ -95,7 +95,7 @@ void test_heap_va_lifecycle() {
     check::require(!heap.is_parked() && got == pattern, "re-reserved Heap corrupted across park/restore");
   }
 
-  CUDA_CHECK(cudaStreamDestroy(stream));  // tela-amd: before the check; an AMD stream holds ~73 MiB until destroyed
+  CUDA_CHECK(cudaStreamDestroy(stream));  // tela-rocm: before the check; an AMD stream holds ~73 MiB until destroyed
   baseline.check_clean("~Heap");
 }
 

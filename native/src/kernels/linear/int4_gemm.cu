@@ -181,7 +181,7 @@ __global__ void __launch_bounds__(kThreads, 2)
         if (ni2 > 0) {
           std::uint32_t dep;
           memcpy(&dep, &acc[3][ni2 * 2 - 1][3], sizeof(dep));
-          TELA_SCHED_BARRIER(br, dep);  // tela-amd: "+v" under HIP, where "r" is a scalar register
+          TELA_SCHED_BARRIER(br, dep);  // tela-rocm: "+v" under HIP, where "r" is a scalar register
         }
         const int bc = (lane >> 3) & 1;
         std::uint32_t b00, b10, b01, b11, c00, c10, c01, c11;
@@ -365,7 +365,7 @@ struct SmemSvd256 {
 };
 
 #if defined(TELA_HIP)
-// tela-amd: RDNA allows 64 KB per workgroup. cp.async is synchronous under HIP, so one stage costs no overlap, and
+// tela-rocm: RDNA allows 64 KB per workgroup. cp.async is synchronous under HIP, so one stage costs no overlap, and
 // the Plain/Gate epilogue stages 128 of the 256 rows per pass. Numerics are unchanged (same fp16 accumulation).
 constexpr int kStages256 = 1;
 constexpr int kEpiRows256 = 128;

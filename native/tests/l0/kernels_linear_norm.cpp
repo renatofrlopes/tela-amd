@@ -50,7 +50,7 @@ void check_case(const Case& c, Rng& rng) {
   const std::size_t bytes = linear::coded_bytes(linear::Format::int8, linear::Input::plain, c.count, c.cols);
   DeviceBuf<std::uint8_t> fused(bytes), unfused(bytes);
 #if defined(TELA_HIP)
-  // tela-amd: neither path writes the scale padding (rows rounded up to the scale stride), and hipMalloc hands back
+  // tela-rocm: neither path writes the scale padding (rows rounded up to the scale stride), and hipMalloc hands back
   // reused memory with stale bytes; give both buffers the same contents so only written bytes can differ.
   CUDA_CHECK(cudaMemset(fused.ptr, 0, bytes));
   CUDA_CHECK(cudaMemset(unfused.ptr, 0, bytes));

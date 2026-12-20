@@ -30,7 +30,7 @@ constexpr int k_plain_strip = 4096;
 constexpr int k_vec = 8;
 constexpr int k_max_batched_factors = 4;
 constexpr std::size_t k_max_fast_mid_bytes = std::size_t(32) << 20;
-#if defined(TELA_HIP)  // tela-amd: mma.sync and ldmatrix run emulated on RDNA, so the branch uses the BLAS GEMMs
+#if defined(TELA_HIP)  // tela-rocm: mma.sync and ldmatrix run emulated on RDNA, so the branch uses the BLAS GEMMs
 constexpr bool k_native_mma = false;
 #else
 constexpr bool k_native_mma = true;
@@ -102,7 +102,7 @@ lora_down_multi_kernel(DownArgs args) {
   const int gid = lane >> 2, t4 = lane & 3;
   const int num_k = (args.K + kBK - 1) / kBK;
 
-  // tela-amd: alignas before __shared__, which clang requires and nvcc accepts
+  // tela-rocm: alignas before __shared__, which clang requires and nvcc accepts
   alignas(128) __shared__ std::uint8_t sX[2][kBM * kBK * 2];
   alignas(128) __shared__ std::uint8_t sA[2][MaxN * kBK * 2];
 
@@ -753,7 +753,7 @@ BranchLayout plan(std::span<const Factors> factors, int rows, int cols, linear::
     }
   }
   if (l.mid_cols == 0) return l;
-  l.fast_tc = k_native_mma && !has_kron && all_r8;  // tela-amd: k_native_mma
+  l.fast_tc = k_native_mma && !has_kron && all_r8;  // tela-rocm: k_native_mma
   if (l.fast_tc) {
     for_each_slice_batch(factors, [&](const Factors* const*, int, int batch_rank) {
       const int strip = fast_strip_rows(rows, batch_rank);

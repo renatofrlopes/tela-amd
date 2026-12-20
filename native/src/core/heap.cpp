@@ -39,7 +39,7 @@ struct Driver {
 
 const Driver& driver() {
 #if defined(TELA_HIP)
-  // tela-amd: HIP runtime VMM
+  // tela-rocm: HIP VMM
   static const Driver api = [] {
     Driver d;
     d.get_error_name = [](CUresult r, const char** s) -> CUresult { *s = hipGetErrorName(r); return hipSuccess; };

@@ -1,6 +1,6 @@
 #pragma once
 
-// tela-amd: studio store
+// tela-rocm: studio store
 
 #include "output_name.h"
 #include "serve.h"

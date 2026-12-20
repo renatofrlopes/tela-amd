@@ -718,7 +718,7 @@ void free_vram(tela_engine& e) {
   if (e.stream) gpu::sync_setup(e.stream);
 }
 
-// tela-amd: ABI tela_vram_held
+// tela-rocm: ABI tela_vram_held
 std::size_t vram_held(const tela_engine& e) { return e.pipeline ? e.pipeline->held_bytes() : 0; }
 
 int caps(const tela_engine& e, tela_cap* out, int capacity) {

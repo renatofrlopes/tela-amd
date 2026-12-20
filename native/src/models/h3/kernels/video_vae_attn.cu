@@ -547,7 +547,7 @@ attend_dec_quant_kernel(DecAttnBufs bufs, int S, std::uint8_t* __restrict__ q_ou
 
 
 #if defined(TELA_HIP)
-// tela-amd: RDNA4 WMMA form of attend_dec_quant_kernel<false, *>. Each wave computes S^T = K Q^T and O^T = V^T P^T, so
+// tela-rocm: RDNA4 WMMA form of attend_dec_quant_kernel<false, *>. Each wave computes S^T = K Q^T and O^T = V^T P^T, so
 // a lane owns query lane%16 and its u8 P bytes are the B operand of the PV product. V slot 4 t4 + j of each 16-key chunk
 // holds key attn_orig_k, so wave row r of the score tile loads key chunk_key(r). Integer sums are exact and every float op
 // matches the mma.sync kernel element for element (l stays as the four per-quad partials), so outputs are bit-identical.
@@ -724,7 +724,7 @@ void launch_dec_attend(const __nv_bfloat16* qkv, const float2* rope, int B, int 
   prepare_qkv_dec_quant_kernel<IsFp8><<<pgrid, 256, 0, stream>>>(qkv, rope, S, bufs);
   CUDA_CHECK(cudaGetLastError());
 #if defined(TELA_HIP)
-  if constexpr (!IsFp8) {  // tela-amd
+  if constexpr (!IsFp8) {  // tela-rocm
     attend_dec_wmma<OutputBf16><<<agrid, 256, 0, stream>>>(bufs, S, q_out, s_out, s_out_stride, bf16_out);
     CUDA_CHECK(cudaGetLastError());
     return;
