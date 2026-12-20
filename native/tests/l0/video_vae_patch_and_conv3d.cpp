@@ -323,12 +323,23 @@ void test_conv3d_bf16(Rng& rng, cudaStream_t stream) {
 
 int main() {
   return test_gpu::run("video_vae_patch_and_conv3d", [] {
+    const auto run_cases = [](cudaStream_t stream) {
+      Rng rng{0x56494456414533ULL};
+      test_build_rope_and_embed(rng, stream);
+      test_add_scaled_swiglu_blend_and_finalize(rng, stream);
+      test_conv3d_bf16(rng, stream);
+    };
+#if defined(TELA_HIP)
+    // tela-rocm: HIP keeps spilling kernels' scratch (per stream queue) and hipBLASLt's code objects for the process's
+    // life, so one warm pass on the checked stream runs first, as residency_and_graph_parity does for cuBLASLt.
+    const gpu::Stream stream = gpu::Stream::create(true);
+    run_cases(stream.get());
+    test_gpu::VramScope vram;
+#else
     test_gpu::VramScope vram;
     const gpu::Stream stream = gpu::Stream::create(true);
-    Rng rng{0x56494456414533ULL};
-    test_build_rope_and_embed(rng, stream.get());
-    test_add_scaled_swiglu_blend_and_finalize(rng, stream.get());
-    test_conv3d_bf16(rng, stream.get());
+#endif
+    run_cases(stream.get());
     vram.check_clean("video_vae_patch_and_conv3d");
     std::printf("PASS video_vae_patch_and_conv3d: H3 video VAE patch/blend + conv3d_bf16 verified\n");
   });

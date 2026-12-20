@@ -420,17 +420,25 @@ void test_norm_additions_and_neox_rope(Rng& rng) {
 
 int main() {
   return test_gpu::run("kernels_int8_rope", [] {
+    const auto run_cases = [] {
+      Rng rng(0x56494455ULL);
+      test_groupwise_int8_case(rng, 1, 65, 64, 64, false, false);
+      test_groupwise_int8_case(rng, 25, 192, 128, 128, true, false);
+      test_groupwise_int8_case(rng, 37, 256, 4096, 64, true, false);
+      test_groupwise_int8_case(rng, 130, 384, 4096, 128, true, false);
+      test_groupwise_int8_case(rng, 576, 256, 4096, 64, false, false);
+      test_groupwise_int8_case(rng, 4, 64, 128, 64, false, true);
+      test_groupwise_int8_case(rng, 4, 64, 128, 128, false, true);
+      test_swiglu_quantize(rng);
+      test_norm_additions_and_neox_rope(rng);
+    };
+#if defined(TELA_HIP)
+    // tela-rocm: the HIP runtime keeps the scratch it grows for spilling kernels, and hipBLASLt the code objects it
+    // loads, for the life of the process. One warm pass first, as residency_and_graph_parity does for cuBLASLt.
+    run_cases();
+#endif
     test_gpu::VramScope vram;
-    Rng rng(0x56494455ULL);
-    test_groupwise_int8_case(rng, 1, 65, 64, 64, false, false);
-    test_groupwise_int8_case(rng, 25, 192, 128, 128, true, false);
-    test_groupwise_int8_case(rng, 37, 256, 4096, 64, true, false);
-    test_groupwise_int8_case(rng, 130, 384, 4096, 128, true, false);
-    test_groupwise_int8_case(rng, 576, 256, 4096, 64, false, false);
-    test_groupwise_int8_case(rng, 4, 64, 128, 64, false, true);
-    test_groupwise_int8_case(rng, 4, 64, 128, 128, false, true);
-    test_swiglu_quantize(rng);
-    test_norm_additions_and_neox_rope(rng);
+    run_cases();
     vram.check_clean("kernels_int8_rope");
   });
 }

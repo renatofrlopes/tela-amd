@@ -353,13 +353,24 @@ void test_conv1d_and_transpose1d(Rng& rng, cudaStream_t stream) {
 
 int main() {
   return test_gpu::run("audio_vae_conv1d", [] {
+    const auto run_cases = [](cudaStream_t stream) {
+      Rng rng{0x415544494F3144ULL};
+      test_stem_gate_latent_unnorm_post(rng, stream);
+      test_attention(rng, stream);
+      test_alias_free_snake_and_combine(rng, stream);
+      test_conv1d_and_transpose1d(rng, stream);
+    };
+#if defined(TELA_HIP)
+    // tela-rocm: HIP keeps spilling kernels' scratch (per stream queue) and hipBLASLt's code objects for the process's
+    // life, so one warm pass on the checked stream runs first, as residency_and_graph_parity does for cuBLASLt.
+    const gpu::Stream stream = gpu::Stream::create(true);
+    run_cases(stream.get());
+    test_gpu::VramScope vram;
+#else
     test_gpu::VramScope vram;
     const gpu::Stream stream = gpu::Stream::create(true);
-    Rng rng{0x415544494F3144ULL};
-    test_stem_gate_latent_unnorm_post(rng, stream.get());
-    test_attention(rng, stream.get());
-    test_alias_free_snake_and_combine(rng, stream.get());
-    test_conv1d_and_transpose1d(rng, stream.get());
+#endif
+    run_cases(stream.get());
     vram.check_clean("audio_vae_conv1d");
     std::printf("PASS audio_vae_conv1d: all H3 audio VAE + conv1d GPU kernels verified against FP64 oracle\n");
   });

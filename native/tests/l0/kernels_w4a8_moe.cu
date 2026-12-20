@@ -644,16 +644,24 @@ void test_negative_guards() {
 
 int main() {
   return test_gpu::run("vidu_w4a8_moe", [] {
+    const auto run_cases = [] {
+      Rng rng(0x5A17C0DE12345678ULL);
+      test_w4a8_dense_parity(rng);
+      test_w4a8_tp4_sharded(rng);
+      test_moe_topk_route_combine(rng);
+      test_moe_generic_scatter_and_nan_topk(rng);
+      run_moe_w4a8_case(rng, 576, 256, 512, 128, 4, {0, 17, 289, 575});
+      run_moe_w4a8_case(rng, 35, 16, 4096, 512, 4, {0, 17, 34});
+      test_moe_bf16_gelu(rng);
+      test_negative_guards();
+    };
+#if defined(TELA_HIP)
+    // tela-rocm: the HIP runtime keeps the scratch it grows for spilling kernels, and hipBLASLt the code objects it
+    // loads, for the life of the process. One warm pass first, as residency_and_graph_parity does for cuBLASLt.
+    run_cases();
+#endif
     test_gpu::VramScope scope;
-    Rng rng(0x5A17C0DE12345678ULL);
-    test_w4a8_dense_parity(rng);
-    test_w4a8_tp4_sharded(rng);
-    test_moe_topk_route_combine(rng);
-    test_moe_generic_scatter_and_nan_topk(rng);
-    run_moe_w4a8_case(rng, 576, 256, 512, 128, 4, {0, 17, 289, 575});
-    run_moe_w4a8_case(rng, 35, 16, 4096, 512, 4, {0, 17, 34});
-    test_moe_bf16_gelu(rng);
-    test_negative_guards();
+    run_cases();
     scope.check_clean("vidu_w4a8_moe");
   });
 }

@@ -570,14 +570,22 @@ void test_sage_negative_guards(const gpu::Facts& facts) {
 
 int main() {
   return test_gpu::run("vidu_attn", [] {
-    const test_gpu::VramScope vram;
-    const gpu::Facts facts = gpu::read(0);
+    const auto run_cases = [] {
+      const gpu::Facts facts = gpu::read(0);
 
-    test_gqa_prefill();
-    test_flash_nonsquare();
-    run_sage_case(facts, 576, 4032, 8, 0x4001ull);
-    run_sage_case(facts, 576, 650, 8, 0x4002ull);
-    test_sage_negative_guards(facts);
+      test_gqa_prefill();
+      test_flash_nonsquare();
+      run_sage_case(facts, 576, 4032, 8, 0x4001ull);
+      run_sage_case(facts, 576, 650, 8, 0x4002ull);
+      test_sage_negative_guards(facts);
+    };
+#if defined(TELA_HIP)
+    // tela-rocm: the HIP runtime keeps the scratch it grows for spilling kernels, and hipBLASLt the code objects it
+    // loads, for the life of the process. One warm pass first, as residency_and_graph_parity does for cuBLASLt.
+    run_cases();
+#endif
+    const test_gpu::VramScope vram;
+    run_cases();
 
     vram.check_clean("vidu_attn");
   });
