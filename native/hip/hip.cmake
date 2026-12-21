@@ -295,6 +295,7 @@ target_compile_definitions(tela_ideogram4 PRIVATE TELA_STATIC TELA_ASSETS_DIR="$
 
 # No codec_gazer (patched FFmpeg) on this build: the pipeline takes its plain ffmpeg path.
 add_library(tela_h3_pipeline STATIC
+  src/models/h3/av_latent.cpp
   src/models/h3/options.cpp
   src/models/h3/geometry.cpp
   src/models/h3/pack.cpp
@@ -302,6 +303,7 @@ add_library(tela_h3_pipeline STATIC
   src/models/h3/cache.cpp
   src/models/h3/codecs.cpp
   src/models/h3/codecopsd.cpp
+  src/models/h3/decode_latents.cpp
   src/models/h3/prompt_format.cpp
   src/models/h3/refmod_build.cpp
   src/models/h3/pipeline.cpp
@@ -339,6 +341,7 @@ add_library(httplib::httplib ALIAS tela_httplib)
 
 # serve/studio.cpp and studio_*.cpp are tela studio: its /studio/* routes, hub and store.
 add_library(tela_cli_support STATIC
+  apps/tela/decode.cpp
   apps/tela/render_spec.cpp
   apps/tela/shots.cpp
   apps/tela/pull.cpp
@@ -431,6 +434,8 @@ if(TELA_TESTS)
   add_dependencies(test_engine_failfast_guards tela-cli)
   tela_add_test(cpu engine_geometry tests/cpu/engine_geometry.cpp tela_engine)
   tela_add_test(cpu engine_inpaint tests/cpu/engine_inpaint.cpp tela_engine)
+  tela_add_test(cpu h3_av_latent tests/cpu/h3_av_latent.cpp tela_cli_support)
+  add_dependencies(test_h3_av_latent tela-cli)
   tela_add_test(cpu engine_interactions tests/cpu/engine_interactions.cpp tela_cli_support)
   tela_add_test(cpu engine_media tests/cpu/engine_media.cpp tela_engine_util)
   tela_add_test(cpu host_ram_guard tests/cpu/host_ram_guard.cpp tela_engine_util)
@@ -467,12 +472,18 @@ if(TELA_TESTS)
   tela_add_test(cpu model_dial tests/cpu/model_dial.cpp tela_h3_dit tela_cli_support)
   tela_add_test(cpu cli_pull tests/cpu/cli_pull.cpp tela_cli_support)
   tela_add_test(cpu model_modulation tests/cpu/model_modulation.cpp tela_h3_dit tela_engine)
+  tela_add_test(cpu h3_prefix_noise_aug tests/cpu/h3_prefix_noise_aug.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_nvfp4_cache tests/cpu/model_nvfp4_cache.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_pdd tests/cpu/model_pdd.cpp tela_h3_dit tela_engine tela_qwen3vl)
   tela_add_test(cpu model_pih3_adapter tests/cpu/model_pih3_adapter.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_refmod tests/cpu/model_refmod.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu model_w4a4_checkpoint tests/cpu/model_w4a4_checkpoint.cpp tela_h3_dit)
   tela_add_test(cpu h3_unpruned_adaln tests/cpu/h3_unpruned_adaln.cpp tela_h3_dit)
+  if(TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize=")
+    set_tests_properties(h3_unpruned_adaln PROPERTIES TIMEOUT 1200)
+  else()
+    set_tests_properties(h3_unpruned_adaln PROPERTIES TIMEOUT 180)
+  endif()
   tela_add_test(cpu plan_make tests/cpu/plan_make.cpp tela_plan tela_engine)
   tela_add_test(cpu plato_key tests/cpu/plato_key.cpp tela_common tela_qwen3vl tela_engine)
   tela_add_test(cpu text_encoder_nvfp4 tests/cpu/text_encoder_nvfp4.cpp tela_qwen3vl tela_engine)
@@ -539,6 +550,7 @@ if(TELA_TESTS)
   tela_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp tela_nn)
   tela_add_test(l0 plato_key_gpu tests/l0/plato_key_gpu.cpp tela_common)
   tela_add_test(l0 vae_dec_attn tests/l0/vae_dec_attn.cpp tela_h3_video_vae)
+  tela_add_test(l0 h3_prefix_noise_aug_gpu tests/l0/h3_prefix_noise_aug.cpp tela_h3_dit)
   tela_add_test(l0 h3_tae_gpu tests/l0/h3_tae_gpu.cpp tela_h3_video_vae)
   tela_add_test(l0 h3_latent_upscaler tests/l0/latent_upscaler_gpu.cu tela_h3_latent_upscaler)
   tela_add_test(l0 audio_vae_conv1d tests/l0/audio_vae_conv1d.cpp tela_h3_audio_vae)

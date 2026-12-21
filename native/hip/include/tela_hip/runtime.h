@@ -29,6 +29,7 @@
 #define cudaErrorNotReady hipErrorNotReady
 #define cudaErrorInvalidDevice hipErrorInvalidDevice
 #define cudaErrorNoDevice hipErrorNoDevice
+#define cudaErrorInsufficientDriver hipErrorInsufficientDriver
 #define cudaErrorNoKernelImageForDevice hipErrorNoBinaryForGpu
 #define cudaErrorInvalidPtx hipErrorInvalidKernelFile
 #define cudaErrorUnsupportedPtxVersion hipErrorInvalidImage  // no HIP twin: the nearest "code object unusable" error

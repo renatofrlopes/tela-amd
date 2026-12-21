@@ -248,8 +248,32 @@ std::size_t host_mem_available_bytes() noexcept;
 std::size_t host_mem_total_bytes() noexcept;
 std::size_t host_ram_env_bytes() noexcept;
 std::size_t host_ram_budget_bytes() noexcept;
+std::optional<std::size_t> explicit_host_ram_budget_bytes() noexcept;
 void set_host_ram_budget_bytes(std::size_t bytes) noexcept;
 void clear_host_ram_budget_bytes() noexcept;
+
+class ScopedRamBudget {
+ public:
+  ScopedRamBudget() noexcept = default;
+  explicit ScopedRamBudget(std::optional<std::size_t> next_bytes, bool apply = true) noexcept
+      : active_(apply), prev_(apply ? explicit_host_ram_budget_bytes() : std::nullopt) {
+    if (!apply) return;
+    if (next_bytes) set_host_ram_budget_bytes(*next_bytes);
+    else clear_host_ram_budget_bytes();
+  }
+  void commit() noexcept { active_ = false; }
+  ~ScopedRamBudget() noexcept {
+    if (!active_) return;
+    if (prev_) set_host_ram_budget_bytes(*prev_);
+    else clear_host_ram_budget_bytes();
+  }
+  ScopedRamBudget(const ScopedRamBudget&) = delete;
+  ScopedRamBudget& operator=(const ScopedRamBudget&) = delete;
+
+ private:
+  bool active_ = false;
+  std::optional<std::size_t> prev_;
+};
 std::size_t checked_rgb_bytes(int frames, int height, int width);
 void require_host_ram(std::size_t need_bytes, std::string_view label, const HostMemInfo* mem_override = nullptr);
 bool prefers_nvme_spill(std::size_t need_bytes) noexcept;
@@ -308,6 +332,7 @@ class DirectWriter {
 };
 void atomic_replace(const std::filesystem::path& tmp, const std::filesystem::path& final_path, bool accept_existing_on_race = false);
 const char* cuda_driver_library_name() noexcept;
+bool has_cuda_driver() noexcept;
 void* load_nvml_library() noexcept;
 void* load_library(const char* name) noexcept;
 void* load_symbol(void* lib, const char* name) noexcept;
