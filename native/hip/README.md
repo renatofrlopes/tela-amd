@@ -61,6 +61,7 @@ It also reports the per-SM shared memory as the 64 KB per-workgroup limit. An RD
 
 ## Status
 
+- **Upstream `1e3c35d` merge (December 2026):** five commits past v0.5.26: lossless latent `--extend`, `tela decode`, `--prefix-noise-aug`, the `_quantization_metadata` fallback, and a driver check before CUDA runtime queries. That check loads the fork's `cuda_driver_library_name()`, which is the HIP runtime, so it finds AMD GPUs unchanged. The shim maps `cudaErrorInsufficientDriver`, and `hip.cmake` builds the 3 new sources and 3 new tests.
 - **Upstream v0.5.26 merge (December 2026):** the fork now tracks upstream `main` at v0.5.26 plus `08b4d78`: `tela pull`, streaming video I/O, live previews in `tela serve`, `--start-free` and `--idle-unload-seconds`, LoRA branches fused into the INT8 SwiGLU-quantize, and the FP8 dense attention split into `dense_fp8.cuh`. `hip.cmake` builds the new sources and their 8 new tests. On the RX 9070 every `cpu` test passes and every `l0` test except `seedvr2_color_fix` (below). HIP changes for this merge:
   - The INT8 WMMA SwiGLU GEMM adds fc1's LoRA branches in its epilogue, in fp32 before SiLU. A separate kernel instance does this, so the branchless kernel is unchanged. It rounds each gate and up value to bf16 before adding the branch, as the unfused path does, to free the accumulators' registers. It has no spills.
   - `attend_dec_wmma` quantizes each query row to INT8 itself, as upstream's attention kernel now does, since the separate query buffer is gone.
